@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from scipy.spatial.distance import pdist, squareform
-from scipy.stats import rankdata, spearmanr, rankdata, wasserstein_distance
+from scipy.stats import rankdata, wasserstein_distance
 from sklearn.manifold import Isomap
 from sklearn.metrics.pairwise import pairwise_distances
 
@@ -180,43 +180,57 @@ class IGTD(MappingMethod):
         ranking: nd.ndarray
             symmetric ranking matrix based on dissimilarity
         corr:
-            matrix of distances between features
+            matrix of dissimilarities between features, values in [0, 1]
         '''
 
+        valid_methods = ['Pearson', 'Spearman', 'set', 'Euclidean',
+                            'Wasserstein', 'Jensen', 'Geodesic', 'Tropical']
+        if self.fea_dist_method not in valid_methods:
+            raise ValueError(
+                f"Invalid fea_dist_method '{self.fea_dist_method}'. "
+                f"Valid values: {valid_methods}.")
+
         num = data.shape[1]
+
+        if num < 2:
+            return np.zeros((num, num)), np.zeros((num, num))
+
+        is_similarity_method = self.fea_dist_method in ('Pearson', 'Spearman', 'set')
+
         if self.fea_dist_method == 'Pearson':
-            corr = np.corrcoef(np.transpose(data))
+            corr = np.abs(np.corrcoef(np.transpose(data)))
         elif self.fea_dist_method == 'Spearman':
-            corr = spearmanr(data).correlation
+            ranked = np.apply_along_axis(rankdata, 0, data)
+            corr = np.abs(np.corrcoef(np.transpose(ranked)))
         elif self.fea_dist_method == 'Euclidean':
-            corr = squareform(pdist(np.transpose(data), metric='euclidean'))
-            corr = np.max(corr) - corr
-            corr = corr / np.max(corr)
-        elif self.fea_dist_method == 'set':  # This is the new set operation to calculate similarity. It does not tolerate all-zero features.
-            corr1 = np.dot(np.transpose(data), data)
-            corr2 = data.shape[0] - np.dot(np.transpose(1 - data), 1 - data)
-            corr = corr1 / corr2
+            dist = squareform(pdist(np.transpose(data), metric='euclidean'))
+            corr = self.__distance_to_dissimilarity(dist)
+        elif self.fea_dist_method == 'set':
+            corr = self.__jaccard_similarity(data)
         elif self.fea_dist_method == 'Wasserstein':
-            corr = squareform(pdist(np.transpose(data), lambda u, v: wasserstein_distance(u, v)))
-            corr = np.max(corr) - corr
-            corr = corr / np.max(corr)
+            dist = squareform(pdist(np.transpose(data), lambda u, v: wasserstein_distance(u, v)))
+            corr = self.__distance_to_dissimilarity(dist)
         elif self.fea_dist_method == 'Jensen':
-            corr = squareform(pdist(np.transpose(data), metric='jensenshannon'))
-            corr = np.max(corr) - corr
-            corr = corr / np.max(corr)
+            dist = squareform(pdist(np.transpose(data), metric='jensenshannon'))
+            corr = self.__distance_to_dissimilarity(dist)
         elif self.fea_dist_method == 'Geodesic':
             isomap = Isomap(n_components = 3)
             embedding = isomap.fit_transform(np.transpose(data))
-            corr = pairwise_distances(embedding, metric = 'euclidean')
-            corr = np.max(corr) - corr
-            corr = corr / np.max(corr)
+            dist = pairwise_distances(embedding, metric = 'euclidean')
+            corr = self.__distance_to_dissimilarity(dist)
         elif self.fea_dist_method == 'Tropical':
-            corr = squareform(pdist(np.transpose(data), metric= tropical_distance))
-            corr = np.max(corr) - corr
-            corr = corr / np.max(corr)
+            dist = squareform(pdist(np.transpose(data), metric= tropical_distance))
+            corr = self.__distance_to_dissimilarity(dist)
 
-        corr = 1 - corr
+        
+        corr = np.nan_to_num(corr, nan=0.0, posinf=0.0, neginf=0.0)
+
+        if is_similarity_method:
+            corr = 1 - corr
+
         corr = np.around(a=corr, decimals=10)
+        corr = np.clip(corr, 0.0, 1.0)
+        np.fill_diagonal(corr, 0.0)
 
         tril_id = np.tril_indices(num, k=-1)
         rank = rankdata(corr[tril_id])
@@ -225,6 +239,39 @@ class IGTD(MappingMethod):
         ranking = ranking + np.transpose(ranking)
 
         return ranking, corr
+    
+    def __distance_to_dissimilarity(self, dist: np.ndarray) -> np.ndarray:
+        '''
+        Normalize a pairwise distance matrix into a dissimilarity in [0, 1].
+
+        dissimilarity = dist / max(dist). Metric distances are already
+        dissimilarities (larger = more different), so no 1 - corr inversion is
+        applied. When every distance is zero (e.g. identical features) all pairs
+        are maximally similar, i.e. dissimilarity 0, avoiding a division by zero.
+        '''
+        max_dist = np.max(dist)
+        if max_dist == 0:
+            return np.zeros_like(dist, dtype=float)
+        return dist / max_dist
+    
+    def __jaccard_similarity(self, data: np.ndarray) -> np.ndarray:
+        '''
+        Jaccard similarity between binary features: |A ∩ B| / |A ∪ B|.
+
+        Pairs whose union is empty (both features are all-zero) are defined as
+        maximally similar (similarity 1) to avoid a 0 / 0 division. Jaccard
+        similarity is already non-negative, so no absolute value is required.
+        '''
+        if not np.all((data == 0) | (data == 1)):
+            raise ValueError(
+                "fea_dist_method 'set' requires binary data, but non-binary "
+                "values were found.")
+        n_samples = data.shape[0]
+        intersection = np.dot(np.transpose(data), data)
+        union = n_samples - np.dot(np.transpose(1 - data), 1 - data)
+        corr = np.ones_like(intersection, dtype=float)
+        np.divide(intersection, union, out=corr, where=union != 0)
+        return corr
 
     def __generate_matrix_distance_ranking(self, num_r: int, num_c: int, num: int):
         '''
