@@ -1,132 +1,147 @@
+"""
+IGTD module.
+
+Implements the IGTD (Image Generator for Tabular Data) mapping method: a
+tabular-to-image transformation that assigns features to pixels of a compact
+2D image according to their similarity, preserving neighborhood structures
+for DL models.
+"""
+
 # Standard library imports
-import os
-import shutil
-import time
+from typing import Callable, Optional, Union
 
 # Third-party library imports
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from scipy.spatial.distance import pdist, squareform
+from scipy.spatial.distance import cdist, pdist, squareform
 from scipy.stats import rankdata, wasserstein_distance
 from sklearn.manifold import Isomap
 from sklearn.metrics.pairwise import pairwise_distances
-
-# Typing imports
-from typing import List, Optional, Union
-
 from sklearn.preprocessing import MinMaxScaler
 
 # Local application/library imports
 from TINTOlib.mappingMethod import MappingMethod
 from TINTOlib.utils.geometry import tropical_distance
 
+_DEFAULT_TRANSFORMER: object = object()
 
-###########################################################
-################    IGTD    ###############################
-###########################################################
-
-_DEFAULT_TRANSFORMER = object()
 
 class IGTD(MappingMethod):
     """
-    IGTD: Transforms tabular data into compact 2D images for CNNs by assigning features to pixels 
-    based on similarity. It minimizes feature-pixel ranking differences, preserving neighborhood 
-    structures effectively.
+    IGTD: Transforms tabular data into compact 2D images by assigning
+    features to pixels based on similarity. It minimizes feature-pixel ranking
+    differences, preserving neighborhood structures effectively.
 
-    Parameters:
-    ----------
-    problem : str, optional
-        The type of problem, defining how the images are grouped. 
-        Default is 'classification'. Valid values: ['classification', 'unsupervised', 'regression'].
-   transformer : CustomTransformer, optional
-        Preprocessing transformations like scaling, normalization,etc.
-        Default is MinMaxScaler.
-        Valid: Scikit Learn transformers or custom implementation using inheritance over CustomTransformer class.
-    verbose : bool, optional
-        Show execution details in the terminal. 
-        Default is False. Valid values: [True, False].
-    scale : List[int], optional
-        The number of pixel rows and columns in the image. The product (rows x columns) must 
-        be greater than or equal to the number of features. 
-        Default is [6,6]. Valid values: list of two positive integers.
-    fea_dist_method : str, optional
-        Method to calculate pairwise distances between features.
-        Default is 'Pearson'. Valid values: ['Pearson', 'Spearman', 'set', 'Euclidean'].
-    image_dist_method : str, optional
-        Method to calculate distances between pixels in the image.
-        Default is 'Euclidean'. Valid values: ['Euclidean', 'Manhattan'].
-    error : str, optional
-        Function to evaluate differences between feature and pixel distance rankings.
-        Default is 'squared'. Valid values: ['squared', 'abs'].
-    max_step : int, optional
-        Maximum number of iterations for the algorithm if it does not converge. 
-        Default is 1000. Valid values: integer.
-    val_step : int, optional
-        Number of steps to check gain on the objective function for convergence. 
-        Default is 50. Valid values: integer.
-    switch_t : int, optional
-        Threshold for error change rate to determine if switching features should occur. 
-        Default is 0. Valid values: integer.
-    min_gain : float, optional
-        Minimum improvement in the objective function to continue optimization. 
-        Default is 0.00001. Valid values: float.
-    zoom : int, optional
-        Multiplication factor determining the size of the saved image relative to the original size. 
-        Default is 1. Valid values: integer > 0.
-    format : str, optional
-        Output format: 'png' (default, matplotlib image with cmap), 'npy' (float64 raster),
-        or 'both' (paired legacy PNG in ``png/`` and float64 NPY in ``npy/`` with
-        ``image_exports.csv`` manifest).
-    cmap : str, optional
-        color map to use with matplotlib.
-        Default is gray
-    random_seed : int, optional
-        Seed for reproducibility. 
-        Default is 1. Valid values: integer.    
+    Args:
+        problem (str, optional): The type of problem, defining how the images
+            are grouped. Defaults to ``'classification'``. Valid values:
+            ``['classification', 'unsupervised', 'regression']``.
+        transformer (CustomTransformer, optional): Preprocessing transformations
+            like scaling, normalization, etc. Defaults to ``MinMaxScaler``.
+            Valid: scikit-learn transformers or custom implementations using
+            inheritance over the ``CustomTransformer`` class.
+        verbose (bool, optional): Show execution details in the terminal.
+            Defaults to ``False``. Valid values: ``[True, False]``.
+        scale (list[int], optional): The number of pixel rows and columns in the
+            image. The product (rows x columns) must be greater than or equal to
+            the number of features. Defaults to ``[6, 6]``. Valid values: list of
+            two positive integers.
+        fea_dist_method (str, optional): Method to calculate pairwise distances
+            between features. Defaults to ``'Pearson'``. Valid values:
+            ``['Pearson', 'Spearman', 'set', 'Euclidean']``.
+        image_dist_method (str, optional): Method to calculate distances between
+            pixels in the image. Defaults to ``'Euclidean'``. Valid values:
+            ``['Euclidean', 'Manhattan']``.
+        error (str, optional): Function to evaluate differences between feature
+            and pixel distance rankings. Defaults to ``'squared'``. Valid values:
+            ``['squared', 'abs']``.
+        max_step (int, optional): Maximum number of iterations for the algorithm
+            if it does not converge. Defaults to ``1000``.
+        val_step (int, optional): Number of steps to check gain on the objective
+            function for convergence. Defaults to ``50``.
+        switch_t (int, optional): Threshold for error change rate to determine if
+            switching features should occur. Defaults to ``0``.
+        min_gain (float, optional): Minimum improvement in the objective function
+            to continue optimization. Defaults to ``0.00001``.
+        zoom (int, optional): Multiplication factor determining the size of the
+            saved image relative to the original size. Defaults to ``1``. Valid
+            values: integer > 0.
+        format (str, optional): Output format using images with matplotlib with
+            [0, 255] range for pixel or using npy format. Defaults to images
+            with format ``'png'``.
+        cmap (str, optional): Color map to use with matplotlib. Defaults to
+            ``'gray'``.
+        random_seed (int, optional): Seed for reproducibility. Defaults to ``1``.
+
+    Attributes:
+        coordinate (tuple[np.ndarray, np.ndarray]): Row and column coordinate
+            arrays of the features in the image, computed during fitting.
+        index (np.ndarray): Permutation history from the switch optimization.
+            The best feature order is taken at ``index[self.min_id]``.
+        min_id (int): Step index with the lowest objective error.
     """
-    #Default hyperparameters
-    default_scale = [6,6]                       # Characteristic pixels of the final image (row x col). [row x col] must be equal or greater than the number of features.
-    
-    default_fea_dist_method = "Pearson"         # 'Pearson' uses Pearson correlation coefficient to evaluate similarity between features;
-                                                # 'Spearman' uses Spearman correlation coefficient to evaluate similarity between features;
-                                                # 'set' uses Jaccard index to evaluate similarity between features that are binary variables;
-                                                # 'Euclidean' calculates pairwise euclidean distances between features.
-    default_image_dist_method = "Euclidean"     # method used to calculate distance. Can be 'Euclidean' or 'Manhattan'.
-    default_error = "squared"                   # a string indicating the function to evaluate the difference between feature distance ranking and pixel distance ranking. 'abs' indicates the absolute function. 'squared' indicates the square function
 
-    default_max_step = 1000                     # the maximum steps that the algorithm should run if never converges.
-    default_val_step = 50                       # number of steps for checking gain on the objective function to determine convergence
-    default_switch_t = 0                        # the threshold to determine whether switch should happen
-    default_min_gain = 0.00001                  # if the objective function is not improved more than 'min_gain' in 'val_step' steps, the algorithm terminates.
-    
-    default_zoom = 1                            # The default multiplication value to save the image
-    default_random_seed = 1                     # default seed for reproducibility
-    default_cmap='gray'                         # Default cmap image output
-    default_format='png'                        # Default output format
+    # Default hyperparameters
+
+    # Output Matriz Size for sample.
+    DEFAULT_SCALE = (6, 6)
+    # Function Features Distance/Dissimilarity Ranked Matrix
+    DEFAULT_FEA_DIST_METHOD = "Pearson"
+    # Function for Distance Ranked Matrix
+    DEFAULT_IMAGE_DIST_METHOD = "Euclidean"
+    # Function to evaluate Features and Grid Ranked Distance Matrix Differences
+    DEFAULT_ERROR_FUNCTION = "squared"
+    # The maximum steps that the algorithm should run if it never converges.
+    DEFAULT_MAX_STEPS = 1000
+    # Number of steps for checking gain on the objective function to determine convergence.
+    DEFAULT_VAL_STEPS = 50
+    # The threshold to determine whether switch should happen.
+    DEFAULT_SWITCH_THRESHOLD = 0
+    # Minimum gain to continue optimizing after 'val steps'.
+    DEFAULT_MIN_GAIN = 0.00001
+    # The default multiplication value to save the image.
+    DEFAULT_ZOOM = 1
+    # Default seed for reproducibility.
+    DEFAULT_RANDOM_SEED = 1
+    # Default cmap image output.
+    DEFAULT_CMAP = "gray"
+    # Default output format.
+    DEFAULT_FORMAT = "png"
 
     def __init__(
         self,
         problem: Optional[str] = None,
-        transformer = _DEFAULT_TRANSFORMER,
+        transformer=_DEFAULT_TRANSFORMER,
         verbose: Optional[bool] = None,
-        scale: Optional[List[int]] = default_scale,
-        fea_dist_method: Optional[str] = default_fea_dist_method,
-        image_dist_method: Optional[str] = default_image_dist_method,
-        error: Optional[str] = default_error,
-        max_step: Optional[int] = default_max_step,
-        val_step: Optional[int] = default_val_step,
-        switch_t: Optional[int] = default_switch_t,
-        min_gain: Optional[float] = default_min_gain,
-        zoom: Optional[int] = default_zoom,
-        format=default_format,
-        cmap=default_cmap,
-        random_seed: Optional[int] = default_random_seed,
+        scale: Optional[tuple[int]] = DEFAULT_SCALE,
+        fea_dist_method: Optional[str] = DEFAULT_FEA_DIST_METHOD,
+        image_dist_method: Optional[str] = DEFAULT_IMAGE_DIST_METHOD,
+        error: Optional[str] = DEFAULT_ERROR_FUNCTION,
+        max_step: Optional[int] = DEFAULT_MAX_STEPS,
+        val_step: Optional[int] = DEFAULT_VAL_STEPS,
+        switch_t: Optional[int] = DEFAULT_SWITCH_THRESHOLD,
+        min_gain: Optional[float] = DEFAULT_MIN_GAIN,
+        zoom: Optional[int] = DEFAULT_ZOOM,
+        format: str = DEFAULT_FORMAT,
+        cmap: str = DEFAULT_CMAP,
+        random_seed: Optional[int] = DEFAULT_RANDOM_SEED,
     ):
+        """
+        Initialize the IGTD mapping method.
+
+        All parameters are documented in the class docstring.
+        """
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer, zoom=zoom,format=format, cmap=cmap)
+        super().__init__(
+            problem=problem,
+            verbose=verbose,
+            transformer=transformer,
+            zoom=zoom,
+            format=format,
+            cmap=cmap,
+        )
 
         self.scale = scale
         self.fea_dist_method = fea_dist_method
@@ -135,94 +150,50 @@ class IGTD(MappingMethod):
         self.max_step = max_step
         self.val_step = val_step
         self.error = error
-        self.switch_t = switch_t
+        self.switch_threshold = switch_t
         self.min_gain = min_gain
         self.random_seed = random_seed
 
-    def __min_max_transform(self, data: np.ndarray):
-        '''
-        This function does a linear transformation of each feature, so that the minimum and maximum values of a
-        feature are 0 and 1, respectively.
+    def __generate_feature_distance_ranking(self, data: np.ndarray) -> np.ndarray:
+        """
+        Generate the ranking of distances/dissimilarities between features.
 
-        Input
-        -----
-        data: ndarray
-            an input data array with a size of [n_sample, n_feature]
+        Args:
+            data (np.ndarray): Input data, shape ``(n_samples, n_features)``.
 
-        Return
-        ------
-        norm_data: ndarray
-            the data array after transformation
-        '''
+        Returns:
+            np.ndarray: Symmetric ranking matrix based on dissimilarity, shape
+            ``(n_features, n_features)``.
 
-        norm_data = np.empty(data.shape)
-        norm_data.fill(np.nan)
-        for i in range(data.shape[1]):
-            v = data[:, i].copy()
-            if np.max(v) == np.min(v):
-                norm_data[:, i] = 0
-            else:
-                v = (v - np.min(v)) / (np.max(v) - np.min(v))
-                norm_data[:, i] = v
-        return norm_data
+        Raises:
+            ValueError: If ``fea_dist_method`` is not one of the valid methods.
+        """
 
-    def __generate_feature_distance_ranking(self, data:np.ndarray):
-        '''
-        This function generates ranking of distances/dissimilarities between features for tabular data.
-
-        Input
-        -----
-        data: np.ndarray
-            input data, n_sample by n_feature
-
-        Return
-        ------
-        ranking: nd.ndarray
-            symmetric ranking matrix based on dissimilarity
-        corr:
-            matrix of dissimilarities between features, values in [0, 1]
-        '''
-
-        valid_methods = ['Pearson', 'Spearman', 'set', 'Euclidean',
-                            'Wasserstein', 'Jensen', 'Geodesic', 'Tropical']
+        valid_methods = [
+            "Pearson",
+            "Spearman",
+            "set",
+            "Euclidean",
+            "Wasserstein",
+            "Jensen",
+            "Geodesic",
+            "Tropical",
+        ]
         if self.fea_dist_method not in valid_methods:
             raise ValueError(
                 f"Invalid fea_dist_method '{self.fea_dist_method}'. "
-                f"Valid values: {valid_methods}.")
+                f"Valid values: {valid_methods}."
+            )
 
         num = data.shape[1]
 
         if num < 2:
-            return np.zeros((num, num)), np.zeros((num, num))
+            return np.zeros((num, num))
 
-        is_similarity_method = self.fea_dist_method in ('Pearson', 'Spearman', 'set')
+        is_similarity_method = self.fea_dist_method in ("Pearson", "Spearman", "set")
 
-        if self.fea_dist_method == 'Pearson':
-            corr = np.abs(np.corrcoef(np.transpose(data)))
-        elif self.fea_dist_method == 'Spearman':
-            ranked = np.apply_along_axis(rankdata, 0, data)
-            corr = np.abs(np.corrcoef(np.transpose(ranked)))
-        elif self.fea_dist_method == 'Euclidean':
-            dist = squareform(pdist(np.transpose(data), metric='euclidean'))
-            corr = self.__distance_to_dissimilarity(dist)
-        elif self.fea_dist_method == 'set':
-            corr = self.__jaccard_similarity(data)
-        elif self.fea_dist_method == 'Wasserstein':
-            dist = squareform(pdist(np.transpose(data), lambda u, v: wasserstein_distance(u, v)))
-            corr = self.__distance_to_dissimilarity(dist)
-        elif self.fea_dist_method == 'Jensen':
-            dist = squareform(pdist(np.transpose(data), metric='jensenshannon'))
-            corr = self.__distance_to_dissimilarity(dist)
-        elif self.fea_dist_method == 'Geodesic':
-            isomap = Isomap(n_components = 3)
-            embedding = isomap.fit_transform(np.transpose(data))
-            dist = pairwise_distances(embedding, metric = 'euclidean')
-            corr = self.__distance_to_dissimilarity(dist)
-        elif self.fea_dist_method == 'Tropical':
-            dist = squareform(pdist(np.transpose(data), metric= tropical_distance))
-            corr = self.__distance_to_dissimilarity(dist)
+        corr = self.__compute_feature_dissimilarity(data)
 
-        
         corr = np.nan_to_num(corr, nan=0.0, posinf=0.0, neginf=0.0)
 
         if is_similarity_method:
@@ -238,34 +209,100 @@ class IGTD(MappingMethod):
         ranking[tril_id] = rank
         ranking = ranking + np.transpose(ranking)
 
-        return ranking, corr
-    
-    def __distance_to_dissimilarity(self, dist: np.ndarray) -> np.ndarray:
-        '''
-        Normalize a pairwise distance matrix into a dissimilarity in [0, 1].
+        return ranking
 
-        dissimilarity = dist / max(dist). Metric distances are already
-        dissimilarities (larger = more different), so no 1 - corr inversion is
-        applied. When every distance is zero (e.g. identical features) all pairs
-        are maximally similar, i.e. dissimilarity 0, avoiding a division by zero.
-        '''
+    def __compute_feature_dissimilarity(self, data: np.ndarray) -> np.ndarray:
+        """
+        Compute the pairwise dissimilarity matrix between features.
+
+        Args:
+            data (np.ndarray): Input data, shape ``(n_samples, n_features)``.
+
+        Returns:
+            np.ndarray: Dissimilarity matrix with values in [0, 1], shape
+            ``(n_features, n_features)``.
+
+        Raises:
+            ValueError: If ``fea_dist_method`` is 'set' and the data is not
+                binary.
+        """
+
+        if self.fea_dist_method == "Pearson":
+            corr = np.abs(np.corrcoef(np.transpose(data)))
+        elif self.fea_dist_method == "Spearman":
+            ranked = rankdata(data, axis=0)
+            corr = np.abs(np.corrcoef(np.transpose(ranked)))
+        elif self.fea_dist_method == "Euclidean":
+            dist = squareform(pdist(np.transpose(data), metric="euclidean"))
+            corr = self.__distance_to_dissimilarity(dist)
+        elif self.fea_dist_method == "set":
+            corr = self.__jaccard_similarity(data)
+        elif self.fea_dist_method == "Wasserstein":
+            dist = squareform(
+                pdist(np.transpose(data), lambda u, v: wasserstein_distance(u, v))
+            )
+            corr = self.__distance_to_dissimilarity(dist)
+        elif self.fea_dist_method == "Jensen":
+            dist = squareform(pdist(np.transpose(data), metric="jensenshannon"))
+            corr = self.__distance_to_dissimilarity(dist)
+        elif self.fea_dist_method == "Geodesic":
+            isomap = Isomap(n_components=3)
+            embedding = isomap.fit_transform(np.transpose(data))
+            dist = pairwise_distances(embedding, metric="euclidean")
+            corr = self.__distance_to_dissimilarity(dist)
+        elif self.fea_dist_method == "Tropical":
+            dist = squareform(pdist(np.transpose(data), metric=tropical_distance))
+            corr = self.__distance_to_dissimilarity(dist)
+        else:
+            raise ValueError(f"Invalid fea_dist_method '{self.fea_dist_method}'.")
+
+        return corr
+
+    def __distance_to_dissimilarity(self, dist: np.ndarray) -> np.ndarray:
+        """
+        Normalize a pairwise distance matrix into a dissimilarity in [0, 1].
+        When every distance is zero (e.g. identical features) all pairs
+        are maximally similar, i.e. dissimilarity 0, avoiding a division by
+        zero.
+
+        Args:
+            dist (np.ndarray): Pairwise distance matrix.
+
+        Returns:
+            np.ndarray: Normalized dissimilarity matrix with values in [0, 1].
+        """
+
         max_dist = np.max(dist)
         if max_dist == 0:
             return np.zeros_like(dist, dtype=float)
         return dist / max_dist
-    
+
     def __jaccard_similarity(self, data: np.ndarray) -> np.ndarray:
-        '''
-        Jaccard similarity between binary features: |A ∩ B| / |A ∪ B|.
+        """
+        Compute the Jaccard similarity between binary features:
+        ``|A ∩ B| / |A ∪ B|``.
 
         Pairs whose union is empty (both features are all-zero) are defined as
         maximally similar (similarity 1) to avoid a 0 / 0 division. Jaccard
         similarity is already non-negative, so no absolute value is required.
-        '''
+
+        Args:
+            data (np.ndarray): Binary input data, shape
+            ``(n_samples, n_features)``.
+
+        Returns:
+            np.ndarray: Jaccard similarity matrix, shape
+            ``(n_features, n_features)``.
+
+        Raises:
+            ValueError: If the data contains non-binary values.
+        """
+
         if not np.all((data == 0) | (data == 1)):
             raise ValueError(
                 "fea_dist_method 'set' requires binary data, but non-binary "
-                "values were found.")
+                "values were found."
+            )
         n_samples = data.shape[0]
         intersection = np.dot(np.transpose(data), data)
         union = n_samples - np.dot(np.transpose(1 - data), 1 - data)
@@ -273,401 +310,461 @@ class IGTD(MappingMethod):
         np.divide(intersection, union, out=corr, where=union != 0)
         return corr
 
-    def __generate_matrix_distance_ranking(self, num_r: int, num_c: int, num: int):
-        '''
-        This function calculates the ranking of distances between all pairs of entries in a matrix of size num_r by num_c.
+    def __generate_matrix_distance_ranking(
+        self, num_rows: int, num_columns: int, num_features: int
+    ) -> tuple:
+        """
+        Calculate the ranking of distances between all pairs of entries in a
+        matrix of size ``num_r`` by ``num_c``.
 
-        Input
-        -----
-        num_r: int
-            number of rows in the matrix
-        num_c: int
-            number of columns in the matrix
-        num: int
+        Args:
+            num_rows (int): Number of rows in the matrix.
+            num_columns (int): Number of columns in the matrix.
+            num_features (int): Number of features to place in the matrix.
 
-        Return
-        ------
-        coordinate: np.ndarray
-            num_r * num_c by 2 matrix giving the coordinates of elements in the matrix.
-        ranking: np.ndarray
-            a num_r * num_c by num_r * num_c matrix giving the ranking of pair-wise distance.
-        '''
+        Returns:
+            tuple[tuple[np.ndarray, np.ndarray], np.ndarray]: A pair
+            ``(coordinate, ranking)`` where ``coordinate`` contains the row and
+            column coordinate arrays of length ``num_features`` and ``ranking`` is a
+            ``num_features`` by ``num_features`` matrix giving the ranking of pairwise pixel
+            distances.
 
-        # generate the coordinates of elements in a matrix
-        for r in range(num_r):
-            if r == 0:
-                coordinate = np.transpose(np.vstack((np.zeros(num_c), range(num_c))))
-            else:
-                coordinate = np.vstack((coordinate, np.transpose(np.vstack((np.ones(num_c) * r, range(num_c))))))
-        coordinate = coordinate[:num, :]
+        Raises:
+            ValueError: If ``image_dist_method`` is not ``'Euclidean'`` or
+            ``'Manhattan'``.
+        """
 
-        # calculate the closeness of the elements
-        cord_dist = np.zeros((num, num))
-        if self.image_dist_method == 'Euclidean':
-            for i in range(num):
-                cord_dist[i, :] = np.sqrt(np.square(coordinate[i, 0] * np.ones(num) - coordinate[:, 0]) +
-                                          np.square(coordinate[i, 1] * np.ones(num) - coordinate[:, 1]))
-        elif self.image_dist_method == 'Manhattan':
-            for i in range(num):
-                cord_dist[i, :] = np.abs(coordinate[i, 0] * np.ones(num) - coordinate[:, 0]) + \
-                                  np.abs(coordinate[i, 1] * np.ones(num) - coordinate[:, 1])
+        rr, cc = np.indices((num_rows, num_columns))
+        coordinate = np.column_stack([rr.ravel(), cc.ravel()])[:num_features]
+        coordinate = np.int64(coordinate)
 
-        # generate the ranking based on distance
-        tril_id = np.tril_indices(num, k=-1)
+        # Pairwise pixel distances (fully vectorized via cdist).
+        if self.image_dist_method == "Euclidean":
+            cord_dist = cdist(coordinate, coordinate, metric="euclidean")
+        elif self.image_dist_method == "Manhattan":
+            cord_dist = cdist(coordinate, coordinate, metric="cityblock")
+        else:
+            raise ValueError(
+                f"Invalid image_dist_method '{self.image_dist_method}'. "
+                f"Valid values: ['Euclidean', 'Manhattan']."
+            )
+
+        # Generate the ranking based on distance.
+        tril_id = np.tril_indices(num_features, k=-1)
         rank = rankdata(cord_dist[tril_id])
-        ranking = np.zeros((num, num))
+        ranking = np.zeros((num_features, num_features))
         ranking[tril_id] = rank
         ranking = ranking + np.transpose(ranking)
 
-        coordinate = np.int64(coordinate)
         return (coordinate[:, 0], coordinate[:, 1]), ranking
 
-    def __IGTD_absolute_error(self, source, target):
-        '''
-        This function switches the order of rows (columns) in the source ranking matrix to make it similar to the target
-        ranking matrix. In each step, the algorithm randomly picks a row that has not been switched with others for
-        the longest time and checks all possible switch of this row, and selects the switch that reduces the
-        dissimilarity most. Dissimilarity (i.e. the error) is the summation of absolute difference of
-        lower triangular elements between the rearranged source ranking matrix and the target ranking matrix.
+    def _switch_optimization(
+        self, source: np.ndarray, target: np.ndarray, diff: Callable
+    ) -> tuple:
+        """
+        Switch-based optimization that rearranges rows/columns of ``source`` to
+        minimize the differences with ``target``.
 
-        Input
-        -----
-        source:
-            a symmetric ranking matrix with zero diagonal elements.
-        target:
-            a symmetric ranking matrix with zero diagonal elements with the same size as 'source'.
+        In each step, the algorithm picks the row that has not been switched
+        for the longest time, evaluates all candidate swaps, and applies the
+        one that most reduces the lower-triangular discrepancy between source
+        and target.
 
-        Return
-        ------
-        index_record:
-            indices to rearrange the rows(columns) in source obtained the optimization process
-        err_record:
-            error obtained in the optimization process
-        run_time:
-            the time at which each step is completed in the optimization process
-        '''
+        Args:
+            source (np.ndarray): Symmetric ranking matrix with zero diagonal.
+            target (np.ndarray): Symmetric ranking matrix with zero diagonal,
+            diff (Callable): Element-wise error function applied to differences
+                (``np.abs`` or ``np.square``).
 
-        r = np.random.RandomState(seed=self.random_seed)
+        Returns:
+            tuple[np.ndarray, list[float]]: A pair
+            ``(index_record, error_record)`` where ``index_record[s]`` is the
+            feature order after step ``s`` and ``error_record`` holds the
+            objective value after each step.
+        """
 
+        random_state = np.random.RandomState(seed=self.random_seed)
         source = source.copy()
-        num = source.shape[0]
-        tril_id = np.tril_indices(num, k=-1)
-        index = np.array(range(num))
-        index_record = np.empty((self.max_step + 1, num))
+        source_num_rows = source.shape[0]
+
+        (
+            index,
+            index_record,
+            error_by_row,
+            dim_indexes,
+            features_step_record,
+            error_record,
+            previous_error,
+        ) = self.__init_switch_optimization_state(source, target, diff)
+
+        for step in range(self.max_step):
+            delta = np.full(source_num_rows, np.inf)
+
+            feature_selected_idx = self.__select_row_to_switch(
+                features_step_record, random_state
+            )
+
+            delta = self.__compute_swap_deltas(
+                source, target, error_by_row, feature_selected_idx, diff
+            )
+
+            # Accept switches whose normalised improvement is below the
+            # threshold.
+            delta_norm = delta / previous_error
+            better_combinations = np.where(delta_norm <= self.switch_threshold)[0]
+
+            if better_combinations.size > 0:
+                feature_candidate_idx = int(np.argmin(delta))
+                step_error = self.__apply_switch(
+                    source,
+                    target,
+                    error_by_row,
+                    index,
+                    features_step_record,
+                    delta,
+                    feature_selected_idx,
+                    feature_candidate_idx,
+                    step,
+                    dim_indexes,
+                    diff,
+                    previous_error,
+                )
+            else:
+                step_error = previous_error
+                features_step_record[feature_selected_idx] = step
+
+            error_record.append(step_error)
+            index_record[step + 1, :] = index.copy()
+
+            if self.__check_optimization_convergence(error_record, step):
+                break
+
+            previous_error = step_error
+
+        index_record = index_record[: len(error_record), :].astype(int)
+        return index_record, error_record
+
+    def __init_switch_optimization_state(
+        self, source: np.ndarray, target: np.ndarray, diff: Callable
+    ) -> tuple:
+        """
+        Initialize the mutable state of the switch optimization.
+
+        Args:
+            source (np.ndarray): Symmetric ranking matrix with zero diagonal.
+            target (np.ndarray): Symmetric ranking matrix with zero diagonal,
+            diff (Callable): Element-wise error function applied to differences.
+
+        Returns:
+            tuple: ``(index, index_record, error_by_row, dim_indexes,
+            features_step_record, error_record, previous_error)``.
+        """
+
+        source_num_rows = source.shape[0]
+        tril_id = np.tril_indices(source_num_rows, k=-1)
+        index = np.arange(source_num_rows)
+        index_record = np.empty((self.max_step + 1, source_num_rows))
         index_record.fill(np.nan)
         index_record[0, :] = index.copy()
+        error_by_row = np.empty(source_num_rows)
+        dim_indexes = np.arange(source_num_rows)
 
-        # calculate the error associated with each row
-        err_v = np.empty(num)
-        err_v.fill(np.nan)
-        for i in range(num):
-            err_v[i] = np.sum(np.abs(source[i, 0:i] - target[i, 0:i])) + \
-                       np.sum(np.abs(source[(i + 1):, i] - target[(i + 1):, i]))
+        for i in range(source_num_rows):
+            error_by_row[i] = np.sum(diff(source[i, :i] - target[i, :i])) + np.sum(
+                diff(source[(i + 1) :, i] - target[(i + 1) :, i])
+            )
 
-        step_record = -np.ones(num)
-        err_record = [np.sum(abs(source[tril_id] - target[tril_id]))]
-        pre_err = err_record[0]
-        t1 = time.time()
-        run_time = [0]
+        features_step_record = -np.ones(source_num_rows, dtype=int)
+        error_record = [np.sum(diff(source[tril_id] - target[tril_id]))]
+        previous_error = error_record[0]
 
-        for s in range(self.max_step):
-            delta = np.ones(num) * np.inf
+        return (
+            index,
+            index_record,
+            error_by_row,
+            dim_indexes,
+            features_step_record,
+            error_record,
+            previous_error,
+        )
 
-            # randomly pick a row that has not been considered for the longest time
-            idr = np.where(step_record == np.min(step_record))[0]
-            ii = idr[r.permutation(len(idr))[0]]
+    def __select_row_to_switch(
+        self, features_step_record: np.ndarray, random_state: np.random.RandomState
+    ) -> int:
+        """
+        Select the row that has not been switched for the longest time.
 
-            for jj in range(num):
-                if jj == ii:
-                    continue
+        Ties are broken randomly using ``random_state``.
 
-                if ii < jj:
-                    i = ii
-                    j = jj
-                else:
-                    i = jj
-                    j = ii
+        Args:
+            features_step_record (np.ndarray): Last step at which each row was
+                switched (negative values mean never switched).
+            random_state (np.random.RandomState): Random number generator used
+                for tie-breaking.
 
-                err_ori = err_v[i] + err_v[j] - np.abs(source[j, i] - target[j, i])
+        Returns:
+            int: Index of the selected row.
+        """
 
-                err_i = np.sum(np.abs(source[j, :i] - target[i, :i])) + \
-                        np.sum(np.abs(source[(i + 1):j, j] - target[(i + 1):j, i])) + \
-                        np.sum(np.abs(source[(j + 1):, j] - target[(j + 1):, i])) + np.abs(source[i, j] - target[j, i])
-                err_j = np.sum(np.abs(source[i, :i] - target[j, :i])) + \
-                        np.sum(np.abs(source[i, (i + 1):j] - target[j, (i + 1):j])) + \
-                        np.sum(np.abs(source[(j + 1):, i] - target[(j + 1):, j])) + np.abs(source[i, j] - target[j, i])
-                err_test = err_i + err_j - np.abs(source[i, j] - target[j, i])
+        min_step = np.min(features_step_record)
+        features_candidates_idxs = np.where(features_step_record == min_step)[0]
+        chosen = random_state.permutation(len(features_candidates_idxs))[0]
+        return int(features_candidates_idxs[chosen])
 
-                delta[jj] = err_test - err_ori
+    def __compute_swap_deltas(
+        self,
+        source: np.ndarray,
+        target: np.ndarray,
+        error_by_row: np.ndarray,
+        feature_selected_idx: int,
+        diff: Callable,
+    ) -> np.ndarray:
+        """
+        Evaluate the error change of swapping the selected row with every
+        other row.
 
-            delta_norm = delta / pre_err
-            id = np.where(delta_norm <= self.switch_t)[0]
-            if len(id) > 0:
-                jj = np.argmin(delta)
+        Args:
+            source (np.ndarray): Current symmetric ranking matrix.
+            target (np.ndarray): Target symmetric ranking matrix.
+            error_by_row (np.ndarray): Current per-row objective
+                contributions.
+            feature_selected_idx (int): Row index selected for switching.
+            diff (Callable): Element-wise error function applied to
+                differences.
 
-                # Update the error associated with each row
-                if ii < jj:
-                    i = ii
-                    j = jj
-                else:
-                    i = jj
-                    j = ii
-                for k in range(num):
-                    if k < i:
-                        err_v[k] = err_v[k] - np.abs(source[i, k] - target[i, k]) - np.abs(source[j, k] - target[j, k]) + \
-                                   np.abs(source[j, k] - target[i, k]) + np.abs(source[i, k] - target[j, k])
-                    elif k == i:
-                        err_v[k] = np.sum(np.abs(source[j, :i] - target[i, :i])) + \
-                                   np.sum(np.abs(source[(i + 1):j, j] - target[(i + 1):j, i])) + \
-                                   np.sum(np.abs(source[(j + 1):, j] - target[(j + 1):, i])) + np.abs(
-                            source[i, j] - target[j, i])
-                    elif k < j:
-                        err_v[k] = err_v[k] - np.abs(source[k, i] - target[k, i]) - np.abs(source[j, k] - target[j, k]) + \
-                                   np.abs(source[k, j] - target[k, i]) + np.abs(source[i, k] - target[j, k])
-                    elif k == j:
-                        err_v[k] = np.sum(np.abs(source[i, :i] - target[j, :i])) + \
-                                   np.sum(np.abs(source[i, (i + 1):j] - target[j, (i + 1):j])) + \
-                                   np.sum(np.abs(source[(j + 1):, i] - target[(j + 1):, j])) + np.abs(
-                            source[i, j] - target[j, i])
-                    else:
-                        err_v[k] = err_v[k] - np.abs(source[k, i] - target[k, i]) - np.abs(source[k, j] - target[k, j]) + \
-                                   np.abs(source[k, j] - target[k, i]) + np.abs(source[k, i] - target[k, j])
+        Returns:
+            np.ndarray: Delta array where entry ``k`` is the objective change
+            of swapping ``feature_selected_idx`` with row ``k`` (``inf`` for
+            the selected row itself).
+        """
 
-                # switch rows i and j
-                ii_v = source[ii, :].copy()
-                jj_v = source[jj, :].copy()
-                source[ii, :] = jj_v
-                source[jj, :] = ii_v
-                ii_v = source[:, ii].copy()
-                jj_v = source[:, jj].copy()
-                source[:, ii] = jj_v
-                source[:, jj] = ii_v
-                err = delta[jj] + pre_err
+        source_num_rows = source.shape[0]
+        delta = np.full(source_num_rows, np.inf)
 
-                # update rearrange index
-                t = index[ii]
-                index[ii] = index[jj]
-                index[jj] = t
+        for feature_neighbour_idx in range(source_num_rows):
+            if feature_neighbour_idx == feature_selected_idx:
+                continue
 
-                # update step record
-                step_record[ii] = s
-                step_record[jj] = s
+            if feature_selected_idx < feature_neighbour_idx:
+                i, j = feature_selected_idx, feature_neighbour_idx
             else:
-                # error is not changed due to no switch
-                err = pre_err
+                i, j = feature_neighbour_idx, feature_selected_idx
 
-                # update step record
-                step_record[ii] = s
+            # Current error involving rows i and j (diagonal pair counted
+            # twice, subtract once).
+            prev_features_row_error = (
+                error_by_row[i] + error_by_row[j] - diff(source[j, i] - target[j, i])
+            )
 
-            err_record.append(err)
-            index_record[s + 1, :] = index.copy()
-            run_time.append(time.time() - t1)
+            # Error of row i after swapping rows/cols i and j.
+            err_i = (
+                np.sum(diff(source[j, :i] - target[i, :i]))
+                + np.sum(diff(source[(i + 1) : j, j] - target[(i + 1) : j, i]))
+                + np.sum(diff(source[(j + 1) :, j] - target[(j + 1) :, i]))
+                + diff(source[i, j] - target[j, i])
+            )
 
-            if s > self.val_step:
-                if np.sum((err_record[-self.val_step - 1] - np.array(err_record[(-self.val_step):])) / err_record[
-                    -self.val_step - 1] >= self.min_gain) == 0:
-                    break
+            # Error of row j after swapping rows/cols i and j.
+            err_j = (
+                np.sum(diff(source[i, :i] - target[j, :i]))
+                + np.sum(diff(source[i, (i + 1) : j] - target[j, (i + 1) : j]))
+                + np.sum(diff(source[(j + 1) :, i] - target[(j + 1) :, j]))
+                + diff(source[i, j] - target[j, i])
+            )
 
-            pre_err = err
-        index_record = index_record[:len(err_record), :].astype(int)
-        return index_record, err_record, run_time
+            test_error = err_i + err_j - diff(source[i, j] - target[j, i])
+            delta[feature_neighbour_idx] = test_error - prev_features_row_error
 
-    def __IGTD_square_error(self, source, target):
-        '''
-        This function switches the order of rows (columns) in the source ranking matrix to make it similar to the target
-        ranking matrix. In each step, the algorithm randomly picks a row that has not been switched with others for
-        the longest time and checks all possible switch of this row, and selects the switch that reduces the
-        dissimilarity most. Dissimilarity (i.e. the error) is the summation of squared difference of
-        lower triangular elements between the rearranged source ranking matrix and the target ranking matrix.
+        return delta
 
-        Input
-        -----
-        source:
-            a symmetric ranking matrix with zero diagonal elements.
-        target:
-            a symmetric ranking matrix with zero diagonal elements. 'source' and 'target' should have the same size.
+    def __apply_switch(
+        self,
+        source: np.ndarray,
+        target: np.ndarray,
+        error_by_row: np.ndarray,
+        index: np.ndarray,
+        features_step_record: np.ndarray,
+        delta: np.ndarray,
+        feature_selected_idx: int,
+        feature_candidate_idx: int,
+        step: int,
+        dim_indexes: np.ndarray,
+        diff: Callable,
+        previous_error: float,
+    ) -> float:
+        """
+        Apply the best switch found and update the per-row error.
 
-        Return
-        ------
-        index_record:
-            ordering index to rearrange the rows (columns) in 'source' in the optimization process
-        err_record:
-            the error history in the optimization process
-        run_time:
-            the time at which each step is finished in the optimization process
-        '''
+        The per-row error update uses the pre-swap values of ``source``. Rows
+        and columns ``i`` and ``j`` are then swapped, preserving symmetry.
 
-        r = np.random.RandomState(seed=self.random_seed)
+        Args:
+            source (np.ndarray): Current symmetric ranking matrix, mutated in
+                place.
+            target (np.ndarray): Target symmetric ranking matrix.
+            error_by_row (np.ndarray): Per-row objective contributions,
+                mutated in place.
+            index (np.ndarray): Current feature permutation, mutated in place.
+            features_step_record (np.ndarray): Last switch step per row,
+                mutated in place.
+            delta (np.ndarray): Objective-change array returned by
+                :meth:`__compute_swap_deltas`.
+            feature_selected_idx (int): Row selected for switching.
+            feature_candidate_idx (int): Row with the best (most negative)
+                delta.
+            step (int): Current optimization step.
+            dim_indexes (np.ndarray): Array ``[0, ..., n-1]`` used for masking.
+            diff (Callable): Element-wise error function applied to
+                differences.
+            previous_error (float): Objective value before this step.
 
-        source = source.copy()
-        num = source.shape[0]
-        tril_id = np.tril_indices(num, k=-1)
-        index = np.array(range(num))
-        index_record = np.empty((self.max_step + 1, num))
-        index_record.fill(np.nan)
-        index_record[0, :] = index.copy()
+        Returns:
+            float: Objective value after applying the switch.
+        """
 
-        # calculate the error associated with each row
-        err_v = np.empty(num)
-        err_v.fill(np.nan)
-        for i in range(num):
-            err_v[i] = np.sum(np.square(source[i, 0:i] - target[i, 0:i])) + \
-                       np.sum(np.square(source[(i + 1):, i] - target[(i + 1):, i]))
+        if feature_selected_idx < feature_candidate_idx:
+            i, j = feature_selected_idx, feature_candidate_idx
+        else:
+            i, j = feature_candidate_idx, feature_selected_idx
 
-        step_record = -np.ones(num)
-        err_record = [np.sum(np.square(source[tril_id] - target[tril_id]))]
-        pre_err = err_record[0]
-        t1 = time.time()
-        run_time = [0]
+        # Vectorized per-row error update (using pre-swap source values).
+        mask_ki = dim_indexes < i
+        mask_i = dim_indexes == i
+        mask_kij = (dim_indexes > i) & (dim_indexes < j)
+        mask_j = dim_indexes == j
+        mask_kj = dim_indexes > j
 
-        for s in range(self.max_step):
-            delta = np.ones(num) * np.inf
+        if np.any(mask_ki):
+            error_by_row[mask_ki] = (
+                error_by_row[mask_ki]
+                - diff(source[i, mask_ki] - target[i, mask_ki])
+                - diff(source[j, mask_ki] - target[j, mask_ki])
+                + diff(source[j, mask_ki] - target[i, mask_ki])
+                + diff(source[i, mask_ki] - target[j, mask_ki])
+            )
 
-            # randomly pick a row that has not been considered for the longest time
-            idr = np.where(step_record == np.min(step_record))[0]
-            ii = idr[r.permutation(len(idr))[0]]
+        if np.any(mask_i):
+            error_by_row[mask_i] = (
+                np.sum(diff(source[j, :i] - target[i, :i]))
+                + np.sum(diff(source[(i + 1) : j, j] - target[(i + 1) : j, i]))
+                + np.sum(diff(source[(j + 1) :, j] - target[(j + 1) :, i]))
+                + diff(source[i, j] - target[j, i])
+            )
 
-            for jj in range(num):
-                if jj == ii:
-                    continue
+        if np.any(mask_kij):
+            error_by_row[mask_kij] = (
+                error_by_row[mask_kij]
+                - diff(source[mask_kij, i] - target[mask_kij, i])
+                - diff(source[j, mask_kij] - target[j, mask_kij])
+                + diff(source[mask_kij, j] - target[mask_kij, i])
+                + diff(source[i, mask_kij] - target[j, mask_kij])
+            )
 
-                if ii < jj:
-                    i = ii
-                    j = jj
-                else:
-                    i = jj
-                    j = ii
+        if np.any(mask_j):
+            error_by_row[mask_j] = (
+                np.sum(diff(source[i, :i] - target[j, :i]))
+                + np.sum(diff(source[i, (i + 1) : j] - target[j, (i + 1) : j]))
+                + np.sum(diff(source[(j + 1) :, i] - target[(j + 1) :, j]))
+                + diff(source[i, j] - target[j, i])
+            )
 
-                err_ori = err_v[i] + err_v[j] - np.square(source[j, i] - target[j, i])
+        if np.any(mask_kj):
+            error_by_row[mask_kj] = (
+                error_by_row[mask_kj]
+                - diff(source[mask_kj, i] - target[mask_kj, i])
+                - diff(source[mask_kj, j] - target[mask_kj, j])
+                + diff(source[mask_kj, j] - target[mask_kj, i])
+                + diff(source[mask_kj, i] - target[mask_kj, j])
+            )
 
-                err_i = np.sum(np.square(source[j, :i] - target[i, :i])) + \
-                        np.sum(np.square(source[(i + 1):j, j] - target[(i + 1):j, i])) + \
-                        np.sum(np.square(source[(j + 1):, j] - target[(j + 1):, i])) + np.square(
-                    source[i, j] - target[j, i])
-                err_j = np.sum(np.square(source[i, :i] - target[j, :i])) + \
-                        np.sum(np.square(source[i, (i + 1):j] - target[j, (i + 1):j])) + \
-                        np.sum(np.square(source[(j + 1):, i] - target[(j + 1):, j])) + np.square(
-                    source[i, j] - target[j, i])
-                err_test = err_i + err_j - np.square(source[i, j] - target[j, i])
+        # Swap rows i and j, then columns i and j (preserves symmetry).
+        source[[i, j], :] = source[[j, i], :]
+        source[:, [i, j]] = source[:, [j, i]]
 
-                delta[jj] = err_test - err_ori
+        step_error = delta[feature_candidate_idx] + previous_error
 
-            delta_norm = delta / pre_err
-            id = np.where(delta_norm <= self.switch_t)[0]
-            if len(id) > 0:
-                jj = np.argmin(delta)
+        # Update permutation index and step record.
+        index[i], index[j] = index[j], index[i]
+        features_step_record[i] = step
+        features_step_record[j] = step
 
-                # Update the error associated with each row
-                if ii < jj:
-                    i = ii
-                    j = jj
-                else:
-                    i = jj
-                    j = ii
-                for k in range(num):
-                    if k < i:
-                        err_v[k] = err_v[k] - np.square(source[i, k] - target[i, k]) - np.square(
-                            source[j, k] - target[j, k]) + \
-                                   np.square(source[j, k] - target[i, k]) + np.square(source[i, k] - target[j, k])
-                    elif k == i:
-                        err_v[k] = np.sum(np.square(source[j, :i] - target[i, :i])) + \
-                                   np.sum(np.square(source[(i + 1):j, j] - target[(i + 1):j, i])) + \
-                                   np.sum(np.square(source[(j + 1):, j] - target[(j + 1):, i])) + np.square(
-                            source[i, j] - target[j, i])
-                    elif k < j:
-                        err_v[k] = err_v[k] - np.square(source[k, i] - target[k, i]) - np.square(
-                            source[j, k] - target[j, k]) + \
-                                   np.square(source[k, j] - target[k, i]) + np.square(source[i, k] - target[j, k])
-                    elif k == j:
-                        err_v[k] = np.sum(np.square(source[i, :i] - target[j, :i])) + \
-                                   np.sum(np.square(source[i, (i + 1):j] - target[j, (i + 1):j])) + \
-                                   np.sum(np.square(source[(j + 1):, i] - target[(j + 1):, j])) + np.square(
-                            source[i, j] - target[j, i])
-                    else:
-                        err_v[k] = err_v[k] - np.square(source[k, i] - target[k, i]) - np.square(
-                            source[k, j] - target[k, j]) + \
-                                   np.square(source[k, j] - target[k, i]) + np.square(source[k, i] - target[k, j])
+        return step_error
 
-                # switch rows i and j
-                ii_v = source[ii, :].copy()
-                jj_v = source[jj, :].copy()
-                source[ii, :] = jj_v
-                source[jj, :] = ii_v
-                ii_v = source[:, ii].copy()
-                jj_v = source[:, jj].copy()
-                source[:, ii] = jj_v
-                source[:, jj] = ii_v
-                err = delta[jj] + pre_err
+    def __check_optimization_convergence(self, error_record: list, step: int) -> bool:
+        """
+        Check whether the optimization has converged.
 
-                # update rearrange index
-                t = index[ii]
-                index[ii] = index[jj]
-                index[jj] = t
+        Convergence occurs when no relative gain of at least ``min_gain`` is
+        observed over the last ``val_step`` steps.
 
-                # update step record
-                step_record[ii] = s
-                step_record[jj] = s
-            else:
-                # error is not changed due to no switch
-                err = pre_err
+        Args:
+            error_record (list[float]): Objective values after each step.
+            step (int): Current optimization step.
 
-                # update step record
-                step_record[ii] = s
+        Returns:
+            bool: ``True`` if the algorithm should stop, ``False`` otherwise.
+        """
 
-            err_record.append(err)
-            index_record[s + 1, :] = index.copy()
-            run_time.append(time.time() - t1)
+        if step <= self.val_step:
+            return False
 
-            if s > self.val_step:
-                if np.sum((err_record[-self.val_step - 1] - np.array(err_record[(-self.val_step):])) / err_record[
-                    -self.val_step - 1] >= self.min_gain) == 0:
-                    break
+        baseline = error_record[-self.val_step - 1]
+        recent = np.asarray(error_record[-self.val_step :])
+        return bool(np.sum((baseline - recent) / baseline >= self.min_gain) == 0)
 
-            pre_err = err
+    def __training(self, source: np.ndarray, target: np.ndarray) -> tuple:
+        """
+        Select the error measure and launch the switch optimization.
 
-        index_record = index_record[:len(err_record), :].astype(int)
+        Args:
+            source (np.ndarray): Feature distance ranking matrix.
+            target (np.ndarray): Pixel distance ranking matrix.
 
-        return index_record, err_record, run_time
+        Returns:
+            tuple[np.ndarray, list[float]]: Result of
+            :meth:`_switch_optimization`.
 
-    def __training(self, source, target):
-        '''
-        This is just a wrapper function that wraps the two search functions using different error measures.
-        '''
-        if self.error  == 'abs':
-            index_record, err_record, run_time = self.__IGTD_absolute_error(source=source, target=target)
-        if self.error == 'squared':
-            index_record, err_record, run_time = self.__IGTD_square_error(source=source, target=target)
+        Raises:
+            ValueError: If ``error`` is not ``'abs'`` or ``'squared'``.
+        """
 
-        return index_record, err_record, run_time
+        if self.error == "abs":
+            diff = np.abs
+        elif self.error == "squared":
+            diff = np.square
+        else:
+            raise ValueError(
+                f"Invalid error '{self.error}'. Valid values: ['abs', 'squared']."
+            )
 
-    def __generate_image_data(self, data, index, num_row, num_column, coord, labels):
-        '''
-        This function generates the data in image format according to rearrangement indices. It saves the data
-        sample-by-sample in both txt files and image files.
+        return self._switch_optimization(source=source, target=target, diff=diff)
 
-        Input
-        -----
-        data:
-            original tabular data, 2D array or data frame, n_samples by n_features.
-        index:
-            indices of features obtained through optimization, according to which the features can be
-            arranged into a num_r by num_c image.
-        num_row: int
-            number of rows in image.
-        num_column: int
-            number of columns in image.
-        coord:
-            coordinates of features in the image/matrix.
-        labels: ndarray
-            ndarray containing the labels for the tabular data
+    def __generate_image_data(
+        self, data, index, num_row, num_column, coord, labels
+    ) -> tuple:
+        """
+        Generate the data in image format according to the rearrangement
+        indices. It saves the data sample-by-sample in both txt files and
+        image files.
 
-        Return
-        ------
-        image_data:
-            the generated data, a 3D numpy array. The third dimension is across samples. 
-        samples:
-            the names of indices of the samples.
-        '''
+        Args:
+            data: Original tabular data, 2D array or data frame, n_samples by
+                n_features.
+            index: Indices of features obtained through optimization, according
+                to which the features are arranged into a num_row by
+                num_column image.
+            num_row (int): Number of rows in the image.
+            num_column (int): Number of columns in the image.
+            coord: Coordinates of features in the image/matrix.
+            labels (ndarray | None): Array containing the labels for the
+                tabular data.
+
+        Returns:
+            tuple[np.ndarray, list[str]]: A pair ``(image_data, samples)``
+            where ``image_data`` is a 3D numpy array (the third dimension is
+            across samples) and ``samples`` are the names of the sample
+            indices.
+        """
 
         if isinstance(data, pd.DataFrame):
             samples = data.index.map(str)
@@ -680,51 +777,96 @@ class IGTD(MappingMethod):
 
         image_data = np.zeros((num_row, num_column, data_arranged.shape[0]))
 
+        for num_sample in range(data_arranged.shape[0]):
+            sample = np.zeros((num_row, num_column))
+            sample[coord] = data_arranged[num_sample, :]
+            image_data[:, :, num_sample] = sample
 
-        for i in range(data_arranged.shape[0]):
-            data_i = np.zeros((num_row, num_column))
-            data_i[coord] = data_arranged[i, :]
-            image_data[:, :, i] = data_i
-
-            target = None if labels is None else labels[i]
-            self._save_image(data_i,target,i)
+            target = None if labels is None else labels[num_sample]
+            self._save_image(sample, target, num_sample)
 
         return image_data, samples
 
-    def _fitAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
-        # Check if the dimensions are correct ( Attributes => Scale[n,m].size )
-        numPixels = self.scale[0] * self.scale[1]
-        numAttributes = x.shape[1]
-        if numAttributes > numPixels:
-            raise ValueError(f"Error: Attributes can't be wrapped in {self.scale}, scale. Please user higher scale.")
+    def _fitAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]) -> None:
+        """
+        Fit IGTD to the tabular data by learning the feature-to-pixel
+        arrangement.
 
-        X = x.values
-        Y = y.values if y is not None else None
+        Validates that the image grid can hold all features, computes the
+        feature and image distance rankings, runs the switch optimization, and
+        builds the feature-to-pixel mapping.
 
-        ranking_feature, corr = self.__generate_feature_distance_ranking(data=X)
-        self.coordinate, ranking_image = self.__generate_matrix_distance_ranking(num_r=self.scale[0], num_c=self.scale[1], num=X.shape[1])
-        self.index, err, time = self.__training(source=ranking_feature, target=ranking_image)
+        Args:
+            x (pd.DataFrame): Training tabular data, n_samples by
+                n_features.
+            y (pd.DataFrame | None): Targets. Unused by IGTD, kept for
+                interface compatibility.
 
-        self.min_id = np.argmin(err)
+        Raises:
+            ValueError: If the number of attributes exceeds the scale grid
+                size.
+        """
+
+        num_pixels = self.scale[0] * self.scale[1]
+        num_attributes = x.shape[1]
+        if num_attributes > num_pixels:
+            raise ValueError(
+                f"Error: Attributes can't be wrapped in {self.scale}, "
+                f"scale. Please use a higher scale."
+            )
+
+        x_data = x.values
+        ranking_feature = self.__generate_feature_distance_ranking(data=x_data)
+        self.coordinate, ranking_image = self.__generate_matrix_distance_ranking(
+            num_r=self.scale[0], num_c=self.scale[1], num=x_data.shape[1]
+        )
+        self.index, err = self.__training(source=ranking_feature, target=ranking_image)
+
+        self.min_id = int(np.argmin(err))
         cell_of_feature = np.argsort(self.index[self.min_id, :].astype(int))
-        self._build_features_mapping(x.columns,np.column_stack((cell_of_feature//self.scale[1],cell_of_feature%self.scale[1])))
+        self._build_features_mapping(
+            x.columns,
+            np.column_stack(
+                (cell_of_feature // self.scale[1], cell_of_feature % self.scale[1])
+            ),
+        )
 
-    def _transformAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
-        # Check if the dimensions are correct ( Attributes => Scale[n,m].size )
-        numPixels = self.scale[0] * self.scale[1]
-        numAttributes = x.shape[1]
-        if numAttributes > numPixels:
-            raise ValueError(f"Error: Attributes can't be wrapped in {self.scale}, scale. Please user higher scale.")
+    def _transformAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]) -> None:
+        """
+        Transform tabular data into images using the learned mapping.
 
-        X = x.values 
-        Y = y.values if y is not None else None
+        Validates that the image grid can hold all features, arranges each
+        sample according to the optimized feature order, saves the images, and
+        exports the feature positions to CSV.
+
+        Args:
+            x (pd.DataFrame): Tabular data to transform, n_samples by
+                n_features.
+            y (pd.DataFrame | None): Targets used as image labels. May be
+                ``None``.
+
+        Raises:
+            ValueError: If the number of attributes exceeds the scale grid
+                size.
+        """
+
+        num_pixels = self.scale[0] * self.scale[1]
+        num_attributes = x.shape[1]
+        if num_attributes > num_pixels:
+            raise ValueError(
+                f"Error: Attributes can't be wrapped in {self.scale}, "
+                f"scale. Please use a higher scale."
+            )
+
+        x_data = x.values
+        y_data = y.values if y is not None else None
 
         self.__generate_image_data(
-            data=X,
+            data=x_data,
             index=self.index[self.min_id, :],
             num_row=self.scale[0],
             num_column=self.scale[1],
             coord=self.coordinate,
-            labels=Y
+            labels=y_data,
         )
         self._features_mapping_to_csv()
