@@ -818,7 +818,7 @@ class IGTD(MappingMethod):
         x_data = x.values
         ranking_feature = self.__generate_feature_distance_ranking(data=x_data)
         self.coordinate, ranking_image = self.__generate_matrix_distance_ranking(
-            num_r=self.scale[0], num_c=self.scale[1], num=x_data.shape[1]
+            num_rows=self.scale[0], num_columns=self.scale[1], num_features=x_data.shape[1]
         )
         self.index, err = self.__training(source=ranking_feature, target=ranking_image)
 
