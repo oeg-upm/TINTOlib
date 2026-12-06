@@ -1,9 +1,8 @@
-"""
-IGTD module.
+"""IGTD module.
 
 Implements the IGTD (Image Generator for Tabular Data) mapping method: a
 tabular-to-image transformation that assigns features to pixels of a compact
-2D image according to their similarity, preserving neighborhood structures
+2D structures according to their similarity, preserving neighborhood structures
 for DL models.
 """
 
@@ -27,9 +26,9 @@ _DEFAULT_TRANSFORMER: object = object()
 
 
 class IGTD(MappingMethod):
-    """
-    IGTD: Transforms tabular data into compact 2D images by assigning
-    features to pixels based on similarity. It minimizes feature-pixel ranking
+    """IGTD: Transforms tabular data into compact 2D structures.
+    
+    Assigning features to pixels based on similarity. It minimizes feature-pixel ranking
     differences, preserving neighborhood structures effectively.
 
     Args:
@@ -93,7 +92,7 @@ class IGTD(MappingMethod):
     DEFAULT_ERROR_FUNCTION = "squared"
     # The maximum steps that the algorithm should run if it never converges.
     DEFAULT_MAX_STEPS = 1000
-    # Number of steps for checking gain on the objective function to determine convergence.
+    # Steps for checking gain on the objective function to determine convergence.
     DEFAULT_VAL_STEPS = 50
     # The threshold to determine whether switch should happen.
     DEFAULT_SWITCH_THRESHOLD = 0
@@ -126,8 +125,7 @@ class IGTD(MappingMethod):
         cmap: str = DEFAULT_CMAP,
         random_seed: Optional[int] = DEFAULT_RANDOM_SEED,
     ):
-        """
-        Initialize the IGTD mapping method.
+        """Initialize the IGTD mapping method.
 
         All parameters are documented in the class docstring.
         """
@@ -155,8 +153,7 @@ class IGTD(MappingMethod):
         self.random_seed = random_seed
 
     def __generate_feature_distance_ranking(self, data: np.ndarray) -> np.ndarray:
-        """
-        Generate the ranking of distances/dissimilarities between features.
+        """Generate the ranking of distances/dissimilarities between features.
 
         Args:
             data (np.ndarray): Input data, shape ``(n_samples, n_features)``.
@@ -168,7 +165,6 @@ class IGTD(MappingMethod):
         Raises:
             ValueError: If ``fea_dist_method`` is not one of the valid methods.
         """
-
         valid_methods = [
             "Pearson",
             "Spearman",
@@ -212,8 +208,7 @@ class IGTD(MappingMethod):
         return ranking
 
     def __compute_feature_dissimilarity(self, data: np.ndarray) -> np.ndarray:
-        """
-        Compute the pairwise dissimilarity matrix between features.
+        """Compute the pairwise dissimilarity matrix between features.
 
         Args:
             data (np.ndarray): Input data, shape ``(n_samples, n_features)``.
@@ -226,7 +221,6 @@ class IGTD(MappingMethod):
             ValueError: If ``fea_dist_method`` is 'set' and the data is not
                 binary.
         """
-
         if self.fea_dist_method == "Pearson":
             corr = np.abs(np.corrcoef(np.transpose(data)))
         elif self.fea_dist_method == "Spearman":
@@ -259,8 +253,8 @@ class IGTD(MappingMethod):
         return corr
 
     def __distance_to_dissimilarity(self, dist: np.ndarray) -> np.ndarray:
-        """
-        Normalize a pairwise distance matrix into a dissimilarity in [0, 1].
+        """Normalize a pairwise distance matrix into a dissimilarity in [0, 1].
+
         When every distance is zero (e.g. identical features) all pairs
         are maximally similar, i.e. dissimilarity 0, avoiding a division by
         zero.
@@ -270,17 +264,15 @@ class IGTD(MappingMethod):
 
         Returns:
             np.ndarray: Normalized dissimilarity matrix with values in [0, 1].
-        """
 
+        """
         max_dist = np.max(dist)
         if max_dist == 0:
             return np.zeros_like(dist, dtype=float)
         return dist / max_dist
 
     def __jaccard_similarity(self, data: np.ndarray) -> np.ndarray:
-        """
-        Compute the Jaccard similarity between binary features:
-        ``|A ∩ B| / |A ∪ B|``.
+        """Compute the Jaccard similarity between binary features:``|A ∩ B| / |A ∪ B|``.
 
         Pairs whose union is empty (both features are all-zero) are defined as
         maximally similar (similarity 1) to avoid a 0 / 0 division. Jaccard
@@ -297,7 +289,6 @@ class IGTD(MappingMethod):
         Raises:
             ValueError: If the data contains non-binary values.
         """
-
         if not np.all((data == 0) | (data == 1)):
             raise ValueError(
                 "fea_dist_method 'set' requires binary data, but non-binary "
@@ -313,9 +304,7 @@ class IGTD(MappingMethod):
     def __generate_matrix_distance_ranking(
         self, num_rows: int, num_columns: int, num_features: int
     ) -> tuple:
-        """
-        Calculate the ranking of distances between all pairs of entries in a
-        matrix of size ``num_r`` by ``num_c``.
+        """Calculate the ranking of distances between all pairs of entries in a matrix.
 
         Args:
             num_rows (int): Number of rows in the matrix.
@@ -326,14 +315,13 @@ class IGTD(MappingMethod):
             tuple[tuple[np.ndarray, np.ndarray], np.ndarray]: A pair
             ``(coordinate, ranking)`` where ``coordinate`` contains the row and
             column coordinate arrays of length ``num_features`` and ``ranking`` is a
-            ``num_features`` by ``num_features`` matrix giving the ranking of pairwise pixel
-            distances.
+            ``num_features`` by ``num_features`` matrix giving the ranking of pairwise 
+            pixel distances.
 
         Raises:
             ValueError: If ``image_dist_method`` is not ``'Euclidean'`` or
             ``'Manhattan'``.
         """
-
         rr, cc = np.indices((num_rows, num_columns))
         coordinate = np.column_stack([rr.ravel(), cc.ravel()])[:num_features]
         coordinate = np.int64(coordinate)
@@ -361,9 +349,7 @@ class IGTD(MappingMethod):
     def _switch_optimization(
         self, source: np.ndarray, target: np.ndarray, diff: Callable
     ) -> tuple:
-        """
-        Switch-based optimization that rearranges rows/columns of ``source`` to
-        minimize the differences with ``target``.
+        """Switch-based optimization of ``source`` rows/columns.
 
         In each step, the algorithm picks the row that has not been switched
         for the longest time, evaluates all candidate swaps, and applies the
@@ -382,7 +368,6 @@ class IGTD(MappingMethod):
             feature order after step ``s`` and ``error_record`` holds the
             objective value after each step.
         """
-
         random_state = np.random.RandomState(seed=self.random_seed)
         source = source.copy()
         source_num_rows = source.shape[0]
@@ -447,8 +432,7 @@ class IGTD(MappingMethod):
     def __init_switch_optimization_state(
         self, source: np.ndarray, target: np.ndarray, diff: Callable
     ) -> tuple:
-        """
-        Initialize the mutable state of the switch optimization.
+        """Initialize the mutable state of the switch optimization.
 
         Args:
             source (np.ndarray): Symmetric ranking matrix with zero diagonal.
@@ -459,7 +443,6 @@ class IGTD(MappingMethod):
             tuple: ``(index, index_record, error_by_row, dim_indexes,
             features_step_record, error_record, previous_error)``.
         """
-
         source_num_rows = source.shape[0]
         tril_id = np.tril_indices(source_num_rows, k=-1)
         index = np.arange(source_num_rows)
@@ -491,8 +474,7 @@ class IGTD(MappingMethod):
     def __select_row_to_switch(
         self, features_step_record: np.ndarray, random_state: np.random.RandomState
     ) -> int:
-        """
-        Select the row that has not been switched for the longest time.
+        """Select the row that has not been switched for the longest time.
 
         Ties are broken randomly using ``random_state``.
 
@@ -505,7 +487,6 @@ class IGTD(MappingMethod):
         Returns:
             int: Index of the selected row.
         """
-
         min_step = np.min(features_step_record)
         features_candidates_idxs = np.where(features_step_record == min_step)[0]
         chosen = random_state.permutation(len(features_candidates_idxs))[0]
@@ -519,9 +500,7 @@ class IGTD(MappingMethod):
         feature_selected_idx: int,
         diff: Callable,
     ) -> np.ndarray:
-        """
-        Evaluate the error change of swapping the selected row with every
-        other row.
+        """Evaluate the error change of swapping the selected row with every other row.
 
         Args:
             source (np.ndarray): Current symmetric ranking matrix.
@@ -537,7 +516,6 @@ class IGTD(MappingMethod):
             of swapping ``feature_selected_idx`` with row ``k`` (``inf`` for
             the selected row itself).
         """
-
         source_num_rows = source.shape[0]
         delta = np.full(source_num_rows, np.inf)
 
@@ -592,8 +570,7 @@ class IGTD(MappingMethod):
         diff: Callable,
         previous_error: float,
     ) -> float:
-        """
-        Apply the best switch found and update the per-row error.
+        """Apply the best switch found and update the per-row error.
 
         The per-row error update uses the pre-swap values of ``source``. Rows
         and columns ``i`` and ``j`` are then swapped, preserving symmetry.
@@ -621,7 +598,6 @@ class IGTD(MappingMethod):
         Returns:
             float: Objective value after applying the switch.
         """
-
         if feature_selected_idx < feature_candidate_idx:
             i, j = feature_selected_idx, feature_candidate_idx
         else:
@@ -691,9 +667,8 @@ class IGTD(MappingMethod):
         return step_error
 
     def __check_optimization_convergence(self, error_record: list, step: int) -> bool:
-        """
-        Check whether the optimization has converged.
-
+        """Check whether the optimization has converged.
+        
         Convergence occurs when no relative gain of at least ``min_gain`` is
         observed over the last ``val_step`` steps.
 
@@ -704,7 +679,6 @@ class IGTD(MappingMethod):
         Returns:
             bool: ``True`` if the algorithm should stop, ``False`` otherwise.
         """
-
         if step <= self.val_step:
             return False
 
@@ -713,8 +687,7 @@ class IGTD(MappingMethod):
         return bool(np.sum((baseline - recent) / baseline >= self.min_gain) == 0)
 
     def __training(self, source: np.ndarray, target: np.ndarray) -> tuple:
-        """
-        Select the error measure and launch the switch optimization.
+        """Select the error measure and launch the switch optimization.
 
         Args:
             source (np.ndarray): Feature distance ranking matrix.
@@ -727,7 +700,6 @@ class IGTD(MappingMethod):
         Raises:
             ValueError: If ``error`` is not ``'abs'`` or ``'squared'``.
         """
-
         if self.error == "abs":
             diff = np.abs
         elif self.error == "squared":
@@ -742,9 +714,9 @@ class IGTD(MappingMethod):
     def __generate_image_data(
         self, data, index, num_row, num_column, coord, labels
     ) -> tuple:
-        """
-        Generate the data in image format according to the rearrangement
-        indices. It saves the data sample-by-sample in both txt files and
+        """Generate the data in image format according to the rearrangement indices.
+        
+        It saves the data sample-by-sample in both txt files and
         image files.
 
         Args:
@@ -765,7 +737,6 @@ class IGTD(MappingMethod):
             across samples) and ``samples`` are the names of the sample
             indices.
         """
-
         if isinstance(data, pd.DataFrame):
             samples = data.index.map(str)
             data = data.values
@@ -788,9 +759,7 @@ class IGTD(MappingMethod):
         return image_data, samples
 
     def _fitAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]) -> None:
-        """
-        Fit IGTD to the tabular data by learning the feature-to-pixel
-        arrangement.
+        """Fit IGTD to the tabular data by learning the feature-to-pixel arrangement.
 
         Validates that the image grid can hold all features, computes the
         feature and image distance rankings, runs the switch optimization, and
@@ -806,7 +775,6 @@ class IGTD(MappingMethod):
             ValueError: If the number of attributes exceeds the scale grid
                 size.
         """
-
         num_pixels = self.scale[0] * self.scale[1]
         num_attributes = x.shape[1]
         if num_attributes > num_pixels:
@@ -818,7 +786,9 @@ class IGTD(MappingMethod):
         x_data = x.values
         ranking_feature = self.__generate_feature_distance_ranking(data=x_data)
         self.coordinate, ranking_image = self.__generate_matrix_distance_ranking(
-            num_rows=self.scale[0], num_columns=self.scale[1], num_features=x_data.shape[1]
+            num_rows=self.scale[0],
+            num_columns=self.scale[1],
+            num_features=x_data.shape[1]
         )
         self.index, err = self.__training(source=ranking_feature, target=ranking_image)
 
@@ -832,8 +802,7 @@ class IGTD(MappingMethod):
         )
 
     def _transformAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]) -> None:
-        """
-        Transform tabular data into images using the learned mapping.
+        """Transform tabular data into images using the learned mapping.
 
         Validates that the image grid can hold all features, arranges each
         sample according to the optimized feature order, saves the images, and
@@ -848,8 +817,8 @@ class IGTD(MappingMethod):
         Raises:
             ValueError: If the number of attributes exceeds the scale grid
                 size.
+                
         """
-
         num_pixels = self.scale[0] * self.scale[1]
         num_attributes = x.shape[1]
         if num_attributes > num_pixels:
