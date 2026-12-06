@@ -566,47 +566,24 @@ class Clusters(AbstractImageMethod):
         self.predictMix=[]
         self.kdeDistributions=[]
     
-    def __xTransforImage(self,x):
-        
-        """
-        - It handles two possible cases depending on the type of data stored in x.
-        - x is list:
-            - It will construct an image with three color channels.
-            - Create an “empty” channel in case channels are missing.
-            - For each block/channel k in the list, it normalizes it and converts it into a 2D image.
-            - Scaling/normalization: The goal is to map values to an image-friendly range (typically 0–255).
-            - Compute square dimension: We want to place the features on a square grid of size dim x dim.
-            - Zero-padding to complete the square: It copies the real features at the beginning and leaves the rest as zeros.
-            - Quantize and reshape into an image.
-            - At the end, listArrayIn is a list of tensors with shape (n, dim, dim) (one per available channel in the list).
-            - If there are fewer than 3 channels, pad them until reaching 3 channels.
-            - Stack them into a single tensor with 3 channels.
-        - x not is list:
-            - Grayscale image (one channel).
-            - Reorder the features if the algorithm is k-means or k-medoids. The goal is to keep “related” features close together when converting 
-              them into an image.
-            - Convert the feature vector into a 2D grid.
-        """
-        
-        return self._to_uint8_safe(self.__xTransformPreQuant(x))
+    def _build_image_tensor(self, x, *, quantize: bool):
+        """Build uint8 (channel-wise quantized) or pre-quantization float64 image tensors.
 
-    def __xTransformPreQuant(self, x):
-        """Build the float64 image tensor immediately prior to uint8 quantization.
-
-        Values are on the [0, 255] scale produced by the fitted training
-        MinMaxScaler (and may fall outside [0, 255] on unseen data before
-        clipping). Padding positions and unused mixMethod channels are 0.0.
+        When ``quantize=True`` (default PNG and uint8 NPY paths), each channel is
+        quantized to ``uint8`` before stacking so ``mixMethod`` never allocates a
+        stacked ``(N, dim, dim, 3)`` ``float64`` RGB buffer.
         """
         listArrayIn = []
 
         if isinstance(x, list):
+            pad_dtype = np.uint8 if quantize else np.float64
             emptyChanel = np.zeros(
                 (
                     x[0].shape[0],
                     int(np.ceil(np.sqrt(x[0].shape[1])))
                     * int(np.ceil(np.sqrt(x[0].shape[1]))),
                 ),
-                dtype=np.float64,
+                dtype=pad_dtype,
             )
             for i, k in enumerate(x):
                 xTrans = self.minmaxList[i].transform(k)
@@ -617,7 +594,10 @@ class Clusters(AbstractImageMethod):
                     raise ValueError(
                         "Non-finite pixel intensities detected (NaN or infinity)."
                     )
-                listArrayIn.append(arrayIn.reshape(-1, dim, dim))
+                channel_arr = arrayIn.reshape(-1, dim, dim)
+                if quantize:
+                    channel_arr = self._to_uint8_safe(channel_arr)
+                listArrayIn.append(channel_arr)
             for i in range(len(x), 3):
                 listArrayIn.append(emptyChanel.reshape(-1, dim, dim))
             out = np.stack([listArrayIn[0], listArrayIn[1], listArrayIn[2]], axis=-1)
@@ -634,8 +614,43 @@ class Clusters(AbstractImageMethod):
                     "Non-finite pixel intensities detected (NaN or infinity)."
                 )
             out = arrayIn.reshape(-1, dim, dim)
+            if quantize:
+                out = self._to_uint8_safe(out)
 
         return out
+
+    def __xTransforImage(self,x):
+        
+        """
+        - It handles two possible cases depending on the type of data stored in x.
+        - x is list:
+            - It will construct an image with three color channels.
+            - Create an “empty” channel in case channels are missing.
+            - For each block/channel k in the list, it normalizes it and converts it into a 2D image.
+            - Scaling/normalization: The goal is to map values to an image-friendly range (typically 0–255).
+            - Compute square dimension: We want to place the features on a square grid of size dim x dim.
+            - Zero-padding to complete the square: It copies the real features at the beginning and leaves the rest as zeros.
+            - Quantize each channel to uint8 before stacking into the 3-channel tensor.
+            - At the end, listArrayIn is a list of uint8 tensors with shape (n, dim, dim).
+            - If there are fewer than 3 channels, pad them until reaching 3 uint8 channels.
+            - Stack them into a single uint8 tensor with 3 channels.
+        - x not is list:
+            - Grayscale image (one channel).
+            - Reorder the features if the algorithm is k-means or k-medoids. The goal is to keep “related” features close together when converting 
+              them into an image.
+            - Convert the feature vector into a 2D uint8 grid.
+        """
+        
+        return self._build_image_tensor(x, quantize=True)
+
+    def __xTransformPreQuant(self, x):
+        """Build the float64 image tensor immediately prior to uint8 quantization.
+
+        Values are on the [0, 255] scale produced by the fitted training
+        MinMaxScaler (and may fall outside [0, 255] on unseen data before
+        clipping). Padding positions and unused mixMethod channels are 0.0.
+        """
+        return self._build_image_tensor(x, quantize=False)
     
     def __centroidsOrder(self,centroids):
         
@@ -1280,11 +1295,26 @@ class Clusters(AbstractImageMethod):
                 ) from exc
     
         # All compatibility checks passed.
+        # Validate npy_dtype before mutating the object; legacy states without
+        # npy_dtype resolve to default_npy_dtype ('uint8') regardless of the
+        # receiver instance's prior configuration.
+        if "npy_dtype" in variables:
+            loaded_npy_dtype = variables["npy_dtype"]
+            if (
+                not isinstance(loaded_npy_dtype, str)
+                or loaded_npy_dtype not in self.NPY_DTYPES
+            ):
+                raise ValueError(
+                    f"Invalid npy_dtype {loaded_npy_dtype!r} in saved state. "
+                    f"Allowed values are: {self.NPY_DTYPES}"
+                )
+        else:
+            loaded_npy_dtype = self.default_npy_dtype
+
         # Restore state only after successful validation.
         for key, value in variables.items():
             setattr(self, key, value)
-        if not hasattr(self, "npy_dtype"):
-            self.npy_dtype = self.default_npy_dtype
+        self.npy_dtype = loaded_npy_dtype
     
         if self.verbose:
             print(

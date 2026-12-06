@@ -102,7 +102,8 @@ report = convert_images(
 - Requires explicit `target_format` (`"npy"` or `"png"`).
 - Deterministic sorted order by relative POSIX path; preserves subdirectory hierarchy and file stems.
 - Ignores files not matching the source extension (e.g., `.csv`, `.json`, `.txt`) and never modifies or deletes originals.
-- Performs pre-flight collision detection (including case-insensitive filesystem collisions) and overwrite checks before writing any file.
+- Performs pre-flight collision, full ancestor-chain symlink/confinement (including destination root, nested subdirectories, sidecars, and explicit/implicit manifests), and overwrite checks before writing any file (ordinary local filesystem checks; does not guarantee protection against concurrent external writers/TOCTOU adversaries).
+- Wraps per-file directory preparation inside the per-file error handler so ordinary directory errors record cleanly when `stop_on_error=False`.
 - Returns a structured report dict with `total_discovered`, `converted_count`, `error_count`, `ignored_count`, `records`, and `errors` (and optionally writes `conversion_report.json` when `manifest=True`).
 
 ---
