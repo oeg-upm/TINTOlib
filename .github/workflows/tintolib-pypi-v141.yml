@@ -1,0 +1,69 @@
+name: TINTOlib 1.4.1 - publish frozen assets to PyPI
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: tintolib-pypi-v1-4-1-one-shot
+  cancel-in-progress: false
+
+jobs:
+  publish-verified-artifacts:
+    name: Verify exact GitHub Release assets and publish once via OIDC
+    if: github.repository == 'oeg-upm/TINTOlib' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Authenticate tag, release and frozen distributions
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          REPO='oeg-upm/TINTOlib'
+          RELEASE='v1.4.1'
+          MERGE_SHA='d6283cd7f15946183f5ab7edc8b547aa39a5fbc4'
+          WHEEL_SHA='0f5325e902fcb5e8e6a7a4300210865cfe6e602673a1005c164a6bccca08b0d7'
+          SDIST_SHA='b6f21f15d6c47ccff195053c0438a30d79d631f679a57c2f9c0ccdaa8dbb1772'
+          WHEEL='tintolib-1.4.1-py3-none-any.whl'
+          SDIST='tintolib-1.4.1.tar.gz'
+
+          STATUS="$(curl --silent --show-error --location --retry 0 --connect-timeout 10 --max-time 30 -o /dev/null -w '%{http_code}' 'https://pypi.org/pypi/TINTOlib/1.4.1/json')"
+          [ "$STATUS" = 404 ] || { echo 'HOLD_PYPI_VERSION_EXISTS_OR_STATUS_UNEXPECTED'; exit 2; }
+
+          TAG_REF="$(gh api "repos/$REPO/git/ref/tags/$RELEASE")"
+          TAG_TYPE="$(jq -r '.object.type' <<< "$TAG_REF")"
+          TAG_SHA="$(jq -r '.object.sha' <<< "$TAG_REF")"
+          [ "$TAG_TYPE" = tag ] || { echo 'HOLD_TAG_NOT_ANNOTATED'; exit 2; }
+          TAG_OBJECT="$(gh api "repos/$REPO/git/tags/$TAG_SHA")"
+          jq -e --arg target "$MERGE_SHA" --arg tag "$RELEASE" \
+            '.tag == $tag and .object.type == "commit" and .object.sha == $target' \
+            <<< "$TAG_OBJECT" >/dev/null
+
+          RELEASE_JSON="$(gh api "repos/$REPO/releases/tags/$RELEASE")"
+          jq -e --arg tag "$RELEASE" --arg wh "sha256:$WHEEL_SHA" --arg sd "sha256:$SDIST_SHA" \
+            --arg wheel "$WHEEL" --arg sdist "$SDIST" '
+              .tag_name == $tag and .draft == false and .prerelease == false and
+              ([.assets[].name] | sort) == ([$wheel, $sdist] | sort) and
+              ([.assets[] | select(.name == $wheel and .state == "uploaded" and .size == 111096) | .digest] == [$wh]) and
+              ([.assets[] | select(.name == $sdist and .state == "uploaded" and .size == 159149) | .digest] == [$sd])
+            ' <<< "$RELEASE_JSON" >/dev/null
+
+          mkdir dist
+          gh release download "$RELEASE" --repo "$REPO" --dir dist --pattern "$WHEEL"
+          gh release download "$RELEASE" --repo "$REPO" --dir dist --pattern "$SDIST"
+          [ "$(find dist -maxdepth 1 -type f | wc -l | tr -d ' ')" = 2 ]
+          [ "$(wc -c < "dist/$WHEEL" | tr -d ' ')" = 111096 ]
+          [ "$(wc -c < "dist/$SDIST" | tr -d ' ')" = 159149 ]
+          printf '%s  %s\n%s  %s\n' "$WHEEL_SHA" "dist/$WHEEL" "$SDIST_SHA" "dist/$SDIST" | sha256sum --check
+          echo 'RELEASE_141_FROZEN_ASSETS_VERIFIED_PASS_NO_BUILD'
+
+      - name: Publish the exact frozen distributions to PyPI via OIDC
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+        with:
+          packages-dir: dist/
