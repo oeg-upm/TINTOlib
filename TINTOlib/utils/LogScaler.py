@@ -59,8 +59,10 @@ class LogScaler(CustomTransformer):
             raise ValueError(f"The number of features not match with fitting set")
 
         z = X + np.abs(self.__min_by_feature) + 1
-        neg_inf = np.isneginf(z)
+        neg_inf = (z == -np.inf)
         z_safe = z.clip(1, None)
+        if hasattr(neg_inf, "fillna"):
+            neg_inf = neg_inf.fillna(False)
         if np.any(np.asarray(neg_inf)):
             if hasattr(z_safe, "mask"):
                 z_safe = z_safe.mask(neg_inf, np.nan)

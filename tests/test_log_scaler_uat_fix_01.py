@@ -280,5 +280,218 @@ class TestLogScalerUatFix01(unittest.TestCase):
         pd.testing.assert_frame_equal(sc.transform(train_df), baseline)
 
 
+    def test_nullable_pandas_mask_preserves_missing_and_saturation(self):
+        # Small complete synthetic TRAIN (positive denominator, never modified on transform)
+        base_train = {
+            "f_neg": [-0.5, 0.25, 1.5],   # min=-0.5 => shift = abs(min)+1 = 1.5
+            "f_pos": [0.0, 1.5, 3.0],     # min=0.0  => shift = abs(min)+1 = 1.0
+        }
+        train_idx = ["tr0", "tr1", "tr2"]
+        ho_idx = ["h0", "h1", "h2", "h3", "h4", "h5", "h6", "h7"]
+        cols = ["f_neg", "f_pos"]
+
+        def _ref_valid_value(x_val: float, min_val: float, max_norm: float, *, float32: bool = False) -> float:
+            z_v = float(np.float32(x_val) + np.float32(abs(min_val)) + np.float32(1.0)) if float32 else (x_val + abs(min_val) + 1.0)
+            if z_v <= 1.0:
+                return 0.0
+            if float32:
+                val = np.float32(np.log(np.float32(z_v))) / np.float32(max_norm)
+                return float(np.clip(val, np.float32(0.0), np.float32(1.0)))
+            return float(np.clip(np.log(z_v) / max_norm, 0.0, 1.0))
+
+        # 1 & 2. Nullable pandas Float64 and Float32: missing without -inf AND missing before -inf with real -inf
+        for dtype_name, is_f32 in (("Float64", False), ("Float32", True)):
+            tr_df = pd.DataFrame(
+                {c: pd.array(v, dtype=dtype_name) for c, v in base_train.items()},
+                index=train_idx,
+            )
+            tr_copy = tr_df.copy(deep=True)
+            scaler = LogScaler().fit(tr_df)
+            min_fit = scaler._LogScaler__min_by_feature.copy()
+            max_fit = scaler._LogScaler__max_by_feature_normalized
+            self.assertGreater(float(max_fit), 0.0)
+            # Historical formula dtype probe on strictly positive complete TRAIN
+            ref_probe = _historical_log_scaler_transform(tr_df, min_fit, max_fit)
+            expected_dtypes = list(ref_probe.dtypes)
+
+            # Subcase A: pd.NA and np.nan (converted to missing) with NO -inf (all-False mask after fillna)
+            with self.subTest(case="nullable_missing_no_neginf", dtype=dtype_name):
+                ho_df = pd.DataFrame(
+                    {
+                        "f_neg": pd.array([pd.NA, -2.0, -1.5, -1.0, -0.5, 0.5, 100.0, np.inf], dtype=dtype_name),
+                        "f_pos": pd.array([np.nan, -1.5, -1.0, -0.5, 0.0, 1.0, 100.0, np.inf], dtype=dtype_name),
+                    },
+                    index=ho_idx,
+                )
+                ho_copy = ho_df.copy(deep=True)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", RuntimeWarning)
+                    out = scaler.transform(ho_df)
+
+                self.assertEqual(len(caught), 0, f"Unexpected RuntimeWarning: {caught}")
+                self.assertIsInstance(out, pd.DataFrame)
+                self.assertEqual(list(out.index), ho_idx)
+                self.assertEqual(list(out.columns), cols)
+                self.assertEqual(list(out.dtypes), expected_dtypes)
+                self.assertTrue(all(isinstance(dt, (pd.Float32Dtype, pd.Float64Dtype)) for dt in out.dtypes))
+                # Row 0: pd.NA and np.nan must stay missing (not imputed)
+                self.assertTrue(bool(pd.isna(out.loc["h0", "f_neg"])))
+                self.assertTrue(bool(pd.isna(out.loc["h0", "f_pos"])))
+                # Rows 1..4: z<0, z==0, 0<z<1, z==1 => exact 0.0 saturation
+                for r in ("h1", "h2", "h3", "h4"):
+                    for c in cols:
+                        self.assertFalse(bool(pd.isna(out.loc[r, c])))
+                        self.assertEqual(float(out.loc[r, c]), 0.0)
+                # Row 5: finite z > 1 matches independent reference formula
+                for c, x_v, m_v in (("f_neg", 0.5, -0.5), ("f_pos", 1.0, 0.0)):
+                    self.assertFalse(bool(pd.isna(out.loc["h5", c])))
+                    exp_v = _ref_valid_value(x_v, m_v, float(max_fit), float32=is_f32)
+                    tol = 1e-6 if is_f32 else 0.0
+                    self.assertAlmostEqual(float(out.loc["h5", c]), exp_v, delta=tol)
+                # Row 6 (upper clip) and Row 7 (+inf preexisting upper clip) => exact 1.0
+                for r in ("h6", "h7"):
+                    for c in cols:
+                        self.assertFalse(bool(pd.isna(out.loc[r, c])))
+                        self.assertEqual(float(out.loc[r, c]), 1.0)
+                # Input & fitted state must remain untouched
+                pd.testing.assert_frame_equal(ho_df, ho_copy)
+                pd.testing.assert_frame_equal(tr_df, tr_copy)
+                pd.testing.assert_series_equal(scaler._LogScaler__min_by_feature, min_fit)
+                self.assertEqual(scaler._LogScaler__max_by_feature_normalized, max_fit)
+
+            # Subcase B: missing (pd.NA / np.nan) BEFORE -inf AND real -inf present
+            with self.subTest(case="nullable_missing_before_neginf", dtype=dtype_name):
+                ho_df = pd.DataFrame(
+                    {
+                        "f_neg": pd.array([pd.NA, -np.inf, -2.0, -1.5, -0.5, 0.5, 100.0, np.inf], dtype=dtype_name),
+                        "f_pos": pd.array([np.nan, -1.0, -np.inf, -0.25, 0.0, 1.0, 100.0, np.inf], dtype=dtype_name),
+                    },
+                    index=ho_idx,
+                )
+                ho_copy = ho_df.copy(deep=True)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", RuntimeWarning)
+                    out = scaler.transform(ho_df)
+
+                self.assertEqual(len(caught), 0, f"Unexpected RuntimeWarning: {caught}")
+                self.assertIsInstance(out, pd.DataFrame)
+                self.assertEqual(list(out.index), ho_idx)
+                self.assertEqual(list(out.columns), cols)
+                self.assertEqual(list(out.dtypes), expected_dtypes)
+                self.assertTrue(all(isinstance(dt, (pd.Float32Dtype, pd.Float64Dtype)) for dt in out.dtypes))
+                # Missing inputs and -inf must all remain missing (pd.isna True, NOT 0.0)
+                for r, c in (("h0", "f_neg"), ("h0", "f_pos"), ("h1", "f_neg"), ("h2", "f_pos")):
+                    self.assertTrue(bool(pd.isna(out.loc[r, c])), f"Expected missing at ({r}, {c})")
+                # Finite z <= 1 positions saturate cleanly to 0.0
+                for r, c in (("h1", "f_pos"), ("h2", "f_neg"), ("h3", "f_neg"), ("h3", "f_pos"), ("h4", "f_neg"), ("h4", "f_pos")):
+                    self.assertFalse(bool(pd.isna(out.loc[r, c])))
+                    self.assertEqual(float(out.loc[r, c]), 0.0)
+                # Finite z > 1 matches reference
+                for c, x_v, m_v in (("f_neg", 0.5, -0.5), ("f_pos", 1.0, 0.0)):
+                    self.assertFalse(bool(pd.isna(out.loc["h5", c])))
+                    exp_v = _ref_valid_value(x_v, m_v, float(max_fit), float32=is_f32)
+                    tol = 1e-6 if is_f32 else 0.0
+                    self.assertAlmostEqual(float(out.loc["h5", c]), exp_v, delta=tol)
+                # Upper clip & +inf => 1.0
+                for r in ("h6", "h7"):
+                    for c in cols:
+                        self.assertFalse(bool(pd.isna(out.loc[r, c])))
+                        self.assertEqual(float(out.loc[r, c]), 1.0)
+                pd.testing.assert_frame_equal(ho_df, ho_copy)
+                pd.testing.assert_series_equal(scaler._LogScaler__min_by_feature, min_fit)
+                self.assertEqual(scaler._LogScaler__max_by_feature_normalized, max_fit)
+
+        # 3. Mixed columns: pandas Float64 nullable + ordinary NumPy float64
+        with self.subTest(case="mixed_nullable_and_numpy_float64"):
+            tr_mix = pd.DataFrame(
+                {
+                    "c_null": pd.array([-0.5, 0.25, 1.5], dtype="Float64"),
+                    "c_np": np.array([0.0, 1.5, 3.0], dtype="float64"),
+                },
+                index=train_idx,
+            )
+            self.assertFalse(tr_mix.isna().to_numpy().any(), "Mixed TRAIN fixture must not be missing after indexing")
+            sc_mix = LogScaler().fit(tr_mix)
+            min_mix = sc_mix._LogScaler__min_by_feature.copy()
+            max_mix = float(sc_mix._LogScaler__max_by_feature_normalized)
+            self.assertGreater(max_mix, 0.0)
+            ref_mix_dtypes = list(_historical_log_scaler_transform(tr_mix, min_mix, max_mix).dtypes)
+
+            for with_neginf in (False, True):
+                ho_mix = pd.DataFrame(
+                    {
+                        "c_null": pd.array(
+                            [pd.NA, -np.inf if with_neginf else -2.0, -1.5, -0.5, 0.5, 100.0, np.inf],
+                            dtype="Float64",
+                        ),
+                        "c_np": np.array(
+                            [np.nan, -1.0, -np.inf if with_neginf else -0.5, 0.0, 1.0, 100.0, np.inf],
+                            dtype="float64",
+                        ),
+                    },
+                    index=["m0", "m1", "m2", "m3", "m4", "m5", "m6"],
+                )
+                self.assertEqual(ho_mix.isna().sum().tolist(), [1, 1], "Mixed HOLDOUT fixture must retain exactly the intended missing entries")
+                ho_mix_copy = ho_mix.copy(deep=True)
+                out_mix = sc_mix.transform(ho_mix)
+
+                self.assertIsInstance(out_mix, pd.DataFrame)
+                self.assertEqual(list(out_mix.index), ["m0", "m1", "m2", "m3", "m4", "m5", "m6"])
+                self.assertEqual(list(out_mix.columns), ["c_null", "c_np"])
+                self.assertEqual(list(out_mix.dtypes), ref_mix_dtypes)
+                self.assertEqual(out_mix["c_null"].dtype, pd.Float64Dtype())
+
+                self.assertTrue(bool(pd.isna(out_mix.loc["m0", "c_null"])))
+                self.assertTrue(bool(pd.isna(out_mix.loc["m0", "c_np"])))
+                if with_neginf:
+                    self.assertTrue(bool(pd.isna(out_mix.loc["m1", "c_null"])))
+                    self.assertTrue(bool(pd.isna(out_mix.loc["m2", "c_np"])))
+                else:
+                    self.assertEqual(float(out_mix.loc["m1", "c_null"]), 0.0)
+                    self.assertEqual(float(out_mix.loc["m2", "c_np"]), 0.0)
+                self.assertEqual(float(out_mix.loc["m1", "c_np"]), 0.0)
+                self.assertEqual(float(out_mix.loc["m2", "c_null"]), 0.0)
+                self.assertEqual(float(out_mix.loc["m3", "c_null"]), 0.0)
+                self.assertEqual(float(out_mix.loc["m3", "c_np"]), 0.0)
+                self.assertEqual(float(out_mix.loc["m4", "c_null"]), _ref_valid_value(0.5, -0.5, max_mix))
+                self.assertEqual(float(out_mix.loc["m4", "c_np"]), _ref_valid_value(1.0, 0.0, max_mix))
+                for r in ("m5", "m6"):
+                    self.assertEqual(float(out_mix.loc[r, "c_null"]), 1.0)
+                    self.assertEqual(float(out_mix.loc[r, "c_np"]), 1.0)
+                pd.testing.assert_frame_equal(ho_mix, ho_mix_copy)
+                pd.testing.assert_series_equal(sc_mix._LogScaler__min_by_feature, min_mix)
+
+        # 4. Conventional ndarray control (float64 and float32, no fillna attribute on mask)
+        tr_np_base = np.array([[-0.5, 0.0], [0.25, 1.5], [1.5, 3.0]], dtype=np.float64)
+        for dt, is_f32 in ((np.float64, False), (np.float32, True)):
+            with self.subTest(case="ndarray_control", dtype=str(dt)):
+                tr_a = tr_np_base.astype(dt)
+                sc_a = LogScaler().fit(tr_a)
+                max_a = float(sc_a._LogScaler__max_by_feature_normalized)
+                ho_a = np.array(
+                    [
+                        [np.nan, -np.inf],
+                        [-2.0, -1.0],
+                        [-0.5, 0.0],
+                        [0.5, 1.0],
+                        [100.0, np.inf],
+                    ],
+                    dtype=dt,
+                )
+                ho_a_copy = ho_a.copy()
+                out_a = sc_a.transform(ho_a)
+                self.assertIsInstance(out_a, np.ndarray)
+                self.assertEqual(out_a.dtype, dt)
+                self.assertEqual(out_a.shape, ho_a.shape)
+                self.assertTrue(bool(np.isnan(out_a[0, 0])))
+                self.assertTrue(bool(np.isnan(out_a[0, 1])))
+                np.testing.assert_array_equal(out_a[1:3], np.zeros((2, 2), dtype=dt))
+                tol = 1e-6 if is_f32 else 0.0
+                self.assertAlmostEqual(float(out_a[3, 0]), _ref_valid_value(0.5, -0.5, max_a, float32=is_f32), delta=tol)
+                self.assertAlmostEqual(float(out_a[3, 1]), _ref_valid_value(1.0, 0.0, max_a, float32=is_f32), delta=tol)
+                np.testing.assert_array_equal(out_a[4], np.ones(2, dtype=dt))
+                np.testing.assert_array_equal(ho_a, ho_a_copy)
+
+
 if __name__ == "__main__":
     unittest.main()
