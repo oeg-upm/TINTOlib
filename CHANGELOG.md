@@ -28,6 +28,7 @@ TINTOlib 1.4.1 adds native numerical NumPy (`.npy`) and separated dual PNG/NPY (
 - Added best-effort backup-and-restore rollback (syncing backup copies before restoring file permissions) for existing targets in `TINTOlib.utils.image_io._atomic_group` when `overwrite=True` fails mid-group during ordinary single-process execution.
 - Resolved missing `npy_dtype` in legacy `Clusters.loadHyperparameters` state dictionaries to `default_npy_dtype` (`"uint8"`) before applying state, independent of the receiving instance's previous settings.
 - Quantized `Clusters` `mixMethod` channels to `uint8` before stacking on default PNG and `uint8` NPY/`both` paths, reserving full `float64` RGB tensor stacking for explicit `npy_dtype="float64"`.
+- Saturated finite lower out-of-range arguments in `TINTOlib.utils.LogScaler.transform` (`z = X + abs(min_by_feature) + 1`) at `1` before `np.log`, mapping finite `z <= 0` (e.g., holdout values below training minima in `Fotomics` NPY/`both` exports) to `0.0` without `NaN` or `RuntimeWarning` while remaining mathematically identical for all finite `z > 0`, preserving `NaN`/`-inf` propagation (not masking non-finite lower inputs as `0.0`), and retaining preexisting upper clipping (`[0, 1]`), fitted state, and pickle schema.
 
 ## 1.4.0 - 2026-11-21
 
