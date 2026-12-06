@@ -78,8 +78,8 @@ PATCHED = [
     ),
     (
         "BIE", BIE, bie_module,
-        ["problem", "transformer", "verbose", "precision", "zoom", "correlated"],
-        dict(problem=None, verbose=None, precision=32, zoom=1, correlated=True),
+        ["problem", "transformer", "verbose", "precision", "zoom", "correlated", "format"],
+        dict(problem=None, verbose=None, precision=32, zoom=1, correlated=True, format="png"),
     ),
     (
         "BarGraph", BarGraph, bargraph_module,

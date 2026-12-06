@@ -1,7 +1,10 @@
+import os
+from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from TINTOlib.abstractImageMethod import AbstractImageMethod
+import TINTOlib.utils.constants as constants
 
 ###########################################################
 ################    MappingMethod    ##############################
@@ -31,8 +34,9 @@ class MappingMethod(AbstractImageMethod):
             Multiplication factor determining the size of the saved image relative to the original size.
             Default is 1. Valid values: integer > 0.
        format : str, optional
-           Output format using images with matplotlib with [0,255] range for pixel or using npy format.
-           Default is images with format 'png'.
+           Output format: 'png' (default, matplotlib image with cmap), 'npy' (float64 raster),
+           or 'both' (paired legacy PNG in ``png/`` and float64 NPY in ``npy/`` from a single
+           rasterization, with ``image_exports.csv`` manifest).
        cmap : str, optional
            color map to use with matplotlib.
 
@@ -48,6 +52,12 @@ class MappingMethod(AbstractImageMethod):
         self.zoom=zoom
         if(self.cmap!=None and self.cmap not in plt.colormaps()):
             raise Exception('cmap must be in matplotlib colormaps')
+
+    def _supports_npy_export(self) -> bool:
+        return type(self)._img_to_file is MappingMethod._img_to_file
+
+    def _supports_dual_export(self) -> bool:
+        return type(self)._img_to_file is MappingMethod._img_to_file
 
     def _build_features_mapping(self, features, features_positions):
         """
@@ -68,8 +78,17 @@ class MappingMethod(AbstractImageMethod):
         Returns:
 
         """
-        filepath = self.folder + "/features_positions.csv"
-        self._features_mapping.to_csv(filepath, index=False)
+        filepath = os.path.join(self.folder, "features_positions.csv")
+        if self.format == constants.both_format:
+            from TINTOlib.utils.image_io import _atomic_group
+
+            _atomic_group(
+                [(filepath, lambda p: self._features_mapping.to_csv(p, index=False))],
+                overwrite=False,
+            )
+            self._register_dual_artifact(filepath)
+        else:
+            self._features_mapping.to_csv(filepath, index=False)
 
     def _get_features_mapping(self, features=None, columns_names=True):
         """
@@ -90,7 +109,22 @@ class MappingMethod(AbstractImageMethod):
                 else:
                     return self._features_mapping.iloc[features]
 
+    def _img_to_files(self, image_matrix, png_file, npy_file):
+        from TINTOlib.utils.image_io import _validate_native_dual, _write_native_pair
+
+        image_matrix = _validate_native_dual(image_matrix, self.zoom)
+        if self.zoom != 1:
+            image_matrix = np.repeat(
+                np.repeat(image_matrix, self.zoom, axis=0), self.zoom, axis=1
+            )
+        _write_native_pair(image_matrix, png_file, npy_file, cmap=self.cmap)
+
     def _img_to_file(self,image_matrix,file):
+        if self.format == constants.both_format:
+            npy_file = str(Path(file).with_suffix("." + constants.npy_format))
+            self._img_to_files(image_matrix, file, npy_file)
+            return
+
         if(self.zoom!=1):
             image_matrix = np.repeat(np.repeat(image_matrix, self.zoom, axis=0), self.zoom, axis=1)
 

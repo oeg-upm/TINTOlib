@@ -1,0 +1,1507 @@
+"""Explicit numeric image I/O, bidirectional PNG/NPY conversion, and scaling utilities.
+
+This module provides:
+- Single-image and controlled batch directory conversion between PNG and NPY
+  (``png_to_npy``, ``npy_to_png``, ``convert_images``).
+- Explicit raster serialization and loading (``save_raster``, ``load_image``,
+  ``load_images``).
+- Optional fixed-bounds scalar normalization, clipping, and quantization
+  (``RasterScale``), trained strictly on caller-supplied TRAIN rasters or
+  explicit bounds without refitting on transform.
+
+Design contracts:
+- Preserves native channels, alpha, and values by default; any channel
+  replication, alpha removal, layout transposition, clipping, or scaling must
+  be requested explicitly.
+- Supports 8-bit single-frame PNG in modes ``L``, ``RGB``, and ``RGBA``, and
+  numeric NPY v1.0/v2.0 arrays with dtypes ``uint8``, ``float32``, or
+  ``float64`` (never ``allow_pickle=True``).
+- Distinguishes exact discrete pixel round-trips (``PNG uint8 <-> NPY uint8``)
+  from approximate floating-point quantization/reconstruction
+  (``NPY float32/64 -> PNG uint8 -> NPY``).
+- Never attempts to recover scalar values from colormapped PNGs (e.g. viridis)
+  and never performs tabular feature inversion (IMG2TAB-01 is out of scope).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import stat
+import struct
+import tempfile
+import warnings
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+__all__ = [
+    "RasterScale",
+    "png_to_npy",
+    "npy_to_png",
+    "convert_images",
+    "save_raster",
+    "load_image",
+    "load_images",
+]
+
+# Preventive bounds for individual disk reads/outputs (including expansion/padding).
+# In-memory TRAIN batches passed to RasterScale.fit are caller-managed.
+_MAX_ELEMENTS = 16_777_216
+_MAX_FILE_BYTES = 256 * 1024 * 1024
+_SCHEMA = 1
+
+
+def _flag(value, name):
+    if not isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a boolean (got {type(value).__name__})")
+    return bool(value)
+
+
+def _int(value, name, minimum=0):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"{name} must be an integer (got {type(value).__name__})")
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum} (got {value})")
+    return int(value)
+
+
+def _real(value, name):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise TypeError(f"{name} must be a real number (got {type(value).__name__})")
+    try:
+        value = float(value)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} is not finite") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"{name} is not finite (got {value})")
+    return value
+
+
+def _dtype(dtype):
+    dtype = np.dtype(dtype)
+    if dtype.fields is not None or dtype.subdtype is not None or not (
+        (dtype.kind == "u" and dtype.itemsize == 1)
+        or (dtype.kind == "f" and dtype.itemsize in (4, 8))
+    ):
+        raise ValueError(
+            f"Unsupported dtype {dtype!r}; supported dtypes are uint8, float32, and float64"
+        )
+    return dtype
+
+
+def _float_dtype(dtype, default=np.float32):
+    resolved = _dtype(default if dtype is None else dtype)
+    if resolved.kind != "f":
+        raise ValueError(
+            f"Expected a floating-point dtype (float32 or float64), got {resolved}"
+        )
+    return resolved
+
+
+def _size(shape):
+    if not shape or any(
+        isinstance(d, (bool, np.bool_)) or not isinstance(d, (int, np.integer)) or d <= 0
+        for d in shape
+    ):
+        raise ValueError(f"Empty or invalid raster shape: {shape}")
+    if math.prod(int(d) for d in shape) > _MAX_ELEMENTS:
+        raise ValueError(
+            f"Raster shape {tuple(int(d) for d in shape)} exceeds the individual element limit ({_MAX_ELEMENTS})"
+        )
+
+
+def _array(a, *, disk_limit=True):
+    a = np.asarray(a)
+    _dtype(a.dtype)
+    if a.size == 0:
+        raise ValueError("Empty raster is not supported")
+    if disk_limit:
+        _size(a.shape)
+    if not np.isfinite(a).all():
+        raise ValueError("Non-finite values (NaN or Inf) detected in raster")
+    return a
+
+
+def _layout(shape, layout):
+    # Only 2D HW can be inferred unambiguously. 3D arrays may be HWC, CHW, or NHW.
+    if layout is None and len(shape) == 2:
+        layout = "HW"
+    if layout == "HW" and len(shape) == 2:
+        return layout
+    if layout == "HWC" and len(shape) == 3 and shape[-1] in (1, 3, 4):
+        return layout
+    if layout == "CHW" and len(shape) == 3 and shape[0] in (1, 3, 4):
+        return layout
+    raise ValueError(
+        f"Specify an unambiguous single-image layout ('HW', 'HWC', or 'CHW') "
+        f"compatible with shape {tuple(shape)} (got layout={layout!r})"
+    )
+
+
+def _scalar(a, layout):
+    a = _array(a, disk_limit=False)
+    if (layout == "HW" and a.ndim == 2) or (layout == "NHW" and a.ndim == 3):
+        return a
+    raise ValueError(
+        f"Scalar raster operations require explicit layout 'HW' (2D) or 'NHW' (3D); "
+        f"got layout={layout!r} with shape {a.shape}"
+    )
+
+
+def _finite_cast(a, dtype):
+    dtype = _dtype(dtype)
+    if dtype.kind == "u" and a.dtype != np.uint8:
+        raise ValueError(
+            "Converting floating-point values to uint8 requires explicit quantization"
+        )
+    with np.errstate(over="ignore", invalid="ignore"):
+        result = a.astype(dtype, copy=False)
+    if not np.isfinite(result).all():
+        raise ValueError(f"Non-finite values produced after casting to {dtype}")
+    return result
+
+
+def _path(path, extension=None):
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw:
+        raise TypeError("Path must be a non-empty string or os.PathLike[str]")
+    p = Path(raw)
+    if extension is not None and p.suffix.lower() != extension:
+        raise ValueError(f"Expected a {extension} path, got {p}")
+    return p
+
+
+def _read_size(f):
+    st = os.fstat(f.fileno())
+    if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_FILE_BYTES:
+        raise ValueError(
+            f"Input must be a regular file within the size limit ({_MAX_FILE_BYTES} bytes)"
+        )
+    return st.st_size
+
+
+def _read_png(path):
+    path = _path(path, ".png")
+    if not path.is_file():
+        raise ValueError(f"Input must be an existing regular PNG file: {path}")
+    with path.open("rb") as f:
+        _read_size(f)
+        header = f.read(33)
+        if (
+            len(header) != 33
+            or header[:8] != b"\x89PNG\r\n\x1a\n"
+            or header[8:16] != b"\x00\x00\x00\x0dIHDR"
+        ):
+            raise ValueError(f"Invalid PNG signature or IHDR chunk: {path}")
+        w, h, depth, color, compression, filtering, interlace = struct.unpack(
+            ">IIBBBBB", header[16:29]
+        )
+        modes = {0: ("L", 1), 2: ("RGB", 3), 6: ("RGBA", 4)}
+        if (
+            depth != 8
+            or color not in modes
+            or compression != 0
+            or filtering != 0
+            or interlace not in (0, 1)
+        ):
+            raise ValueError(
+                "Only 8-bit L, RGB, and RGBA PNG images are supported; "
+                "palette (P), LA, sub-byte, and 16-bit PNGs are rejected"
+            )
+        mode, c = modes[color]
+        _size((h, w, c))
+        f.seek(0)
+        with Image.open(f) as im:
+            if (
+                im.format != "PNG"
+                or im.mode != mode
+                or im.size != (w, h)
+                or getattr(im, "n_frames", 1) != 1
+            ):
+                raise ValueError(
+                    f"Unexpected PNG mode/size or multi-frame PNG: {path}"
+                )
+            if "transparency" in im.info:
+                raise ValueError(
+                    "PNG tRNS transparency chunk is unsupported; supply an explicit RGBA PNG"
+                )
+            a = np.array(im)
+        expected = (h, w) if mode == "L" else (h, w, c)
+        if a.dtype != np.uint8 or a.shape != expected:
+            raise ValueError("Decoded PNG array differs from declared IHDR metadata")
+    return a, "HW" if c == 1 else "HWC"
+
+
+def _read_npy(path, layout=None):
+    path = _path(path, ".npy")
+    if not path.is_file():
+        raise ValueError(f"Input must be an existing regular NPY file: {path}")
+    with path.open("rb") as f:
+        length = _read_size(f)
+        version = np.lib.format.read_magic(f)
+        if version == (1, 0):
+            shape, _, dtype = np.lib.format.read_array_header_1_0(
+                f, max_header_size=10000
+            )
+        elif version == (2, 0):
+            shape, _, dtype = np.lib.format.read_array_header_2_0(
+                f, max_header_size=10000
+            )
+        else:
+            raise ValueError(
+                f"Only NPY header versions 1.0 and 2.0 are supported (got {version})"
+            )
+        dtype = _dtype(dtype)
+        layout = _layout(shape, layout)
+        _size(shape)
+        expected_bytes = f.tell() + math.prod(shape) * dtype.itemsize
+        if length != expected_bytes:
+            raise ValueError(
+                f"NPY file size ({length} bytes) does not match declared payload ({expected_bytes} bytes)"
+            )
+        f.seek(0)
+        a = np.load(f, allow_pickle=False, max_header_size=10000)
+        if a.shape != shape or a.dtype != dtype:
+            raise ValueError("Loaded NPY payload differs from declared header")
+    return _array(a), layout
+
+
+def _atomic_group(pairs, *, overwrite=False):
+    """Stage all outputs in their target directories, fsync, then publish atomically.
+
+    When ``overwrite=False`` (default), publication uses ``os.link`` so existing
+    files can never be clobbered. On any Python exception, staged temporary files
+    and links published earlier in the same group are rolled back.
+    When ``overwrite=True``, targets must be non-existent or regular non-symlink
+    files and are published via ``os.replace``.
+    """
+    overwrite = _flag(overwrite, "overwrite")
+    pairs = [(Path(p), writer) for p, writer in pairs]
+    if not pairs:
+        raise ValueError("Empty output file group")
+    resolved_targets = [p.resolve() for p, _ in pairs]
+    if len(set(resolved_targets)) != len(pairs):
+        raise ValueError("Colliding output paths in atomic write group")
+    # Also guard case-insensitive collisions on macOS/Windows filesystems.
+    lowered_targets = [str(p).lower() for p in resolved_targets]
+    if len(set(lowered_targets)) != len(pairs):
+        raise ValueError("Case-insensitive colliding output paths in atomic write group")
+
+    staged = []
+    published = []
+    try:
+        for p, writer in pairs:
+            if not p.parent.is_dir():
+                raise FileNotFoundError(f"Output parent directory does not exist: {p.parent}")
+            if os.path.lexists(p):
+                if not overwrite:
+                    raise FileExistsError(f"Output already exists (overwrite=False): {p}")
+                if p.is_symlink() or not p.is_file():
+                    raise ValueError(
+                        f"Refusing to overwrite symlink or non-regular file: {p}"
+                    )
+            fd, tmp_name = tempfile.mkstemp(prefix=".tintolib-", suffix=".tmp", dir=p.parent)
+            os.close(fd)
+            tmp = Path(tmp_name)
+            staged.append((p, tmp))
+            writer(tmp)
+            with tmp.open("rb+") as f:
+                os.fsync(f.fileno())
+
+        for p, tmp in staged:
+            if overwrite:
+                os.replace(tmp, p)
+            else:
+                os.link(tmp, p)
+                published.append((p, tmp))
+    except BaseException:
+        for p, tmp in reversed(published):
+            try:
+                if p.samefile(tmp):
+                    p.unlink()
+            except FileNotFoundError:
+                pass
+        raise
+    finally:
+        for _, tmp in staged:
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def _different_paths(src, dst):
+    if src.resolve() == dst.resolve() or (dst.exists() and src.samefile(dst)):
+        raise ValueError("Source and destination must be different files")
+
+
+def _npy_writer(a):
+    def write(p):
+        with p.open("wb") as f:
+            np.save(f, a, allow_pickle=False)
+
+    return write
+
+
+def _png_pixels(a, layout):
+    if a.dtype != np.uint8:
+        raise ValueError(
+            f"Direct PNG pixel writer requires uint8 array (got {a.dtype}); "
+            "for floating-point rasters use mode='linear' with explicit bounds or mode='legacy' with cmap"
+        )
+    if layout == "CHW":
+        a = np.moveaxis(a, 0, -1)
+    if a.ndim == 3 and a.shape[-1] == 1:
+        a = a[..., 0]
+    return np.ascontiguousarray(a)
+
+
+def _png_mode(a):
+    if a.ndim == 2:
+        return "L"
+    if a.ndim == 3 and a.shape[-1] in (3, 4):
+        return {3: "RGB", 4: "RGBA"}[a.shape[-1]]
+    raise ValueError(f"Unsupported PNG channel layout with shape {a.shape}")
+
+
+def _png_writer(a):
+    def write(p):
+        with Image.fromarray(a) as im:
+            im.save(p, format="PNG")
+
+    return write
+
+
+def _json_writer(record):
+    def write(p):
+        p.write_text(
+            json.dumps(record, sort_keys=True, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+    return write
+
+
+def _metadata(a, layout, representation, **extra):
+    return {
+        "schema_version": _SCHEMA,
+        "representation": representation,
+        "shape": list(a.shape),
+        "layout": layout,
+        "dtype": a.dtype.str,
+        "producer": "TINTOlib.utils.image_io",
+        "metadata_scope": "raster; not tabular inverse (IMG2TAB-01) or source PNG metadata",
+        **extra,
+    }
+
+
+def _emit(path, writer, *, metadata=False, record=None, overwrite=False):
+    metadata = _flag(metadata, "metadata")
+    pairs = [(path, writer)]
+    if metadata:
+        pairs.append((Path(str(path) + ".json"), _json_writer(record)))
+    _atomic_group(pairs, overwrite=overwrite)
+    return path
+
+
+def _validate_native_dual(image_matrix, zoom):
+    zoom = _int(zoom, "zoom", 1)
+    a = _array(image_matrix)
+    _layout(a.shape, "HW")
+    _size((a.shape[0] * zoom, a.shape[1] * zoom))
+    return a
+
+
+def _write_native_pair(image_matrix, png_path, npy_path=None, *, cmap):
+    """Write a paired legacy PNG and float64 NPY from one MappingMethod raster.
+
+    MappingMethod applies its own zoom exactly once before calling this helper.
+    PNG preserves matplotlib's legacy cmap and per-image autoscale; NPY preserves
+    the exact float64 scalar raster.
+    """
+    import matplotlib.pyplot as plt
+
+    a = _array(image_matrix)
+    _layout(a.shape, "HW")
+    png_path = _path(png_path, ".png")
+    npy_path = png_path.with_suffix(".npy") if npy_path is None else _path(npy_path, ".npy")
+    npy = np.ascontiguousarray(_finite_cast(a, np.float64))
+    _atomic_group(
+        [
+            (png_path, lambda p: plt.imsave(p, a, cmap=cmap, format="png")),
+            (npy_path, _npy_writer(npy)),
+        ],
+        overwrite=False,
+    )
+
+
+def _validate_bie_matrix(image_matrix):
+    arr = np.asarray(image_matrix)
+    if arr.ndim != 2 or arr.size == 0:
+        raise ValueError(f"BIE raster must be a non-empty 2D HW array (got shape {arr.shape})")
+    _size(arr.shape)
+    if not np.isfinite(arr).all():
+        raise ValueError("Non-finite values detected in BIE raster")
+    if not np.all((arr == 0) | (arr == 255)):
+        raise ValueError("BIE binary raster must contain only levels 0 and 255")
+    return np.ascontiguousarray(arr, dtype=np.uint8)
+
+
+def _write_bie_npy(image_matrix, npy_path, *, overwrite=True):
+    """Write a BIE/cBIE binary raster as uint8 NPY preserving exact {0, 255} levels."""
+    npy = _validate_bie_matrix(image_matrix)
+    npy_path = _path(npy_path, ".npy")
+    _atomic_group([(npy_path, _npy_writer(npy))], overwrite=overwrite)
+
+
+def _write_bie_pair(image_matrix, png_path, npy_path=None, *, zoom):
+    """Write paired legacy BIE PNG and uint8 NPY from one BIE/cBIE raster."""
+    import matplotlib.image
+
+    zoom = _int(zoom, "zoom", 1)
+    npy = _validate_bie_matrix(image_matrix)
+    png_path = _path(png_path, ".png")
+    npy_path = png_path.with_suffix(".npy") if npy_path is None else _path(npy_path, ".npy")
+    _atomic_group(
+        [
+            (
+                png_path,
+                lambda p: matplotlib.image.imsave(
+                    p, image_matrix, cmap="gray", format="png", dpi=zoom, vmin=0, vmax=1
+                ),
+            ),
+            (npy_path, _npy_writer(npy)),
+        ],
+        overwrite=False,
+    )
+
+
+def _validate_clusters_npy(npy_matrix, expected_dtype):
+    arr = np.asarray(npy_matrix)
+    if arr.ndim not in (2, 3) or arr.size == 0:
+        raise ValueError(
+            f"Clusters raster must be 2D (HW) or 3D (HWC with 3 channels); got shape {arr.shape}"
+        )
+    if arr.ndim == 3 and arr.shape[-1] != 3:
+        raise ValueError(f"Clusters RGB raster must have 3 channels; got shape {arr.shape}")
+    _size(arr.shape)
+    if not np.isfinite(arr).all():
+        raise ValueError("Non-finite values detected in Clusters raster")
+    target = _dtype(expected_dtype)
+    if target == np.dtype(np.uint8):
+        if arr.dtype != np.uint8:
+            raise ValueError(f"Expected uint8 Clusters raster, got {arr.dtype}")
+        return np.ascontiguousarray(arr, dtype=np.uint8)
+    return np.ascontiguousarray(_finite_cast(arr, target))
+
+
+def _write_clusters_npy(npy_matrix, npy_path, *, expected_dtype=np.uint8, overwrite=True):
+    """Write a Clusters raster (uint8 HW/HWC or opt-in pre-quantization float64) as NPY."""
+    npy = _validate_clusters_npy(npy_matrix, expected_dtype)
+    npy_path = _path(npy_path, ".npy")
+    _atomic_group([(npy_path, _npy_writer(npy))], overwrite=overwrite)
+
+
+def _write_clusters_pair(uint8_matrix, npy_matrix, png_path, npy_path=None, *, expected_dtype=np.uint8):
+    """Write paired legacy Clusters PNG (Pillow) and NPY from one rasterization pass."""
+    u8 = _validate_clusters_npy(uint8_matrix, np.uint8)
+    npy = _validate_clusters_npy(npy_matrix, expected_dtype)
+    png_path = _path(png_path, ".png")
+    npy_path = png_path.with_suffix(".npy") if npy_path is None else _path(npy_path, ".npy")
+
+    def _write_pil_png(p):
+        img = Image.fromarray(np.uint8(np.squeeze(u8)))
+        img.save(p, format="PNG")
+
+    _atomic_group(
+        [
+            (png_path, _write_pil_png),
+            (npy_path, _npy_writer(npy)),
+        ],
+        overwrite=False,
+    )
+
+
+def _diagnostics(u):
+    below = int(np.count_nonzero(u < 0.0))
+    above = int(np.count_nonzero(u > 1.0))
+    clipped = below + above
+    cells = int(u.size)
+    return {
+        "cells": cells,
+        "below_zero": below,
+        "above_one": above,
+        "exact_zero": int(np.count_nonzero(u == 0.0)),
+        "exact_one": int(np.count_nonzero(u == 1.0)),
+        "clipped_count": clipped,
+        "clipped_fraction": float(clipped / cells) if cells else 0.0,
+        "scope": "all native raster cells; no support mask inferred",
+    }
+
+
+def _represent(u, representation, *, dtype=None):
+    if representation == "normalized":
+        out_dtype = _float_dtype(dtype, default=np.float32)
+        return _finite_cast(u, out_dtype)
+    if representation == "clipped":
+        out_dtype = _float_dtype(dtype, default=np.float32)
+        return _finite_cast(np.clip(u, 0.0, 1.0), out_dtype)
+    if representation == "quantized":
+        if dtype is not None and _dtype(dtype) != np.dtype(np.uint8):
+            raise ValueError("representation='quantized' always produces uint8")
+        return np.rint(np.clip(u, 0.0, 1.0) * 255.0).astype(np.uint8)
+    raise ValueError(
+        f"Unknown scalar representation {representation!r}; "
+        "expected 'raw', 'normalized', 'clipped', or 'quantized'"
+    )
+
+
+def _resolve_scale(bounds):
+    if isinstance(bounds, RasterScale):
+        return bounds
+    return RasterScale.from_bounds(bounds)
+
+
+class RasterScale:
+    """Optional declarative scalar bounds learned exclusively from TRAIN rasters.
+
+    Provides explicit transformations matching the FINAL-R03 representation family
+    without importing or executing historical experimental adapters:
+    - ``representation='raw'``: original finite scalar raster (optional float32/float64 cast).
+    - ``representation='normalized'`` (F0 profile): ``(z - a) / (b - a)`` without clipping
+      (default ``float32``, optional ``float64``).
+    - ``representation='clipped'`` (F1 profile): ``clip((z - a) / (b - a), 0, 1)``
+      (default ``float32``, optional ``float64``).
+    - ``representation='quantized'`` (P8 profile): ``rint(clip(u, 0, 1) * 255)`` as ``uint8``
+      using float64 ties-to-even rounding.
+
+    ``RasterScale`` is an optional utility; simple native exports and ``uint8``
+    PNG/NPY conversions do not require it. ``transform`` never refits bounds.
+    """
+
+    def __init__(self):
+        self._bounds = None
+
+    @property
+    def bounds(self):
+        if self._bounds is None:
+            raise RuntimeError("Fit RasterScale or supply bounds via from_bounds() before use")
+        return self._bounds
+
+    @classmethod
+    def from_bounds(cls, bounds):
+        if not isinstance(bounds, (tuple, list)) or len(bounds) != 2:
+            raise ValueError("bounds must be a 2-element tuple or list (a, b)")
+        a, b = (_real(v, "bound") for v in bounds)
+        if b <= a or not math.isfinite(b - a):
+            raise ValueError(
+                f"Bounds must be finite with finite (b - a) > 0; got ({a}, {b})"
+            )
+        obj = cls()
+        obj._bounds = (a, b)
+        return obj
+
+    def fit(self, rasters, *, layout="HW"):
+        """Fit global scalar bounds (a, b) strictly on caller-supplied TRAIN rasters."""
+        self._bounds = None
+        a = _scalar(rasters, layout)
+        self._bounds = self.from_bounds((float(a.min()), float(a.max()))).bounds
+        return self
+
+    def fit_files(self, train_paths):
+        """Fit global scalar bounds from a stream of TRAIN scalar HW NPY files."""
+        self._bounds = None
+        lo, hi = math.inf, -math.inf
+        count = 0
+        for path in train_paths:
+            a, _ = _read_npy(path, "HW")
+            lo = min(lo, float(a.min()))
+            hi = max(hi, float(a.max()))
+            count += 1
+        if count == 0:
+            raise ValueError("No TRAIN raster paths supplied to fit_files")
+        self._bounds = self.from_bounds((lo, hi)).bounds
+        return self
+
+    def to_dict(self):
+        return {
+            "schema_version": _SCHEMA,
+            "kind": "scalar_minmax",
+            "bounds": list(self.bounds),
+        }
+
+    @classmethod
+    def from_dict(cls, state):
+        if (
+            not isinstance(state, dict)
+            or set(state) != {"schema_version", "kind", "bounds"}
+            or type(state["schema_version"]) is not int
+            or state["schema_version"] != _SCHEMA
+            or state["kind"] != "scalar_minmax"
+        ):
+            raise ValueError("Unsupported or malformed RasterScale state dictionary")
+        return cls.from_bounds(state["bounds"])
+
+    def _normalized(self, rasters, layout):
+        a, b = self.bounds
+        z = _scalar(rasters, layout).astype(np.float64, copy=False)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            u = (z - a) / (b - a)
+        if not np.isfinite(u).all():
+            raise ValueError("Non-finite normalized raster computed before clipping/rounding")
+        return u
+
+    def transform(
+        self,
+        rasters,
+        *,
+        layout="HW",
+        representation="normalized",
+        dtype=None,
+        return_diagnostics=False,
+    ):
+        """Transform scalar rasters using frozen bounds (never refits).
+
+        Parameters
+        ----------
+        rasters : array-like
+            2D (``layout='HW'``) or 3D (``layout='NHW'``) finite numeric raster(s).
+        layout : {'HW', 'NHW'}, default='HW'
+            Explicit input layout.
+        representation : {'raw', 'normalized', 'clipped', 'quantized'}, default='normalized'
+            Target representation. ``'normalized'`` corresponds to FINAL-R03 F0,
+            ``'clipped'`` to F1, and ``'quantized'`` to P8.
+        dtype : numpy.dtype or None, optional
+            Precision control. Defaults to preserving input dtype for ``'raw'``,
+            ``float32`` for ``'normalized'`` and ``'clipped'`` (``float64`` also
+            supported), and ``uint8`` for ``'quantized'``.
+        return_diagnostics : bool, default=False
+            If True, also return global exceedance/clipping counts.
+        """
+        return_diagnostics = _flag(return_diagnostics, "return_diagnostics")
+        if representation == "raw":
+            raw = _scalar(rasters, layout)
+            out = raw if dtype is None else _finite_cast(raw, dtype)
+            if not return_diagnostics:
+                return out
+            u = self._normalized(rasters, layout)
+            return out, _diagnostics(u)
+        if representation not in ("normalized", "clipped", "quantized"):
+            raise ValueError(
+                f"Unknown scalar representation {representation!r}; "
+                "expected 'raw', 'normalized', 'clipped', or 'quantized'"
+            )
+        u = self._normalized(rasters, layout)
+        out = _represent(u, representation, dtype=dtype)
+        if not return_diagnostics:
+            return out
+        return out, _diagnostics(u)
+
+    def inverse_transform(
+        self,
+        values,
+        *,
+        layout="HW",
+        representation="normalized",
+        dtype=np.float64,
+    ):
+        """Reconstruct approximate original-scale scalar values from a scaled raster.
+
+        Notes
+        -----
+        This reverses only the affine scale ``(a, b)``. It cannot recover
+        information lost to clipping, 8-bit quantization (in-range error up to
+        ``(b - a) / 510``), colormaps, or tabular-to-image encoding (IMG2TAB-01).
+        """
+        a, b = self.bounds
+        out_dtype = _float_dtype(dtype, default=np.float64)
+        arr = _scalar(values, layout)
+        if representation in ("normalized", "clipped"):
+            if arr.dtype.kind != "f":
+                raise ValueError(
+                    f"representation={representation!r} requires float32/float64 input"
+                )
+            u = arr.astype(np.float64, copy=False)
+        elif representation == "quantized":
+            if arr.dtype != np.uint8:
+                raise ValueError("representation='quantized' requires uint8 input")
+            u = arr.astype(np.float64) / 255.0
+        else:
+            raise ValueError(
+                f"Unsupported inverse_transform representation {representation!r}"
+            )
+        with np.errstate(over="ignore", invalid="ignore"):
+            rec = a + u * (b - a)
+        if not np.isfinite(rec).all():
+            raise ValueError("Non-finite values produced during scale inverse_transform")
+        return _finite_cast(rec, out_dtype)
+
+
+def _apply_channel_layout(a, layout, *, output_layout=None, channels=None, drop_opaque_alpha=False):
+    drop_opaque_alpha = _flag(drop_opaque_alpha, "drop_opaque_alpha")
+    if output_layout is not None and output_layout not in ("HW", "HWC", "CHW"):
+        raise ValueError(f"output_layout must be 'HW', 'HWC', or 'CHW' (got {output_layout!r})")
+    if layout == "HW":
+        a = a[..., None]
+    elif layout == "CHW":
+        a = np.moveaxis(a, 0, -1)
+    if drop_opaque_alpha:
+        if a.shape[-1] != 4 or a.dtype != np.uint8 or not np.all(a[..., 3] == 255):
+            raise ValueError(
+                "drop_opaque_alpha=True is only permitted for fully opaque uint8 RGBA images (alpha == 255)"
+            )
+        a = a[..., :3]
+    if channels is not None:
+        channels = _int(channels, "channels", 1)
+        if channels not in (1, 3, 4):
+            raise ValueError(f"channels must be 1, 3, or 4 (got {channels})")
+        if a.shape[-1] == 1 and channels == 3:
+            _size((*a.shape[:2], 3))
+            a = np.repeat(a, 3, axis=-1)
+        elif a.shape[-1] != channels:
+            raise ValueError(
+                f"Cannot convert {a.shape[-1]} channels to {channels}; "
+                "implicit luminance conversion or alpha removal is forbidden"
+            )
+    if output_layout is None:
+        target = "HWC" if (layout == "HW" and a.shape[-1] > 1) else layout
+    else:
+        target = output_layout
+    if target == "HW" and a.shape[-1] != 1:
+        raise ValueError(
+            "output_layout='HW' requires a single-channel image; "
+            "no implicit RGB/RGBA-to-grayscale conversion is performed"
+        )
+    return a, target
+
+
+def save_raster(
+    raster,
+    destination,
+    *,
+    layout=None,
+    representation="raw",
+    scale=None,
+    dtype=None,
+    metadata=False,
+    overwrite=False,
+):
+    """Save an explicit numeric raster to ``.npy`` or a compatible ``uint8`` ``.png``.
+
+    Parameters
+    ----------
+    raster : array-like
+        Finite numeric array (``uint8``, ``float32``, or ``float64``).
+    destination : str or Path
+        Target ``.npy`` or ``.png`` path. Parent directory must already exist.
+    layout : {'HW', 'HWC', 'CHW'} or None, optional
+        Explicit layout (only 2D ``'HW'`` is inferred automatically).
+    representation : {'raw', 'normalized', 'clipped', 'quantized'}, default='raw'
+        ``'raw'`` preserves dtype unless ``dtype`` is specified. Other modes
+        require an explicit ``RasterScale`` and scalar ``'HW'`` input.
+    scale : RasterScale or None, optional
+        Required for ``'normalized'``, ``'clipped'``, and ``'quantized'``; forbidden for ``'raw'``.
+    dtype : numpy.dtype or None, optional
+        Explicit output dtype (e.g. ``np.float32`` or ``np.float64`` for ``'raw'``,
+        ``'normalized'``, ``'clipped'``; ``np.uint8`` for ``'quantized'``).
+    metadata : bool, default=False
+        If True, write a companion JSON sidecar ``<destination>.json``.
+    overwrite : bool, default=False
+        Protect existing files by default.
+    """
+    path = _path(destination)
+    a = _array(raster)
+    layout = _layout(a.shape, layout)
+    details = {
+        "source_shape": list(a.shape),
+        "source_layout": layout,
+        "source_dtype": a.dtype.str,
+    }
+    if representation == "raw":
+        if scale is not None:
+            raise ValueError("representation='raw' cannot be combined with scale")
+        if dtype is not None:
+            a = _finite_cast(a, dtype)
+    else:
+        if not isinstance(scale, RasterScale) or layout != "HW":
+            raise ValueError(
+                "Controlled scalar representations require a RasterScale and scalar 'HW' input"
+            )
+        a, diagnostics = scale.transform(
+            a,
+            layout="HW",
+            representation=representation,
+            dtype=dtype,
+            return_diagnostics=True,
+        )
+        details.update(
+            {
+                "scale": scale.to_dict(),
+                "diagnostics": diagnostics,
+                "rounding": "nearest_ties_even" if representation == "quantized" else None,
+                "clipping": representation in ("clipped", "quantized"),
+            }
+        )
+
+    suffix = path.suffix.lower()
+    if suffix == ".npy":
+        writer = _npy_writer(np.ascontiguousarray(a))
+    elif suffix == ".png":
+        a = _png_pixels(a, layout)
+        layout = "HW" if a.ndim == 2 else "HWC"
+        writer = _png_writer(a)
+        details.update({"png_bit_depth": 8, "png_mode": _png_mode(a)})
+    else:
+        raise ValueError(f"Output path must have extension '.png' or '.npy' (got {path})")
+
+    return _emit(
+        path,
+        writer,
+        metadata=metadata,
+        record=_metadata(a, layout, representation, **details),
+        overwrite=overwrite,
+    )
+
+
+def png_to_npy(
+    source,
+    destination=None,
+    *,
+    normalized=False,
+    dtype=None,
+    bounds=None,
+    channels=None,
+    output_layout=None,
+    drop_opaque_alpha=False,
+    metadata=False,
+    overwrite=False,
+):
+    """Convert an 8-bit PNG (``L``, ``RGB``, or ``RGBA``) to an NPY array.
+
+    Default behavior preserves exact decoded ``uint8`` pixels, channels, alpha,
+    and native layout (``HW`` for ``L``, ``HWC`` for ``RGB``/``RGBA``).
+
+    For floating-point reconstruction from a linear-quantized grayscale ``L`` PNG,
+    pass explicit ``bounds=(a, b)`` (or a ``RasterScale``) and target ``dtype``.
+    This uses the exact same affine inverse (``RasterScale.inverse_transform``)
+    verified by ``npy_to_png(..., mode='linear', exact=True)``: for arbitrary
+    floating-point rasters it is approximate (in-range error ``<= (b - a) / 510``);
+    for rasters accepted with ``exact=True`` it reproduces numerically equal
+    values in the original dtype (numerical value equality does not imply PNG
+    byte/metadata identity). Colormapped RGB/RGBA PNGs (e.g. ``viridis``) are
+    rejected for ``bounds`` reconstruction because colormaps are not invertible
+    to scalar rasters.
+    """
+    normalized = _flag(normalized, "normalized")
+    if normalized and bounds is not None:
+        raise ValueError("Specify either normalized=True or bounds=(a, b), not both")
+
+    src = _path(source, ".png")
+    dst = _path(destination if destination is not None else src.with_suffix(".npy"), ".npy")
+    _different_paths(src, dst)
+
+    a, layout = _read_png(src)
+    source_mode = _png_mode(a)
+
+    if bounds is not None:
+        if source_mode != "L":
+            raise ValueError(
+                f"Linear scalar reconstruction with bounds requires an 8-bit grayscale 'L' PNG "
+                f"(got mode={source_mode!r}); colormapped RGB/RGBA PNGs cannot be inverted to scalar values"
+            )
+        scale = _resolve_scale(bounds)
+        out_dtype = _float_dtype(dtype, default=np.float64)
+        a = scale.inverse_transform(a, layout="HW", representation="quantized", dtype=out_dtype)
+        a, target = _apply_channel_layout(
+            a,
+            "HW",
+            output_layout=output_layout,
+            channels=channels,
+            drop_opaque_alpha=drop_opaque_alpha,
+        )
+        if target == "HW":
+            a = a[..., 0]
+        elif target == "CHW":
+            a = np.moveaxis(a, -1, 0)
+        a = np.ascontiguousarray(a)
+        lo, hi = scale.bounds
+        record = _metadata(
+            a,
+            target,
+            "reconstructed_linear",
+            approximate=True,
+            scale=scale.to_dict(),
+            divisor=255,
+            max_in_range_quantization_error=float((hi - lo) / 510.0),
+            source_png_bit_depth=8,
+            source_png_mode=source_mode,
+        )
+        return _emit(dst, _npy_writer(a), metadata=metadata, record=record, overwrite=overwrite)
+
+    a, target = _apply_channel_layout(
+        a,
+        layout,
+        output_layout=output_layout,
+        channels=channels,
+        drop_opaque_alpha=drop_opaque_alpha,
+    )
+    if normalized:
+        out_dtype = _float_dtype(dtype, default=np.float32)
+        a = _finite_cast(a.astype(np.float64) / 255.0, out_dtype)
+        rep = "normalized_pixels"
+        divisor = 255
+    else:
+        if dtype is not None and _dtype(dtype) != np.dtype(np.uint8):
+            raise ValueError(
+                "Raw PNG->NPY conversion preserves uint8 pixels; "
+                "pass normalized=True or explicit bounds=(a, b) for floating-point output"
+            )
+        rep = "decoded_pixels"
+        divisor = None
+
+    if target == "HW":
+        a = a[..., 0]
+    elif target == "CHW":
+        a = np.moveaxis(a, -1, 0)
+    a = np.ascontiguousarray(a)
+
+    return _emit(
+        dst,
+        _npy_writer(a),
+        metadata=metadata,
+        record=_metadata(
+            a,
+            target,
+            rep,
+            divisor=divisor,
+            source_png_bit_depth=8,
+            source_png_mode=source_mode,
+        ),
+        overwrite=overwrite,
+    )
+
+
+def npy_to_png(
+    source,
+    destination=None,
+    *,
+    layout=None,
+    mode="pixels",
+    bounds=None,
+    out_of_range="error",
+    cmap=None,
+    exact=False,
+    metadata=False,
+    overwrite=False,
+):
+    """Convert an NPY raster to an 8-bit PNG with explicit precision/clipping policy.
+
+    Modes
+    -----
+    - ``mode='pixels'`` (default): lossless writing of ``uint8`` arrays
+      (``HW``, ``HWC``, or ``CHW`` with 1, 3, or 4 channels). Rejects floating-point
+      inputs so no silent autoscaling or clipping occurs.
+    - ``mode='linear'``: explicit linear quantization of a scalar ``HW`` raster
+      against ``bounds=(a, b)`` (or a ``RasterScale``) to 8-bit grayscale ``L`` PNG.
+      ``out_of_range='error'`` (default) rejects out-of-bounds values;
+      ``out_of_range='clip'`` enables explicit clipping.
+      Pass ``exact=True`` to require strict numerical round-trip equality in the
+      source dtype using the exact same inverse affine transformation as
+      ``png_to_npy(..., bounds=bounds, dtype=source_dtype)`` (for integer inputs
+      such as ``uint8``, comparison is performed in ``float64`` without integer
+      truncation so fractional losses cannot be masked). Clipping is forbidden
+      when ``exact=True``. Numerical value equality does not imply PNG file-byte
+      or metadata identity, nor scalar recovery from colormaps.
+    - ``mode='legacy'``: visual-only matplotlib ``imsave`` with an explicit ``cmap``
+      and per-image autoscale; emits a ``UserWarning`` and is not numerically
+      invertible.
+    """
+    exact = _flag(exact, "exact")
+
+    src = _path(source, ".npy")
+    dst = _path(destination if destination is not None else src.with_suffix(".png"), ".png")
+    _different_paths(src, dst)
+    a, layout = _read_npy(src, layout)
+
+    if out_of_range not in ("error", "clip"):
+        raise ValueError(f"out_of_range must be 'error' or 'clip' (got {out_of_range!r})")
+
+    if mode == "pixels":
+        if bounds is not None or cmap is not None or out_of_range != "error":
+            raise ValueError(
+                "mode='pixels' does not accept bounds, cmap, or out_of_range='clip'"
+            )
+        q = _png_pixels(a, layout)
+        record = _metadata(
+            q,
+            "HW" if q.ndim == 2 else "HWC",
+            "decoded_pixels",
+            exact=True,
+            exactness_criterion="decoded_uint8_pixels_equal",
+            exactness_scope="decoded pixels only; PNG file bytes/metadata are not preserved",
+            png_bit_depth=8,
+            png_mode=_png_mode(q),
+            source_shape=list(a.shape),
+            source_layout=layout,
+            source_dtype=a.dtype.str,
+        )
+        writer = _png_writer(q)
+    elif mode == "linear":
+        if layout != "HW" or bounds is None or cmap is not None:
+            raise ValueError(
+                "mode='linear' requires scalar 'HW' layout, explicit bounds (or RasterScale), and cmap=None"
+            )
+        if exact and out_of_range == "clip":
+            raise ValueError("exact=True cannot be combined with out_of_range='clip'")
+        scale = _resolve_scale(bounds)
+        u = scale._normalized(a, "HW")
+        diag = _diagnostics(u)
+        if out_of_range == "error" and (diag["below_zero"] or diag["above_one"]):
+            raise ValueError(
+                f"Raster has {diag['clipped_count']} value(s) outside declared bounds "
+                f"{scale.bounds}; set out_of_range='clip' to clip explicitly"
+            )
+        q = _represent(u, "quantized")
+        if exact:
+            if a.dtype.kind == "f":
+                reconstructed = scale.inverse_transform(
+                    q, layout="HW", representation="quantized", dtype=a.dtype
+                )
+                exact_match = bool(np.array_equal(reconstructed, a))
+                max_abs_err = float(
+                    np.max(
+                        np.abs(
+                            reconstructed.astype(np.float64) - a.astype(np.float64)
+                        )
+                    )
+                )
+            else:
+                # Compare integer inputs in float64 without integer truncation so
+                # fractional quantization error can never be masked.
+                reconstructed_f64 = scale.inverse_transform(
+                    q, layout="HW", representation="quantized", dtype=np.float64
+                )
+                source_f64 = a.astype(np.float64)
+                exact_match = bool(np.array_equal(reconstructed_f64, source_f64))
+                max_abs_err = float(np.max(np.abs(reconstructed_f64 - source_f64)))
+            if not exact_match:
+                raise ValueError(
+                    f"Raster is not exactly reconstructible in original dtype {a.dtype} "
+                    f"from 8-bit PNG quantization with bounds={scale.bounds} "
+                    f"(max absolute reconstruction error={max_abs_err:.6g})"
+                )
+        lo, hi = scale.bounds
+        record = _metadata(
+            q,
+            "HW",
+            "quantized",
+            exact=exact,
+            exactness_criterion="roundtrip_equal_in_source_dtype" if exact else None,
+            exactness_scope=(
+                "numerical values only; PNG file bytes/metadata are not preserved "
+                "and colormaps are not invertible"
+            ),
+            scale=scale.to_dict(),
+            diagnostics=diag,
+            clipping_policy=out_of_range,
+            rounding="nearest_ties_even",
+            max_theoretical_in_range_error=float((hi - lo) / 510.0),
+            png_bit_depth=8,
+            png_mode="L",
+            source_shape=list(a.shape),
+            source_layout=layout,
+            source_dtype=a.dtype.str,
+        )
+        writer = _png_writer(q)
+    elif mode == "legacy":
+        if (
+            layout != "HW"
+            or bounds is not None
+            or not isinstance(cmap, str)
+            or out_of_range != "error"
+            or exact
+        ):
+            raise ValueError(
+                "mode='legacy' requires scalar 'HW' layout, an explicit matplotlib cmap, "
+                "bounds=None, out_of_range='error', and exact=False"
+            )
+        import matplotlib.pyplot as plt
+
+        if cmap not in plt.colormaps():
+            raise ValueError(f"Unknown matplotlib colormap: {cmap!r}")
+        warnings.warn(
+            "mode='legacy' applies per-image autoscale and a colormap; "
+            "the resulting PNG is visual-only and not numerically invertible",
+            UserWarning,
+            stacklevel=2,
+        )
+        writer = lambda p: plt.imsave(p, a, cmap=cmap, format="png")
+        record = {
+            "schema_version": _SCHEMA,
+            "producer": "TINTOlib.utils.image_io",
+            "representation": "legacy_visualization",
+            "layout": "HWC",
+            "shape": [*a.shape, 4],
+            "dtype": np.dtype(np.uint8).str,
+            "source_layout": "HW",
+            "source_shape": list(a.shape),
+            "source_dtype": a.dtype.str,
+            "png_mode": "RGBA",
+            "png_bit_depth": 8,
+            "cmap": cmap,
+            "autoscale": "per_image",
+            "origin": plt.rcParams["image.origin"],
+            "source_bounds": [float(a.min()), float(a.max())],
+            "metadata_scope": "visual representation; not reversible",
+        }
+    else:
+        raise ValueError(
+            f"Unsupported mode {mode!r}; expected 'pixels', 'linear', or 'legacy'"
+        )
+
+    return _emit(dst, writer, metadata=metadata, record=record, overwrite=overwrite)
+
+
+def _discover_source_files(src_root, source_ext, *, recursive):
+    discovered = []
+    ignored_count = 0
+
+    def _walk(current_dir):
+        nonlocal ignored_count
+        entries = sorted(current_dir.iterdir(), key=lambda p: p.name)
+        for entry in entries:
+            if entry.is_symlink():
+                ignored_count += 1
+                continue
+            if entry.is_dir():
+                if recursive:
+                    _walk(entry)
+                continue
+            if entry.is_file():
+                if entry.suffix.lower() == source_ext:
+                    rel = entry.relative_to(src_root)
+                    discovered.append((rel, entry))
+                else:
+                    ignored_count += 1
+
+    _walk(src_root)
+    discovered.sort(key=lambda item: item[0].as_posix())
+    return discovered, ignored_count
+
+
+def convert_images(
+    source_dir,
+    destination_dir,
+    *,
+    target_format,
+    recursive=False,
+    overwrite=False,
+    metadata=False,
+    stop_on_error=False,
+    max_files=None,
+    manifest=False,
+    **convert_kwargs,
+):
+    """Batch-convert a directory (and optional subdirectories) between PNG and NPY.
+
+    Preserves relative paths, directory hierarchy, stems, and deterministic order.
+    Never modifies or removes source files, and ignores files whose extension
+    does not match the selected source format.
+
+    Parameters
+    ----------
+    source_dir : str or Path
+        Existing directory containing source images.
+    destination_dir : str or Path
+        Output root directory (created if missing after pre-flight validation).
+    target_format : {'npy', 'png'}
+        Explicit destination format: ``'npy'`` converts ``.png -> .npy``;
+        ``'png'`` converts ``.npy -> .png``.
+    recursive : bool, default=False
+        If True, traverse subdirectories while preserving relative paths.
+    overwrite : bool, default=False
+        Protect existing destination files by default (pre-flight ``FileExistsError``).
+    metadata : bool, default=False
+        Emit per-file ``.json`` metadata sidecars.
+    stop_on_error : bool, default=False
+        If True, re-raise on the first per-file conversion error; if False,
+        record errors in the returned report and continue with remaining files.
+    max_files : int or None, optional
+        Optional upper bound on discovered source files.
+    manifest : bool or str or Path, default=False
+        If True, writes ``conversion_report.json`` in ``destination_dir``. If a
+        path is provided, writes the JSON report to that exact path.
+    **convert_kwargs
+        Forwarded to ``png_to_npy`` or ``npy_to_png`` (e.g. ``mode='linear'``,
+        ``bounds=(a, b)``, ``out_of_range='clip'``, ``layout='HWC'``,
+        ``normalized=True``, ``dtype=np.float32``).
+
+    Returns
+    -------
+    dict
+        Deterministic conversion report with counts, per-file records, and errors.
+    """
+    recursive = _flag(recursive, "recursive")
+    overwrite = _flag(overwrite, "overwrite")
+    metadata = _flag(metadata, "metadata")
+    stop_on_error = _flag(stop_on_error, "stop_on_error")
+    if max_files is not None:
+        max_files = _int(max_files, "max_files", 1)
+
+    if target_format not in ("npy", "png"):
+        raise ValueError(
+            f"target_format must be explicitly 'npy' or 'png' (got {target_format!r})"
+        )
+    source_ext = ".png" if target_format == "npy" else ".npy"
+    target_ext = ".npy" if target_format == "npy" else ".png"
+    converter = png_to_npy if target_format == "npy" else npy_to_png
+
+    for forbidden_kw in ("overwrite", "metadata", "source", "destination"):
+        if forbidden_kw in convert_kwargs:
+            raise TypeError(
+                f"Pass {forbidden_kw!r} as an explicit convert_images argument, not in convert_kwargs"
+            )
+
+    src_root = _path(source_dir)
+    if not src_root.is_dir():
+        raise FileNotFoundError(f"source_dir must be an existing directory: {src_root}")
+    src_root = src_root.resolve()
+
+    dst_raw = _path(destination_dir)
+    if os.path.lexists(dst_raw) and (dst_raw.is_symlink() or not dst_raw.is_dir()):
+        raise ValueError(f"destination_dir must be a regular directory path: {dst_raw}")
+    dst_root = dst_raw.resolve()
+
+    if recursive and dst_root != src_root and dst_root.is_relative_to(src_root):
+        raise ValueError(
+            "destination_dir cannot be nested inside source_dir when recursive=True"
+        )
+
+    discovered, ignored_count = _discover_source_files(
+        src_root, source_ext, recursive=recursive
+    )
+    if max_files is not None and len(discovered) > max_files:
+        raise ValueError(
+            f"Discovered {len(discovered)} files, exceeding max_files={max_files}"
+        )
+
+    # Pre-flight collision and overwrite validation before creating/writing any output.
+    plan = []
+    seen_targets = {}
+    for rel_src, src_path in discovered:
+        rel_dst = rel_src.with_suffix(target_ext)
+        dst_path = dst_root / rel_dst
+        if dst_path.resolve() == src_path.resolve():
+            raise ValueError(f"Source and destination collide: {src_path}")
+        norm_key = rel_dst.as_posix().lower()
+        if norm_key in seen_targets:
+            raise ValueError(
+                f"Destination path collision: {seen_targets[norm_key]} and "
+                f"{rel_src.as_posix()} both map to {rel_dst.as_posix()}"
+            )
+        seen_targets[norm_key] = rel_src.as_posix()
+        if not overwrite:
+            if os.path.lexists(dst_path):
+                raise FileExistsError(
+                    f"Destination file already exists (overwrite=False): {dst_path}"
+                )
+            if metadata:
+                meta_path = Path(str(dst_path) + ".json")
+                if os.path.lexists(meta_path):
+                    raise FileExistsError(
+                        f"Destination metadata file already exists (overwrite=False): {meta_path}"
+                    )
+        plan.append((rel_src, src_path, rel_dst, dst_path))
+
+    manifest_path = None
+    if isinstance(manifest, (bool, np.bool_)):
+        if bool(manifest):
+            manifest_path = dst_root / "conversion_report.json"
+    elif manifest is not None:
+        manifest_path = _path(manifest, ".json").resolve()
+    else:
+        raise TypeError("manifest must be a bool or a .json path")
+
+    if manifest_path is not None:
+        if not overwrite and os.path.lexists(manifest_path):
+            raise FileExistsError(
+                f"Manifest file already exists (overwrite=False): {manifest_path}"
+            )
+        manifest_key = str(manifest_path).lower()
+        for _, _, _, dst_path in plan:
+            if str(dst_path.resolve()).lower() == manifest_key or (
+                metadata and str((Path(str(dst_path) + ".json")).resolve()).lower() == manifest_key
+            ):
+                raise ValueError(f"Manifest path collides with output file: {manifest_path}")
+
+    records = []
+    errors = []
+    converted_count = 0
+
+    for idx, (rel_src, src_path, rel_dst, dst_path) in enumerate(plan):
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            converter(
+                src_path,
+                dst_path,
+                metadata=metadata,
+                overwrite=overwrite,
+                **convert_kwargs,
+            )
+            converted_count += 1
+            records.append(
+                {
+                    "index": idx,
+                    "relative_source": rel_src.as_posix(),
+                    "relative_destination": rel_dst.as_posix(),
+                    "source": str(src_path),
+                    "destination": str(dst_path),
+                    "status": "ok",
+                    "error_type": None,
+                    "error": None,
+                }
+            )
+        except Exception as exc:
+            if stop_on_error:
+                raise
+            entry = {
+                "index": idx,
+                "relative_source": rel_src.as_posix(),
+                "relative_destination": rel_dst.as_posix(),
+                "source": str(src_path),
+                "destination": str(dst_path),
+                "status": "error",
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+            }
+            records.append(entry)
+            errors.append(entry)
+
+    report = {
+        "schema_version": _SCHEMA,
+        "source_dir": str(src_root),
+        "destination_dir": str(dst_root),
+        "source_format": source_ext.lstrip("."),
+        "target_format": target_format,
+        "recursive": recursive,
+        "overwrite": overwrite,
+        "metadata": metadata,
+        "total_discovered": len(plan),
+        "converted_count": converted_count,
+        "error_count": len(errors),
+        "ignored_count": ignored_count,
+        "records": records,
+        "errors": errors,
+    }
+
+    if manifest_path is not None:
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_group([(manifest_path, _json_writer(report))], overwrite=overwrite)
+
+    return report
+
+
+def load_image(
+    path,
+    *,
+    layout=None,
+    output_layout=None,
+    channels=None,
+    divisor=None,
+    dtype=None,
+    drop_opaque_alpha=False,
+    padding=(0, 0),
+    value_range=None,
+):
+    """Explicitly load a single PNG or NPY image as a contiguous NumPy array.
+
+    Raw values, dtype, and native channels are preserved by default. Any
+    scaling (``divisor``), channel replication (``channels=3`` from 1-channel),
+    opaque alpha removal (``drop_opaque_alpha=True``), layout transposition
+    (``output_layout='CHW'``), or zero-valued bottom/right ``padding`` must be
+    requested explicitly. ``value_range`` validates without clipping.
+    """
+    p = _path(path)
+    suffix = p.suffix.lower()
+    if suffix == ".png":
+        a, actual = _read_png(p)
+        if layout is not None and layout != actual:
+            raise ValueError(
+                f"PNG layout is fixed by decoded channels ({actual!r}); got layout={layout!r}"
+            )
+        layout = actual
+    elif suffix == ".npy":
+        a, layout = _read_npy(p, layout)
+    else:
+        raise ValueError(f"Input path must be '.png' or '.npy' (got {p})")
+
+    a, target = _apply_channel_layout(
+        a,
+        layout,
+        output_layout=output_layout,
+        channels=channels,
+        drop_opaque_alpha=drop_opaque_alpha,
+    )
+
+    if divisor is not None:
+        divisor = _real(divisor, "divisor")
+        if divisor <= 0.0:
+            raise ValueError(f"divisor must be strictly positive (got {divisor})")
+        out_dtype = _float_dtype(dtype, default=np.float32)
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            a = a.astype(np.float64) / divisor
+        if not np.isfinite(a).all():
+            raise ValueError("Non-finite scaled pixel values produced after division")
+        a = _finite_cast(a, out_dtype)
+    elif dtype is not None:
+        a = _finite_cast(a, dtype)
+
+    if not isinstance(padding, (tuple, list)) or len(padding) != 2:
+        raise ValueError("padding must be a 2-tuple (bottom, right)")
+    ph, pw = (_int(v, "padding") for v in padding)
+    _size((a.shape[0] + ph, a.shape[1] + pw, a.shape[2]))
+    if ph or pw:
+        a = np.pad(a, ((0, ph), (0, pw), (0, 0)), mode="constant", constant_values=0)
+
+    if value_range is not None:
+        if not isinstance(value_range, (tuple, list)) or len(value_range) != 2:
+            raise ValueError("value_range must be a 2-tuple (min_val, max_val)")
+        lo, hi = (_real(v, "value_range") for v in value_range)
+        if hi < lo:
+            raise ValueError(f"Invalid value_range: upper bound {hi} < lower bound {lo}")
+        if np.any(a < lo) or np.any(a > hi):
+            raise ValueError(
+                f"Loaded values [{float(np.min(a))}, {float(np.max(a))}] lie outside "
+                f"declared value_range=({lo}, {hi})"
+            )
+
+    if target == "HW":
+        a = a[..., 0]
+    elif target == "CHW":
+        a = np.moveaxis(a, -1, 0)
+    return np.ascontiguousarray(a)
+
+
+def load_images(paths, **kwargs):
+    """Load an explicit ordered sequence of PNG/NPY files into a stacked NumPy batch.
+
+    Rejects empty sequences and mismatched shapes or dtypes across images.
+    """
+    arrays = []
+    for path in paths:
+        a = load_image(path, **kwargs)
+        if arrays and (a.shape != arrays[0].shape or a.dtype != arrays[0].dtype):
+            raise ValueError(
+                f"Batch images must share identical shape and dtype; "
+                f"got {a.shape}/{a.dtype} vs {arrays[0].shape}/{arrays[0].dtype}"
+            )
+        _size((len(arrays) + 1, *a.shape))
+        arrays.append(a)
+    if not arrays:
+        raise ValueError("Empty image batch")
+    return np.stack(arrays, axis=0).astype(arrays[0].dtype, copy=False)

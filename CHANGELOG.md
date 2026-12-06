@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.4.1 - 2026-12-06
+
+TINTOlib 1.4.1 adds native numerical NumPy (`.npy`) and separated dual PNG/NPY (`format="both"`) exports across seven encoders, along with explicit single-image/batch conversion, scalar scaling, and array-loading utilities in `TINTOlib.utils.image_io`, while preserving backward compatibility for historical single-format PNG outputs and existing algorithm parameters.
+
+### Added
+
+- **Native NPY and separated dual export (`format="both"`) across seven encoders:** `TINTO`, `IGTD`, `REFINED`, `DeepInsight`, `Fotomics`, `BIE` (classic `correlated=False` and `cBIE` `correlated=True`), and `Clusters` (monochannel and RGB `mixMethod`).
+  - Dual mode writes separated `png/` and `npy/` subtrees from a single `fit` and a single rasterization per sample, records paired routes in `image_exports.csv`, keeps valid relative PNG routes in `<problem>.csv`, preserves `features_positions.csv` strictly for `MappingMethod` subclasses, requires a new or empty regular (non-symlink) destination directory, and rolls back created files on partial export failures.
+  - Added keyword-only `format="png"` to `BIE` (preserving all six historical positional parameters and separating IEEE-754 `precision` from `uint8` `{0, 255}` NPY storage).
+  - Added keyword-only `format="png"` and `npy_dtype="uint8"` to `Clusters` (preserving all fifteen historical positional parameters, with opt-in `npy_dtype="float64"` for pre-quantization float64 export on `format="npy"`/`"both"` without changing PNG outputs).
+  - Historical single-format `format="png"` and `format="npy"` output paths, CSV schemas, and encoding algorithms are preserved; synthetic differential checks against v1.4.0 verified matching outputs and serialized-state compatibility on tested synthetic configurations (not universal PNG byte identity across every platform or configuration). `BarGraph`, `DistanceMatrix`, `Combination`, `FeatureWrap`, and `SuperTML` remain PNG-only natively, keeping their historical constructor signatures without a `format` parameter and rejecting unsupported `format` values assigned on the instance with `ValueError` before export.
+- **New `TINTOlib.utils.image_io` module:**
+  - Single-image and controlled batch directory conversion: `png_to_npy`, `npy_to_png`, and `convert_images` (requires explicit `target_format`, deterministic sorted ordering, optional `recursive=True` preserving relative hierarchy, pre-flight collision detection, `overwrite=False` default, non-destructive source preservation, structured conversion/error reports).
+  - Explicit serialization and NumPy loading: `save_raster`, `load_image`, and `load_images` with explicit `HW`/`HWC`/`CHW` layouts, explicit channel replication and opaque-alpha removal, explicit `divisor`, zero-valued bottom/right `padding`, and non-clipping `value_range` validation.
+  - Optional `RasterScale` utility for TRAIN-only global bounds (or explicit `from_bounds`), supporting `raw`, `normalized` (`F0`), `clipped` (`F1`), and `quantized` (`P8`) representations with `float32`/`float64` precision control, exceedance diagnostics, declarative JSON state (`to_dict`/`from_dict`), and approximate affine `inverse_transform`.
+  - Strict reversibility controls: exact `PNG uint8 <-> NPY uint8` decoded pixel round-trips (`L`, `RGB`, `RGBA`), explicit `mode="linear"` with `bounds` and opt-in `out_of_range="clip"` for float-to-PNG, strict `exact=True` mode enforcing exact numerical round-trip equality in the original dtype via the same affine inverse as `png_to_npy` (without integer truncation or clipping, distinct from PNG byte/metadata identity), and rejection of unsupported PNG modes, colormapped scalar inversion, NaN/Inf, invalid bounds, and unsafe/pickled NPY headers.
+- **Documentation and example:** Added `docs/image_io.md` and `examples/export_io_r2_example.py`.
+
+### Changed
+
+- Added `/docs/image_io.md` and `/examples/export_io_r2_example.py` to `[tool.hatch.build.targets.sdist]` in `pyproject.toml` so source distributions include the referenced numerical I/O documentation and example script without bundling site-build assets.
+
 ## 1.4.0 - 2026-11-21
 
 TINTOlib 1.4.0 integrates correlated Binary Image Encoding (cBIE, from Javier López's PR #30) into `BIE` with an explicit opt-out to the original BIE ordering, while retaining all TINTOlib 1.3.4 fixes and declaring Python 3.14 in package classifiers.
