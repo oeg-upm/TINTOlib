@@ -57,8 +57,9 @@ class REFINED(MappingMethod):
         Multiplication factor determining the size of the saved image relative to the original size. 
         Default is 1. Valid values: integer > 0.
     format : str, optional
-        Output format using images with matplotlib with [0,255] range for pixel or using npy format.
-        Default is images with format 'png'.
+        Output format: 'png' (default, matplotlib image with cmap), 'npy' (float64 raster),
+        or 'both' (paired legacy PNG in ``png/`` and float64 NPY in ``npy/`` with
+        ``image_exports.csv`` manifest).
     cmap : str, optional
         color map to use with matplotlib.
         Default is viridis

@@ -1,5 +1,7 @@
 # Local application/library imports
+from pathlib import Path
 from TINTOlib.abstractImageMethod import AbstractImageMethod
+import TINTOlib.utils.constants as constants
 from sklearn.preprocessing import MinMaxScaler, StandardScaler, normalize
 from scipy.spatial.distance import cdist
 from PIL import Image
@@ -121,6 +123,19 @@ class Clusters(AbstractImageMethod):
         intensity range fitted on the training data.
 
         Default False.
+    format : str, keyword-only, optional
+        Output format: 'png' (default, Pillow L or RGB uint8), 'npy' (uint8
+        compatible with the PNG raster by default, or float64 when
+        ``npy_dtype='float64'``), or 'both' (paired legacy PNG in ``png/`` and
+        NPY in ``npy/`` with ``image_exports.csv`` manifest).
+        Default is 'png'.
+    npy_dtype : {'uint8', 'float64'}, keyword-only, optional
+        Storage dtype for NPY exports. Default is 'uint8', exporting the exact
+        quantized HW (monochannel) or HWC (RGB mixMethod) pixel matrix.
+        Opt-in 'float64' (only with ``format='npy'`` or ``format='both'``)
+        exports the pre-quantization float64 matrix on the [0, 255] training
+        MinMaxScaler intensity scale immediately before ``_to_uint8_safe``
+        rounding/clipping, without modifying historical PNG outputs.
     """
     
     ALGORITHMS = {"kmeans", "gaussianMix", "aggloKNN", "mixMethod", "kde", "kmedoids", "factor"}
@@ -141,6 +156,9 @@ class Clusters(AbstractImageMethod):
     METRICS_TYPES = {'euclidean', 'manhattan', 'chebyshev'}
     default_metric='euclidean'
     default_RBFMethod = False
+    default_format = constants.png_format
+    default_npy_dtype = "uint8"
+    NPY_DTYPES = ("uint8", "float64")
     sigma = None
     sigmaArray = [0,0,0]
     
@@ -160,7 +178,10 @@ class Clusters(AbstractImageMethod):
         bandwidth = None,
         kernel = None,
         metric = None,
-        RBFMethod = None
+        RBFMethod = None,
+        *,
+        format = default_format,
+        npy_dtype = default_npy_dtype
         
     ):
         
@@ -417,7 +438,16 @@ class Clusters(AbstractImageMethod):
                 "For these algorithms ('kde', 'aggloKNN'), the 'auto' option to automatically select the optimal number of clusters is not enabled."
             )
         
-        super().__init__(problem=problem, verbose=verbose)
+        if not isinstance(npy_dtype, str) or npy_dtype not in self.NPY_DTYPES:
+            raise ValueError(
+                f"Invalid npy_dtype {npy_dtype!r}. Allowed values are: {self.NPY_DTYPES}"
+            )
+        super().__init__(problem=problem, verbose=verbose, format=format)
+        if npy_dtype == "float64" and self.format == constants.png_format:
+            raise ValueError(
+                "npy_dtype='float64' is only valid when format='npy' or format='both'"
+            )
+        self.npy_dtype = npy_dtype
         if normalize is not None:
             warnings.warn(
                 "The 'normalize' parameter is deprecated and has no effect. "
@@ -476,7 +506,53 @@ class Clusters(AbstractImageMethod):
             values = np.vstack((np.zeros(values.shape[1]), np.ones(values.shape[1])))
         return MinMaxScaler(feature_range=(0,255)).fit(values)
 
+    def _supports_npy_export(self) -> bool:
+        return True
+
+    def _supports_dual_export(self) -> bool:
+        return True
+
+    def _resolve_npy_dtype(self):
+        npy_dtype = getattr(self, "npy_dtype", self.default_npy_dtype)
+        if npy_dtype == "uint8":
+            return np.uint8
+        if npy_dtype == "float64":
+            return np.float64
+        raise ValueError(
+            f"Invalid npy_dtype {npy_dtype!r}. Allowed values are: {self.NPY_DTYPES}"
+        )
+
+    def _img_to_files(self, image_matrix, png_file, npy_file):
+        from TINTOlib.utils.image_io import _write_clusters_pair
+
+        expected_dtype = self._resolve_npy_dtype()
+        arr = np.asarray(image_matrix)
+        if expected_dtype == np.uint8:
+            u8 = arr if arr.dtype == np.uint8 else self._to_uint8_safe(arr)
+            npy_arr = u8
+        else:
+            npy_arr = np.asarray(arr, dtype=np.float64)
+            u8 = self._to_uint8_safe(npy_arr)
+        _write_clusters_pair(
+            u8, npy_arr, png_file, npy_file, expected_dtype=expected_dtype
+        )
+
     def _img_to_file(self, image_matrix, file):
+        if self.format == constants.both_format:
+            npy_file = str(Path(file).with_suffix("." + constants.npy_format))
+            self._img_to_files(image_matrix, file, npy_file)
+            return
+        if self.format == constants.npy_format:
+            from TINTOlib.utils.image_io import _write_clusters_npy
+
+            expected_dtype = self._resolve_npy_dtype()
+            arr = np.asarray(image_matrix)
+            if expected_dtype == np.uint8 and arr.dtype != np.uint8:
+                arr = self._to_uint8_safe(arr)
+            _write_clusters_npy(
+                arr, file, expected_dtype=expected_dtype, overwrite=True
+            )
+            return
         img = Image.fromarray(np.uint8(np.squeeze(image_matrix)))
         img.save(file)
     
@@ -512,31 +588,54 @@ class Clusters(AbstractImageMethod):
             - Convert the feature vector into a 2D grid.
         """
         
-        listArrayIn=[]
-        
+        return self._to_uint8_safe(self.__xTransformPreQuant(x))
+
+    def __xTransformPreQuant(self, x):
+        """Build the float64 image tensor immediately prior to uint8 quantization.
+
+        Values are on the [0, 255] scale produced by the fitted training
+        MinMaxScaler (and may fall outside [0, 255] on unseen data before
+        clipping). Padding positions and unused mixMethod channels are 0.0.
+        """
+        listArrayIn = []
+
         if isinstance(x, list):
-            emptyChanel=np.zeros((x[0].shape[0],int(np.ceil(np.sqrt(x[0].shape[1])))*int(np.ceil(np.sqrt(x[0].shape[1])))))
-            for i,k in enumerate(x):
-                xTrans=self.minmaxList[i].transform(k)
-                dim=int(np.ceil(np.sqrt(xTrans.shape[1])))
-                arrayIn=np.zeros((xTrans.shape[0],dim*dim))
-                arrayIn[:,:xTrans.shape[1]] = xTrans
-                xTrans = self._to_uint8_safe(arrayIn).reshape(-1, dim, dim)
-                listArrayIn.append(xTrans)
-            for i in range(len(x),3):
-                listArrayIn.append(emptyChanel.round().astype(np.uint8).reshape(-1,dim,dim))
-            x = np.stack([listArrayIn[0], listArrayIn[1], listArrayIn[2]], axis=-1)
+            emptyChanel = np.zeros(
+                (
+                    x[0].shape[0],
+                    int(np.ceil(np.sqrt(x[0].shape[1])))
+                    * int(np.ceil(np.sqrt(x[0].shape[1]))),
+                ),
+                dtype=np.float64,
+            )
+            for i, k in enumerate(x):
+                xTrans = self.minmaxList[i].transform(k)
+                dim = int(np.ceil(np.sqrt(xTrans.shape[1])))
+                arrayIn = np.zeros((xTrans.shape[0], dim * dim), dtype=np.float64)
+                arrayIn[:, : xTrans.shape[1]] = xTrans
+                if not np.all(np.isfinite(arrayIn)):
+                    raise ValueError(
+                        "Non-finite pixel intensities detected (NaN or infinity)."
+                    )
+                listArrayIn.append(arrayIn.reshape(-1, dim, dim))
+            for i in range(len(x), 3):
+                listArrayIn.append(emptyChanel.reshape(-1, dim, dim))
+            out = np.stack([listArrayIn[0], listArrayIn[1], listArrayIn[2]], axis=-1)
         else:
-            x=self.minmax.transform(x)        
-            if (self.algorithm=="kmeans" or self.algorithm=="kmedoids"):
+            x_scaled = self.minmax.transform(x)
+            if self.algorithm == "kmeans" or self.algorithm == "kmedoids":
                 order = np.array(self.ordenClusters, dtype=int)
-                x = x[:, order]
-            dim=int(np.ceil(np.sqrt(x.shape[1])))
-            arrayIn=np.zeros((x.shape[0],dim*dim))
-            arrayIn[:,:x.shape[1]] = x
-            x = self._to_uint8_safe(arrayIn).reshape(-1, dim, dim)
-        
-        return x
+                x_scaled = x_scaled[:, order]
+            dim = int(np.ceil(np.sqrt(x_scaled.shape[1])))
+            arrayIn = np.zeros((x_scaled.shape[0], dim * dim), dtype=np.float64)
+            arrayIn[:, : x_scaled.shape[1]] = x_scaled
+            if not np.all(np.isfinite(arrayIn)):
+                raise ValueError(
+                    "Non-finite pixel intensities detected (NaN or infinity)."
+                )
+            out = arrayIn.reshape(-1, dim, dim)
+
+        return out
     
     def __centroidsOrder(self,centroids):
         
@@ -715,8 +814,14 @@ class Clusters(AbstractImageMethod):
                     f"number of samples ({n_samples})."
                 )
     
-        # Convert algorithm features into image matrices
-        x = self.__xTransforImage(x)
+        # Convert algorithm features into image matrices (single pass)
+        if (
+            getattr(self, "npy_dtype", self.default_npy_dtype) == "float64"
+            and self.format in (constants.npy_format, constants.both_format)
+        ):
+            x = self.__xTransformPreQuant(x)
+        else:
+            x = self.__xTransforImage(x)
     
         # Generate images
         for i, sample in enumerate(x):
@@ -1178,6 +1283,8 @@ class Clusters(AbstractImageMethod):
         # Restore state only after successful validation.
         for key, value in variables.items():
             setattr(self, key, value)
+        if not hasattr(self, "npy_dtype"):
+            self.npy_dtype = self.default_npy_dtype
     
         if self.verbose:
             print(

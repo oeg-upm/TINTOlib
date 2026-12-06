@@ -47,14 +47,100 @@ class AbstractImageMethod(ABC):
         if not isinstance(verbose, bool):
             raise TypeError(f"verbose must be of type bool (got {type(verbose)})")
 
-        if(format not in constants.format_values_allowed):
-            raise ValueError(f"Allowed values for format are {constants.format_values_allowed}")
+        self._validate_format(format)
 
         self.transformer=transformer
         self.problem = problem
         self.verbose = verbose
         self._fitted = False # Tracks if fit has been called
         self.format=format
+
+    def _supports_npy_export(self) -> bool:
+        """Whether this encoder supports native ``format='npy'`` export."""
+        return False
+
+    def _supports_dual_export(self) -> bool:
+        """Whether this encoder supports native ``format='both'`` export."""
+        return False
+
+    def _validate_format(self, fmt):
+        if not isinstance(fmt, str):
+            raise TypeError(f"format must be of type str (got {type(fmt)})")
+        if fmt == constants.both_format:
+            if not self._supports_dual_export():
+                raise ValueError(
+                    f"format='both' is not supported by {type(self).__name__}. "
+                    "Native dual export is supported by TINTO, IGTD, REFINED, "
+                    "DeepInsight, Fotomics, BIE, and Clusters."
+                )
+        elif fmt == constants.npy_format:
+            if not self._supports_npy_export():
+                raise ValueError(
+                    f"format='npy' is not supported natively by {type(self).__name__}. "
+                    "Native NPY export is supported by TINTO, IGTD, REFINED, "
+                    "DeepInsight, Fotomics, BIE, and Clusters; convert PNG outputs "
+                    "explicitly with TINTOlib.utils.image_io.png_to_npy."
+                )
+        elif fmt not in constants.format_values_allowed:
+            raise ValueError(
+                f"Allowed values for format are {constants.dual_format_values_allowed} "
+                f"(subject to method capabilities); got {fmt!r}"
+            )
+
+    def _prepare_export_destination(self, folder):
+        self._validate_format(self.format)
+        if self.format != constants.both_format:
+            return folder
+        folder = os.fspath(folder)
+        if not isinstance(folder, str) or not folder:
+            raise TypeError("folder must be a non-empty text path")
+        if os.path.lexists(folder):
+            if os.path.islink(folder) or not os.path.isdir(folder):
+                raise ValueError("Dual export requires a regular output directory")
+            if os.listdir(folder):
+                raise FileExistsError(
+                    f"Dual export (format='both') requires a new or empty output directory: {folder}"
+                )
+            self.__dual_folder_existed = True
+        else:
+            self.__dual_folder_existed = False
+        return folder
+
+    def _register_dual_artifact(self, path):
+        if hasattr(self, "_AbstractImageMethod__dual_created_files"):
+            self.__dual_created_files.append(path)
+
+    def __rollback_dual_export(self):
+        created = getattr(self, "_AbstractImageMethod__dual_created_files", [])
+        for path in reversed(created):
+            try:
+                if os.path.lexists(path) and not os.path.isdir(path):
+                    os.unlink(path)
+            except OSError:
+                pass
+        folder = getattr(self, "folder", None)
+        if folder and os.path.isdir(folder):
+            for root_sub in ("png", "npy"):
+                sub_path = os.path.join(folder, root_sub)
+                if os.path.isdir(sub_path):
+                    for cur_root, dirs, files in os.walk(sub_path, topdown=False):
+                        if not files and not dirs:
+                            try:
+                                os.rmdir(cur_root)
+                            except OSError:
+                                pass
+                    try:
+                        if not os.listdir(sub_path):
+                            os.rmdir(sub_path)
+                    except OSError:
+                        pass
+            existed = getattr(self, "_AbstractImageMethod__dual_folder_existed", True)
+            if not existed:
+                try:
+                    if not os.listdir(folder):
+                        os.rmdir(folder)
+                except OSError:
+                    pass
 
     def saveHyperparameters(self, filename=default_hyperparameters_filename):
         """
@@ -67,6 +153,9 @@ class AbstractImageMethod(ABC):
         runtime_keys = [
             "bar",
             "_AbstractImageMethod__imgs_routes",
+            "_AbstractImageMethod__dual_export_routes",
+            "_AbstractImageMethod__dual_created_files",
+            "_AbstractImageMethod__dual_folder_existed",
             "bar_transform_step",
             "_AbstractImageMethod__progress",
             "folder",
@@ -132,8 +221,11 @@ class AbstractImageMethod(ABC):
         """
         if not self._fitted:
             raise RuntimeError(constants.untrained_model_message)
+        folder = self._prepare_export_destination(folder)
         with (tqdm(total=100) if self.verbose==True else nullcontext()) as self.bar :
             self.__imgs_routes=[]
+            self.__dual_export_routes=[]
+            self.__dual_created_files=[]
             self.__progress=0
 
             dataset = self._load_data(data)
@@ -147,8 +239,13 @@ class AbstractImageMethod(ABC):
 
             self.__update_progress_bar(progress=10, text=constants.generating_images_message)
             self.folder = folder
-            self._transformAlg(x, y)
-            self.__create_csv(x_original)
+            try:
+                self._transformAlg(x, y)
+                self.__create_csv(x_original)
+            except BaseException:
+                if self.format == constants.both_format:
+                    self.__rollback_dual_export()
+                raise
             self.__update_progress_bar(progress=(100-self.__progress), text=constants.images_generated_message)
             self._write_message("Transform process completed.")
 
@@ -164,8 +261,11 @@ class AbstractImageMethod(ABC):
 
         # Invalidate previous fitted state before any new fit-transform attempt.
         self._fitted = False
+        folder = self._prepare_export_destination(folder)
         with (tqdm(total=100,dynamic_ncols=True) if self.verbose==True else nullcontext()) as bar:
             self.__imgs_routes=[]
+            self.__dual_export_routes=[]
+            self.__dual_created_files=[]
             self.bar=bar
             self.__progress = 0
 
@@ -182,8 +282,13 @@ class AbstractImageMethod(ABC):
             self.folder = folder
             self._fitAlg(x, y)
             self.__update_progress_bar(progress=20, text=constants.generating_images_message)
-            self._transformAlg(x, y)
-            self.__create_csv(x_original)
+            try:
+                self._transformAlg(x, y)
+                self.__create_csv(x_original)
+            except BaseException:
+                if self.format == constants.both_format:
+                    self.__rollback_dual_export()
+                raise
             self._fitted = True  # Mark as fitted after both operations
             self.__update_progress_bar(progress=(100-self.__progress), text=constants.images_generated_message)
             self._write_message("Fit-Transform process completed.")
@@ -250,6 +355,27 @@ class AbstractImageMethod(ABC):
 
         return abs_route, rlt_route
 
+    def __get_dual_image_routes(self, y, num_image):
+        """Build separated ``png/`` and ``npy/`` routes for ``format='both'``."""
+        stem = str(num_image).zfill(6)
+        if self.problem in [constants.classification, constants.supervised]:
+            subfolder = str(int(y)).zfill(2)
+        else:
+            subfolder = constants.images_subfolder_name
+
+        png_folder = os.path.join(self.folder, constants.png_format, subfolder)
+        npy_folder = os.path.join(self.folder, constants.npy_format, subfolder)
+        os.makedirs(png_folder, exist_ok=True)
+        os.makedirs(npy_folder, exist_ok=True)
+
+        png_file = stem + "." + constants.png_format
+        npy_file = stem + "." + constants.npy_format
+        png_abs = os.path.join(png_folder, png_file)
+        npy_abs = os.path.join(npy_folder, npy_file)
+        png_rlt = os.path.join(constants.png_format, subfolder, png_file)
+        npy_rlt = os.path.join(constants.npy_format, subfolder, npy_file)
+        return png_abs, npy_abs, png_rlt, npy_rlt
+
     def _save_image(self, img_matrix, y,num_image):
         """
         Save image data in file
@@ -259,10 +385,23 @@ class AbstractImageMethod(ABC):
             num_image: image number
 
         """
-        abs_route,rtv_route=self.__get_image_routes(y,num_image)
-        self._img_to_file(img_matrix,abs_route)
-        self.__imgs_routes.append({constants.images_subfolder_name:rtv_route,constants.target_column_name:y})
-        self.__update_progress_bar(progress=self.bar_transform_step)
+        if self.format == constants.both_format:
+            png_abs, npy_abs, png_rlt, npy_rlt = self.__get_dual_image_routes(y, num_image)
+            self._img_to_files(img_matrix, png_abs, npy_abs)
+            self._register_dual_artifact(png_abs)
+            self._register_dual_artifact(npy_abs)
+            self.__imgs_routes.append({constants.images_subfolder_name: png_rlt, constants.target_column_name: y})
+            self.__dual_export_routes.append({
+                "sample_index": int(num_image),
+                constants.png_format: png_rlt,
+                constants.npy_format: npy_rlt,
+            })
+            self.__update_progress_bar(progress=self.bar_transform_step)
+        else:
+            abs_route,rtv_route=self.__get_image_routes(y,num_image)
+            self._img_to_file(img_matrix,abs_route)
+            self.__imgs_routes.append({constants.images_subfolder_name:rtv_route,constants.target_column_name:y})
+            self.__update_progress_bar(progress=self.bar_transform_step)
 
     def __create_csv(self,X):
         """
@@ -270,9 +409,47 @@ class AbstractImageMethod(ABC):
         """
         X=X.reset_index(drop=True)
         df_routes=pd.DataFrame(data=self.__imgs_routes).reset_index(drop=True)
-        filepath = self.folder + "/" + self.problem + ".csv"
+        filepath = os.path.join(self.folder, self.problem + ".csv")
         df = pd.concat([df_routes,X], axis=1)
-        df.to_csv(filepath, index=False)
+        if self.format == constants.both_format:
+            from TINTOlib.utils.image_io import _atomic_group
+
+            if len(df_routes) != len(X) or len(self.__dual_export_routes) != len(X):
+                raise RuntimeError("Dual export route count differs from sample count")
+            exports = pd.DataFrame(
+                self.__dual_export_routes,
+                columns=["sample_index", constants.png_format, constants.npy_format],
+            )
+            if exports[constants.png_format].duplicated().any() or exports[constants.npy_format].duplicated().any():
+                raise RuntimeError("Duplicate sample routes detected during dual export")
+            if exports[constants.png_format].tolist() != df_routes[constants.images_subfolder_name].tolist():
+                raise RuntimeError("Dual export manifest PNG routes disagree with problem CSV")
+            for png_rel, npy_rel in zip(exports[constants.png_format], exports[constants.npy_format]):
+                png_parts = os.path.normpath(png_rel).split(os.sep)
+                npy_parts = os.path.normpath(npy_rel).split(os.sep)
+                if (
+                    len(png_parts) < 2
+                    or len(npy_parts) < 2
+                    or png_parts[0] != constants.png_format
+                    or npy_parts[0] != constants.npy_format
+                    or png_parts[1:-1] != npy_parts[1:-1]
+                    or os.path.splitext(png_parts[-1])[0] != os.path.splitext(npy_parts[-1])[0]
+                ):
+                    raise RuntimeError(
+                        f"Mismatched dual export routes: {png_rel!r} vs {npy_rel!r}"
+                    )
+            manifest_path = os.path.join(self.folder, constants.dual_exports_manifest_filename)
+            _atomic_group(
+                [
+                    (filepath, lambda p: df.to_csv(p, index=False)),
+                    (manifest_path, lambda p: exports.to_csv(p, index=False)),
+                ],
+                overwrite=False,
+            )
+            self._register_dual_artifact(filepath)
+            self._register_dual_artifact(manifest_path)
+        else:
+            df.to_csv(filepath, index=False)
 
 
     def __update_progress_bar(self,progress=None,text=None):
@@ -318,3 +495,8 @@ class AbstractImageMethod(ABC):
     @abstractmethod
     def _img_to_file(self, image_matrix, file):
         raise NotImplementedError("Subclasses must implement _img_to_file method.")
+
+    def _img_to_files(self, image_matrix, png_file, npy_file):
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement dual-format export (_img_to_files)."
+        )

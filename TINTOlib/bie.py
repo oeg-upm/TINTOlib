@@ -1,5 +1,6 @@
 # Standard library imports
 import os
+from pathlib import Path
 import shutil
 
 # Third-party library imports
@@ -16,6 +17,7 @@ from sklearn.preprocessing import MinMaxScaler
 
 # Local application/library imports
 from TINTOlib.abstractImageMethod import AbstractImageMethod
+import TINTOlib.utils.constants as constants
 
 ###########################################################
 ################    Binary Image Encoding    ##############
@@ -23,6 +25,7 @@ from TINTOlib.abstractImageMethod import AbstractImageMethod
 
 default_precision = 32
 default_zoom = 1
+default_format = constants.png_format
 
 _DEFAULT_TRANSFORMER = object()
 
@@ -55,10 +58,18 @@ class BIE(AbstractImageMethod):
         If True (default), learn a Pearson/greedy correlated feature order for supervised
         BIE. If False, preserve the original BIE feature order. In unsupervised
         mode the original input feature order is always used.
+    format : str, keyword-only, optional
+        Output format: 'png' (default, legacy matplotlib grayscale PNG), 'npy'
+        (uint8 HW array preserving binary levels {0, 255} and IEEE-754 bit
+        encoding width ``precision``), or 'both' (paired legacy PNG in ``png/``
+        and uint8 NPY in ``npy/`` with ``image_exports.csv`` manifest).
+        Note that ``precision`` controls IEEE-754 bit encoding width (32 or 64
+        columns before zoom), distinct from the uint8 storage dtype of NPY.
     """
     ###### Default values ###############
     default_precision = 32  # Precision for binary encoding
     default_zoom = 1  # Rescale factor for saving the image
+    default_format = constants.png_format  # Output format ('png', 'npy', 'both')
 
     def __init__(
         self,
@@ -67,12 +78,14 @@ class BIE(AbstractImageMethod):
         verbose = None,
         precision: int = default_precision,
         zoom: int = default_zoom,
-        correlated: bool = True
+        correlated: bool = True,
+        *,
+        format: str = default_format
     ):
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer)
+        super().__init__(problem=problem, verbose=verbose, transformer=transformer, format=format)
 
         if not isinstance(precision, int):
             raise TypeError(f"precision must be of type int (got {type(precision)})")
@@ -96,6 +109,12 @@ class BIE(AbstractImageMethod):
         self.ones, self.zeros = 255, 0
 
         self.__columns_sorted = []
+
+    def _supports_npy_export(self) -> bool:
+        return True
+
+    def _supports_dual_export(self) -> bool:
+        return True
 
     def __convert_samples_to_binary(self, data: np.ndarray) -> Iterator[List[List[int]]]:
         def process_sample(sample):
@@ -151,5 +170,19 @@ class BIE(AbstractImageMethod):
         matrices = self.__convert_samples_to_binary(x)
         self.__save_images(matrices, y, num_elems=x.shape[0])
 
+    def _img_to_files(self, image_matrix, png_file, npy_file):
+        from TINTOlib.utils.image_io import _write_bie_pair
+
+        _write_bie_pair(image_matrix, png_file, npy_file, zoom=self.zoom)
+
     def _img_to_file(self, image_matrix, file):
+        if self.format == constants.both_format:
+            npy_file = str(Path(file).with_suffix("." + constants.npy_format))
+            self._img_to_files(image_matrix, file, npy_file)
+            return
+        if self.format == constants.npy_format:
+            from TINTOlib.utils.image_io import _write_bie_npy
+
+            _write_bie_npy(image_matrix, file, overwrite=True)
+            return
         matplotlib.image.imsave(file, image_matrix, cmap='gray', format='png', dpi=self.zoom, vmin=0, vmax=1)

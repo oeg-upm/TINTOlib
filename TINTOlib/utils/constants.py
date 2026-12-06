@@ -16,7 +16,10 @@ allowed_values_for_problem = [classification,supervised, unsupervised, regressio
 #Ouput Data format
 npy_format="npy"
 png_format='png'
+both_format="both"
 format_values_allowed=[png_format,npy_format]
+dual_format_values_allowed=[png_format,npy_format,both_format]
+dual_exports_manifest_filename="image_exports.csv"
 
 # User Messages
 generating_images_message="Generating and saving the synthetic images"
