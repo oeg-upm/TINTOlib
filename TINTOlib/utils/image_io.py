@@ -1313,7 +1313,13 @@ def _validate_non_symlink_ancestors(
     return abs_lex
 
 
-def _validate_dest_relpath(dst_root: Path, rel_dst: Path, *, metadata: bool = False):
+def _validate_dest_relpath(
+    dst_root: Path,
+    rel_dst: Path,
+    *,
+    metadata: bool = False,
+    require_regular_file: bool = False,
+):
     """Check every component of ``dst_root / rel_dst`` (and sidecar) for symlinks & confinement."""
     if rel_dst.is_absolute() or ".." in rel_dst.parts:
         raise _DestinationSecurityError(f"Unsafe relative destination path: {rel_dst}")
@@ -1327,9 +1333,9 @@ def _validate_dest_relpath(dst_root: Path, rel_dst: Path, *, metadata: bool = Fa
                 raise _DestinationSecurityError(
                     f"Refusing symlink in destination {'file' if is_last else 'subdirectory'}: {cur}"
                 )
-            if is_last and cur.is_dir():
+            if is_last and require_regular_file and not cur.is_file():
                 raise _DestinationSecurityError(
-                    f"Destination file path is an existing directory: {cur}"
+                    f"Destination file path must be a regular file path: {cur}"
                 )
 
     dst_path = dst_root / rel_dst
@@ -1350,10 +1356,6 @@ def _validate_dest_relpath(dst_root: Path, rel_dst: Path, *, metadata: bool = Fa
             if meta_path.is_symlink():
                 raise _DestinationSecurityError(
                     f"Refusing symlink destination metadata path: {meta_path}"
-                )
-            if meta_path.is_dir():
-                raise _DestinationSecurityError(
-                    f"Destination metadata path is an existing directory: {meta_path}"
                 )
         resolved_meta = meta_path.resolve(strict=False)
         if not resolved_meta.is_relative_to(dst_root):
@@ -1492,7 +1494,10 @@ def convert_images(
         if bool(manifest):
             manifest_is_implicit = True
             manifest_path = _validate_dest_relpath(
-                dst_root, Path("conversion_report.json"), metadata=False
+                dst_root,
+                Path("conversion_report.json"),
+                metadata=False,
+                require_regular_file=True,
             )
     elif manifest is not None:
         manifest_raw = _path(manifest, ".json")
@@ -1618,7 +1623,12 @@ def convert_images(
                 raise _DestinationSecurityError(
                     f"Destination root changed unexpectedly: {dst_raw}"
                 )
-            _validate_dest_relpath(dst_root, Path("conversion_report.json"), metadata=False)
+            _validate_dest_relpath(
+                dst_root,
+                Path("conversion_report.json"),
+                metadata=False,
+                require_regular_file=True,
+            )
         else:
             _validate_non_symlink_ancestors(manifest_raw, target_kind="file")
             if manifest_raw.resolve(strict=False) != manifest_path:
