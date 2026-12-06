@@ -22,6 +22,13 @@ TINTOlib 1.4.1 adds native numerical NumPy (`.npy`) and separated dual PNG/NPY (
 
 - Added `/docs/image_io.md` and `/examples/export_io_r2_example.py` to `[tool.hatch.build.targets.sdist]` in `pyproject.toml` so source distributions include the referenced numerical I/O documentation and example script without bundling site-build assets.
 
+### Fixed
+
+- Enforced full ancestor-chain symlink and root-confinement validation across destination roots, nested subdirectories, sidecars, and explicit/implicit manifests in `convert_images` (allowing pre-existing regular explicit manifests only with `overwrite=True`), and moved per-file directory preparation inside the per-file error handler so `stop_on_error=False` records ordinary directory errors and continues converting remaining files.
+- Added best-effort backup-and-restore rollback (syncing backup copies before restoring file permissions) for existing targets in `TINTOlib.utils.image_io._atomic_group` when `overwrite=True` fails mid-group during ordinary single-process execution.
+- Resolved missing `npy_dtype` in legacy `Clusters.loadHyperparameters` state dictionaries to `default_npy_dtype` (`"uint8"`) before applying state, independent of the receiving instance's previous settings.
+- Quantized `Clusters` `mixMethod` channels to `uint8` before stacking on default PNG and `uint8` NPY/`both` paths, reserving full `float64` RGB tensor stacking for explicit `npy_dtype="float64"`.
+
 ## 1.4.0 - 2026-11-21
 
 TINTOlib 1.4.0 integrates correlated Binary Image Encoding (cBIE, from Javier López's PR #30) into `BIE` with an explicit opt-out to the original BIE ordering, while retaining all TINTOlib 1.3.4 fixes and declaring Python 3.14 in package classifiers.

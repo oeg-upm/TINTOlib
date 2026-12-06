@@ -28,8 +28,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import stat
 import struct
+import sys
 import tempfile
 import warnings
 from pathlib import Path
@@ -272,13 +274,18 @@ def _read_npy(path, layout=None):
 
 
 def _atomic_group(pairs, *, overwrite=False):
-    """Stage all outputs in their target directories, fsync, then publish atomically.
+    """Stage all outputs in their target directories, fsync, then publish cleanly.
 
     When ``overwrite=False`` (default), publication uses ``os.link`` so existing
     files can never be clobbered. On any Python exception, staged temporary files
     and links published earlier in the same group are rolled back.
     When ``overwrite=True``, targets must be non-existent or regular non-symlink
-    files and are published via ``os.replace``.
+    files; existing targets are backed up in their parent directories before
+    publication and restored (or newly created targets removed) on ordinary
+    exceptions during the group's publication loop. Note: this handles ordinary
+    single-process exceptions on regular local filesystems and does not provide
+    crash/power-loss transaction guarantees or protection against concurrent
+    external writers.
     """
     overwrite = _flag(overwrite, "overwrite")
     pairs = [(Path(p), writer) for p, writer in pairs]
@@ -294,6 +301,10 @@ def _atomic_group(pairs, *, overwrite=False):
 
     staged = []
     published = []
+    backups = []
+    backup_map = {}
+    preserved_backups = set()
+    overwritten = []
     try:
         for p, writer in pairs:
             if not p.parent.is_dir():
@@ -313,24 +324,86 @@ def _atomic_group(pairs, *, overwrite=False):
             with tmp.open("rb+") as f:
                 os.fsync(f.fileno())
 
+        if overwrite:
+            for p, _ in staged:
+                if os.path.lexists(p):
+                    if p.is_symlink() or not p.is_file():
+                        raise ValueError(
+                            f"Refusing to overwrite symlink or non-regular file: {p}"
+                        )
+                    st = os.stat(p)
+                    fd_bak, bak_name = tempfile.mkstemp(
+                        prefix=".tintolib-bak-", suffix=".tmp", dir=p.parent
+                    )
+                    os.close(fd_bak)
+                    bak_path = Path(bak_name)
+                    backups.append(bak_path)
+                    shutil.copyfile(p, bak_path)
+                    with bak_path.open("rb+") as bf:
+                        os.fsync(bf.fileno())
+                    os.chmod(bak_path, stat.S_IMODE(st.st_mode))
+                    backup_map[p] = bak_path
+                else:
+                    backup_map[p] = None
+
         for p, tmp in staged:
             if overwrite:
+                existed_now = os.path.lexists(p)
+                if existed_now and (p.is_symlink() or not p.is_file()):
+                    raise ValueError(
+                        f"Refusing to overwrite symlink or non-regular file: {p}"
+                    )
+                if existed_now and backup_map.get(p) is None:
+                    raise FileExistsError(
+                        f"Destination file appeared concurrently before overwrite: {p}"
+                    )
                 os.replace(tmp, p)
+                overwritten.append((p, backup_map.get(p)))
             else:
                 os.link(tmp, p)
                 published.append((p, tmp))
-    except BaseException:
-        for p, tmp in reversed(published):
-            try:
-                if p.samefile(tmp):
-                    p.unlink()
-            except FileNotFoundError:
-                pass
+    except BaseException as primary_exc:
+        if overwrite:
+            rollback_failures = []
+            for p, bak_path in reversed(overwritten):
+                try:
+                    if bak_path is None:
+                        try:
+                            p.unlink()
+                        except FileNotFoundError:
+                            pass
+                    else:
+                        os.replace(bak_path, p)
+                except BaseException as rb_exc:
+                    if bak_path is not None and os.path.lexists(bak_path):
+                        preserved_backups.add(bak_path)
+                    rollback_failures.append(
+                        f"{p} (backup={bak_path}): {type(rb_exc).__name__}: {rb_exc}"
+                    )
+            if rollback_failures:
+                raise RuntimeError(
+                    f"Atomic overwrite group failed ({type(primary_exc).__name__}: "
+                    f"{primary_exc}) and rollback failed for: {'; '.join(rollback_failures)}"
+                ) from primary_exc
+        else:
+            for p, tmp in reversed(published):
+                try:
+                    if p.samefile(tmp):
+                        p.unlink()
+                except FileNotFoundError:
+                    pass
         raise
     finally:
         for _, tmp in staged:
             try:
                 tmp.unlink()
+            except FileNotFoundError:
+                pass
+        for bak_path in backups:
+            if bak_path in preserved_backups:
+                continue
+            try:
+                bak_path.unlink()
             except FileNotFoundError:
                 pass
 
@@ -1167,6 +1240,131 @@ def npy_to_png(
     return _emit(dst, writer, metadata=metadata, record=record, overwrite=overwrite)
 
 
+class _DestinationSecurityError(ValueError):
+    """Internal subclass of ValueError for symlink/confinement security rejections."""
+
+
+def _is_authenticated_darwin_root_symlink(comp: Path) -> bool:
+    """Allow strictly the standard macOS root system symlinks (/tmp, /var, /etc -> /private/...)."""
+    if sys.platform != "darwin":
+        return False
+    if comp.parent != Path("/") or comp.name not in ("tmp", "var", "etc"):
+        return False
+    if not comp.is_symlink():
+        return False
+    expected_private = Path("/private") / comp.name
+    try:
+        link_target = os.readlink(comp)
+        if os.path.normpath(os.path.join("/", link_target)) != str(expected_private):
+            return False
+        if expected_private.is_symlink() or not expected_private.is_dir():
+            return False
+        return comp.resolve(strict=True) == expected_private.resolve(strict=True)
+    except OSError:
+        return False
+
+
+def _validate_non_symlink_ancestors(
+    raw_path: Path,
+    *,
+    target_kind: str = "dir",
+    allow_system_root_links: bool = True,
+):
+    """Validate every prefix component of a path from root downward without early break."""
+    if target_kind not in ("dir", "file"):
+        raise ValueError(f"Unsupported target_kind: {target_kind!r}")
+    raw_path_obj = Path(os.fspath(raw_path))
+    if ".." in raw_path_obj.parts:
+        raise _DestinationSecurityError(
+            f"Refusing parent-traversal component '..' in destination path: {raw_path}"
+        )
+    abs_lex = Path(os.path.abspath(os.fspath(raw_path_obj)))
+    parts = abs_lex.parts
+    if not parts:
+        raise _DestinationSecurityError(f"Invalid empty destination path: {raw_path}")
+
+    cur = Path(parts[0])
+    for idx in range(1, len(parts)):
+        cur = cur / parts[idx]
+        is_last = idx == len(parts) - 1
+        if not os.path.lexists(cur):
+            continue
+        is_darwin_sys_link = (
+            not is_last
+            and allow_system_root_links
+            and _is_authenticated_darwin_root_symlink(cur)
+        )
+        if cur.is_symlink() and not is_darwin_sys_link:
+            role = "destination path" if is_last else "destination path ancestor"
+            raise _DestinationSecurityError(f"Refusing symlink in {role}: {cur}")
+        if is_last:
+            if target_kind == "dir" and not cur.is_dir():
+                raise _DestinationSecurityError(
+                    f"destination_dir must be a regular directory path: {raw_path}"
+                )
+            if target_kind == "file" and not cur.is_file():
+                raise _DestinationSecurityError(
+                    f"Destination file path must be a regular file path: {raw_path}"
+                )
+        elif not cur.is_dir():
+            raise _DestinationSecurityError(
+                f"Destination ancestor is not a directory: {cur}"
+            )
+    return abs_lex
+
+
+def _validate_dest_relpath(
+    dst_root: Path,
+    rel_dst: Path,
+    *,
+    metadata: bool = False,
+    require_regular_file: bool = False,
+):
+    """Check every component of ``dst_root / rel_dst`` (and sidecar) for symlinks & confinement."""
+    if rel_dst.is_absolute() or ".." in rel_dst.parts:
+        raise _DestinationSecurityError(f"Unsafe relative destination path: {rel_dst}")
+
+    cur = dst_root
+    for idx, part in enumerate(rel_dst.parts):
+        cur = cur / part
+        is_last = idx == len(rel_dst.parts) - 1
+        if os.path.lexists(cur):
+            if cur.is_symlink():
+                raise _DestinationSecurityError(
+                    f"Refusing symlink in destination {'file' if is_last else 'subdirectory'}: {cur}"
+                )
+            if is_last and require_regular_file and not cur.is_file():
+                raise _DestinationSecurityError(
+                    f"Destination file path must be a regular file path: {cur}"
+                )
+
+    dst_path = dst_root / rel_dst
+    resolved_parent = dst_path.parent.resolve(strict=False)
+    resolved_dst = dst_path.resolve(strict=False)
+    if resolved_parent != dst_root and not resolved_parent.is_relative_to(dst_root):
+        raise _DestinationSecurityError(
+            f"Destination subdirectory escapes destination_dir root: {dst_path.parent}"
+        )
+    if not resolved_dst.is_relative_to(dst_root):
+        raise _DestinationSecurityError(
+            f"Destination path escapes destination_dir root: {dst_path}"
+        )
+
+    if metadata:
+        meta_path = Path(str(dst_path) + ".json")
+        if os.path.lexists(meta_path):
+            if meta_path.is_symlink():
+                raise _DestinationSecurityError(
+                    f"Refusing symlink destination metadata path: {meta_path}"
+                )
+        resolved_meta = meta_path.resolve(strict=False)
+        if not resolved_meta.is_relative_to(dst_root):
+            raise _DestinationSecurityError(
+                f"Destination metadata path escapes destination_dir root: {meta_path}"
+            )
+    return dst_path
+
+
 def _discover_source_files(src_root, source_ext, *, recursive):
     discovered = []
     ignored_count = 0
@@ -1273,8 +1471,7 @@ def convert_images(
     src_root = src_root.resolve()
 
     dst_raw = _path(destination_dir)
-    if os.path.lexists(dst_raw) and (dst_raw.is_symlink() or not dst_raw.is_dir()):
-        raise ValueError(f"destination_dir must be a regular directory path: {dst_raw}")
+    _validate_non_symlink_ancestors(dst_raw, target_kind="dir")
     dst_root = dst_raw.resolve()
 
     if recursive and dst_root != src_root and dst_root.is_relative_to(src_root):
@@ -1290,12 +1487,31 @@ def convert_images(
             f"Discovered {len(discovered)} files, exceeding max_files={max_files}"
         )
 
-    # Pre-flight collision and overwrite validation before creating/writing any output.
+    manifest_path = None
+    manifest_raw = None
+    manifest_is_implicit = False
+    if isinstance(manifest, (bool, np.bool_)):
+        if bool(manifest):
+            manifest_is_implicit = True
+            manifest_path = _validate_dest_relpath(
+                dst_root,
+                Path("conversion_report.json"),
+                metadata=False,
+                require_regular_file=True,
+            )
+    elif manifest is not None:
+        manifest_raw = _path(manifest, ".json")
+        _validate_non_symlink_ancestors(manifest_raw, target_kind="file")
+        manifest_path = manifest_raw.resolve()
+    else:
+        raise TypeError("manifest must be a bool or a .json path")
+
+    # Pre-flight symlink, confinement, collision, and overwrite validation before any writes.
     plan = []
     seen_targets = {}
     for rel_src, src_path in discovered:
         rel_dst = rel_src.with_suffix(target_ext)
-        dst_path = dst_root / rel_dst
+        dst_path = _validate_dest_relpath(dst_root, rel_dst, metadata=metadata)
         if dst_path.resolve() == src_path.resolve():
             raise ValueError(f"Source and destination collide: {src_path}")
         norm_key = rel_dst.as_posix().lower()
@@ -1318,15 +1534,6 @@ def convert_images(
                     )
         plan.append((rel_src, src_path, rel_dst, dst_path))
 
-    manifest_path = None
-    if isinstance(manifest, (bool, np.bool_)):
-        if bool(manifest):
-            manifest_path = dst_root / "conversion_report.json"
-    elif manifest is not None:
-        manifest_path = _path(manifest, ".json").resolve()
-    else:
-        raise TypeError("manifest must be a bool or a .json path")
-
     if manifest_path is not None:
         if not overwrite and os.path.lexists(manifest_path):
             raise FileExistsError(
@@ -1344,8 +1551,16 @@ def convert_images(
     converted_count = 0
 
     for idx, (rel_src, src_path, rel_dst, dst_path) in enumerate(plan):
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        # Re-check symlink & confinement right before directory prep/writing
+        # (detects ordinary tree mutations; never swallowed by stop_on_error=False).
+        _validate_non_symlink_ancestors(dst_raw, target_kind="dir")
+        if dst_raw.resolve(strict=False) != dst_root:
+            raise _DestinationSecurityError(
+                f"Destination root changed unexpectedly: {dst_raw}"
+            )
+        _validate_dest_relpath(dst_root, rel_dst, metadata=metadata)
         try:
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
             converter(
                 src_path,
                 dst_path,
@@ -1366,6 +1581,8 @@ def convert_images(
                     "error": None,
                 }
             )
+        except _DestinationSecurityError:
+            raise
         except Exception as exc:
             if stop_on_error:
                 raise
@@ -1400,6 +1617,24 @@ def convert_images(
     }
 
     if manifest_path is not None:
+        if manifest_is_implicit:
+            _validate_non_symlink_ancestors(dst_raw, target_kind="dir")
+            if dst_raw.resolve(strict=False) != dst_root:
+                raise _DestinationSecurityError(
+                    f"Destination root changed unexpectedly: {dst_raw}"
+                )
+            _validate_dest_relpath(
+                dst_root,
+                Path("conversion_report.json"),
+                metadata=False,
+                require_regular_file=True,
+            )
+        else:
+            _validate_non_symlink_ancestors(manifest_raw, target_kind="file")
+            if manifest_raw.resolve(strict=False) != manifest_path:
+                raise _DestinationSecurityError(
+                    f"Manifest path changed unexpectedly: {manifest_raw}"
+                )
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         _atomic_group([(manifest_path, _json_writer(report))], overwrite=overwrite)
 
