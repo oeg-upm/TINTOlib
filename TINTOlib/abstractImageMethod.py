@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import pickle
+import stat
 from abc import ABC, abstractmethod
 import warnings
 from contextlib import nullcontext
@@ -103,6 +104,14 @@ class AbstractImageMethod(ABC):
             abs_lex = _validate_non_symlink_ancestors(
                 Path(folder), target_kind="dir", allow_system_root_links=True
             )
+            self.__dual_created_files = []
+            self.__dual_created_identities = {}
+            self.__dual_created_dirs = []
+            self.__dual_created_dir_identities = {}
+            self.__dual_root_created_by_op = False
+            self.__dual_root_identity = None
+            self.__dual_folder_raw = abs_lex
+            self.__dual_root = abs_lex.resolve(strict=False)
             if os.path.lexists(folder):
                 if os.path.islink(folder) or not os.path.isdir(folder):
                     raise ValueError("Dual export requires a regular output directory")
@@ -110,11 +119,13 @@ class AbstractImageMethod(ABC):
                     raise FileExistsError(
                         f"Dual export (format='both') requires a new or empty output directory: {folder}"
                     )
+                root_st = os.lstat(self.__dual_root)
+                if not stat.S_ISDIR(root_st.st_mode):
+                    raise ValueError("Dual export requires a regular output directory")
                 self.__dual_folder_existed = True
+                self.__dual_root_identity = (root_st.st_dev, root_st.st_ino)
             else:
                 self.__dual_folder_existed = False
-            self.__dual_folder_raw = abs_lex
-            self.__dual_root = abs_lex.resolve(strict=False)
             return folder
 
         if self.format == constants.npy_format and self._strict_npy_destination_guard():
@@ -132,30 +143,108 @@ class AbstractImageMethod(ABC):
 
         return folder
 
-    def _validate_dual_relpath(self, relpath, *, require_regular_file=False):
+    def _authenticate_dual_root(
+        self,
+        *,
+        allow_missing: bool = True,
+        require_identity_if_exists: bool = True,
+    ):
+        """Authenticate captured lexical and canonical dual export roots and positive root identity."""
         from TINTOlib.utils.image_io import (
             _DestinationSecurityError,
-            _validate_dest_relpath,
             _validate_non_symlink_ancestors,
         )
 
         raw = getattr(self, "_AbstractImageMethod__dual_folder_raw", None)
         root = getattr(self, "_AbstractImageMethod__dual_root", None)
         if raw is None or root is None:
-            raw = _validate_non_symlink_ancestors(
-                Path(self.folder), target_kind="dir", allow_system_root_links=True
+            raise _DestinationSecurityError(
+                "Dual export root state is missing; refusing unsafe path operation"
             )
-            root = raw.resolve(strict=False)
-            self.__dual_folder_raw = raw
-            self.__dual_root = root
-        else:
-            _validate_non_symlink_ancestors(
-                raw, target_kind="dir", allow_system_root_links=True
+        _validate_non_symlink_ancestors(
+            raw, target_kind="dir", allow_system_root_links=True
+        )
+        if raw.resolve(strict=False) != root:
+            raise _DestinationSecurityError(
+                f"Dual export destination root changed unexpectedly: {raw}"
             )
-            if raw.resolve(strict=False) != root:
+        _validate_non_symlink_ancestors(
+            root, target_kind="dir", allow_system_root_links=False
+        )
+        if os.path.lexists(root):
+            root_st = os.lstat(root)
+            if not stat.S_ISDIR(root_st.st_mode):
                 raise _DestinationSecurityError(
-                    f"Dual export destination root changed unexpectedly: {raw}"
+                    f"Dual export destination root is not a regular directory: {root}"
                 )
+            if require_identity_if_exists:
+                root_id = getattr(self, "_AbstractImageMethod__dual_root_identity", None)
+                if root_id is None:
+                    raise _DestinationSecurityError(
+                        f"Dual export destination root exists without accredited identity: {root}"
+                    )
+                if (root_st.st_dev, root_st.st_ino) != root_id:
+                    raise _DestinationSecurityError(
+                        f"Dual export destination root identity changed unexpectedly: {root}"
+                    )
+        elif not allow_missing:
+            raise _DestinationSecurityError(
+                f"Dual export destination root is missing: {root}"
+            )
+        return raw, root
+
+    def _ensure_dual_root_ready(self):
+        """Ensure dual export root is either pre-existing accredited or atomically created by this op."""
+        from TINTOlib.utils.image_io import (
+            _DestinationSecurityError,
+            _validate_non_symlink_ancestors,
+        )
+
+        _raw, root = self._authenticate_dual_root(
+            allow_missing=True, require_identity_if_exists=False
+        )
+        existed = getattr(self, "_AbstractImageMethod__dual_folder_existed", False)
+        created_by_op = getattr(
+            self, "_AbstractImageMethod__dual_root_created_by_op", False
+        )
+        if existed or created_by_op:
+            self._authenticate_dual_root(
+                allow_missing=False, require_identity_if_exists=True
+            )
+            return root
+
+        if os.path.lexists(root):
+            raise _DestinationSecurityError(
+                f"Dual export destination root appeared unexpectedly before creation: {root}"
+            )
+
+        parent = root.parent
+        if not os.path.lexists(parent):
+            _validate_non_symlink_ancestors(
+                parent, target_kind="dir", allow_system_root_links=False
+            )
+            os.makedirs(parent, exist_ok=True)
+        try:
+            os.mkdir(root)
+        except FileExistsError as exc:
+            raise _DestinationSecurityError(
+                f"Dual export destination root appeared unexpectedly before creation: {root}"
+            ) from exc
+        root_st = os.lstat(root)
+        if not stat.S_ISDIR(root_st.st_mode):
+            raise _DestinationSecurityError(
+                f"Created dual export destination root is not a regular directory: {root}"
+            )
+        self.__dual_root_created_by_op = True
+        self.__dual_root_identity = (root_st.st_dev, root_st.st_ino)
+        return root
+
+    def _validate_dual_relpath(self, relpath, *, require_regular_file=False):
+        from TINTOlib.utils.image_io import _validate_dest_relpath
+
+        _raw, root = self._authenticate_dual_root(
+            allow_missing=True, require_identity_if_exists=True
+        )
         dst_path = _validate_dest_relpath(
             root,
             Path(relpath),
@@ -163,6 +252,73 @@ class AbstractImageMethod(ABC):
             require_regular_file=require_regular_file,
         )
         return str(dst_path)
+
+    def _ensure_dual_dir(self, dir_path):
+        """Safely create and positively accredit transaction-owned directories under dual root."""
+        from TINTOlib.utils.image_io import (
+            _DestinationSecurityError,
+            _validate_dest_relpath,
+            _validate_non_symlink_ancestors,
+        )
+
+        _raw, root = self._authenticate_dual_root(
+            allow_missing=False, require_identity_if_exists=True
+        )
+        d_obj = Path(os.fspath(dir_path))
+        if not d_obj.is_absolute() or ".." in d_obj.parts:
+            raise _DestinationSecurityError(
+                f"Unsafe dual export directory path: {dir_path}"
+            )
+        try:
+            rel = d_obj.relative_to(root)
+        except ValueError as exc:
+            raise _DestinationSecurityError(
+                f"Dual export directory escapes canonical root: {dir_path}"
+            ) from exc
+
+        if rel.parts:
+            _validate_non_symlink_ancestors(
+                d_obj, target_kind="dir", allow_system_root_links=False
+            )
+            _validate_dest_relpath(
+                root, rel, metadata=False, require_regular_file=False
+            )
+            cur = root
+            created_dirs = getattr(self, "_AbstractImageMethod__dual_created_dirs", None)
+            created_dir_ids = getattr(
+                self, "_AbstractImageMethod__dual_created_dir_identities", None
+            )
+            if created_dirs is None or created_dir_ids is None:
+                raise _DestinationSecurityError(
+                    "Dual export directory tracking state is missing; refusing unsafe creation"
+                )
+            for part in rel.parts:
+                cur = cur / part
+                cur_str = str(cur)
+                if not os.path.lexists(cur):
+                    os.mkdir(cur)
+                    created_dirs.append(cur_str)
+                    st = os.lstat(cur)
+                    if not stat.S_ISDIR(st.st_mode):
+                        raise _DestinationSecurityError(
+                            f"Created dual export subdirectory is not a regular directory: {cur}"
+                        )
+                    created_dir_ids[cur_str] = (st.st_dev, st.st_ino)
+                else:
+                    st = os.lstat(cur)
+                    if not stat.S_ISDIR(st.st_mode):
+                        raise _DestinationSecurityError(
+                            f"Refusing symlink or non-directory in dual export path: {cur}"
+                        )
+                    if cur_str not in created_dir_ids:
+                        raise _DestinationSecurityError(
+                            f"Unowned directory appeared unexpectedly in dual export path: {cur}"
+                        )
+                    if (st.st_dev, st.st_ino) != created_dir_ids[cur_str]:
+                        raise _DestinationSecurityError(
+                            f"Dual export subdirectory identity changed unexpectedly: {cur}"
+                        )
+        return str(d_obj)
 
     def _validate_npy_relpath(self, relpath, *, require_regular_file=False):
         from TINTOlib.utils.image_io import (
@@ -197,70 +353,243 @@ class AbstractImageMethod(ABC):
         return str(dst_path)
 
     def _register_dual_artifact(self, path):
-        if hasattr(self, "_AbstractImageMethod__dual_created_files"):
-            self.__dual_created_files.append(path)
+        """Record a dual export artifact and positively accredit its regular-file identity."""
+        from TINTOlib.utils.image_io import _DestinationSecurityError
+
+        created = getattr(self, "_AbstractImageMethod__dual_created_files", None)
+        if created is not None:
+            created.append(path)
+        created_ids = getattr(
+            self, "_AbstractImageMethod__dual_created_identities", None
+        )
+        created_dirs = getattr(self, "_AbstractImageMethod__dual_created_dirs", [])
+        created_dir_ids = getattr(
+            self, "_AbstractImageMethod__dual_created_dir_identities", {}
+        )
+        if created is None or created_ids is None:
+            raise _DestinationSecurityError(
+                "Dual export artifact tracking state is missing; refusing registration"
+            )
+        _raw, root = self._authenticate_dual_root(
+            allow_missing=False, require_identity_if_exists=True
+        )
+        p_obj, _rel = self._validate_rollback_path(
+            root,
+            path,
+            target_kind="file",
+            created_dirs=created_dirs,
+            created_dir_ids=created_dir_ids,
+        )
+        st = os.lstat(p_obj)
+        if not stat.S_ISREG(st.st_mode):
+            raise _DestinationSecurityError(
+                f"Dual export artifact is not a regular file: {path}"
+            )
+        created_ids[path] = (st.st_dev, st.st_ino)
+
+    def _register_dual_artifacts(self, paths):
+        """Register every file in a published group without losing sibling traceability on error."""
+        first_exc = None
+        for path in paths:
+            try:
+                self._register_dual_artifact(path)
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
+
+    def _validate_rollback_path(
+        self,
+        dual_root: Path,
+        path_str: str,
+        *,
+        target_kind: str,
+        created_dirs: list,
+        created_dir_ids: dict,
+    ):
+        """Validate full lexical ancestor chain, confinement, and positively accredited ancestors."""
+        from TINTOlib.utils.image_io import (
+            _DestinationSecurityError,
+            _validate_dest_relpath,
+            _validate_non_symlink_ancestors,
+        )
+
+        p_obj = Path(os.fspath(path_str))
+        if not p_obj.is_absolute() or ".." in p_obj.parts:
+            raise _DestinationSecurityError(
+                f"refused unsafe non-canonical rollback path: {path_str}"
+            )
+        try:
+            rel = p_obj.relative_to(dual_root)
+        except ValueError as exc:
+            raise _DestinationSecurityError(
+                f"outside canonical dual export root: {path_str}"
+            ) from exc
+        if not rel.parts:
+            raise _DestinationSecurityError(
+                f"refused rollback target pointing to export root: {path_str}"
+            )
+
+        # Validate every prefix BEFORE any lexists(p_obj) check so broken or
+        # substituted intermediate symlinks and non-directory ancestors are never skipped.
+        _validate_non_symlink_ancestors(
+            p_obj, target_kind=target_kind, allow_system_root_links=False
+        )
+        _validate_dest_relpath(
+            dual_root,
+            rel,
+            metadata=False,
+            require_regular_file=(target_kind == "file"),
+        )
+
+        if len(rel.parts) > 1:
+            created_dirs_set = set(created_dirs) if created_dirs else set()
+            anc = dual_root
+            for part in rel.parts[:-1]:
+                anc = anc / part
+                anc_str = str(anc)
+                if os.path.lexists(anc):
+                    anc_st = os.lstat(anc)
+                    if not stat.S_ISDIR(anc_st.st_mode):
+                        raise _DestinationSecurityError(
+                            f"rollback ancestor is not a regular directory: {anc}"
+                        )
+                    if anc_str in created_dirs_set or anc_str in created_dir_ids:
+                        expected_anc_id = created_dir_ids.get(anc_str)
+                        if expected_anc_id is None:
+                            raise _DestinationSecurityError(
+                                f"rollback ancestor directory lacks accredited creation identity: {anc}"
+                            )
+                        if (anc_st.st_dev, anc_st.st_ino) != expected_anc_id:
+                            raise _DestinationSecurityError(
+                                f"rollback ancestor directory identity changed since creation: {anc}"
+                            )
+        return p_obj, rel
 
     def __rollback_dual_export(self, primary_exc=None):
+        from TINTOlib.utils.image_io import _DestinationSecurityError
+
         created = getattr(self, "_AbstractImageMethod__dual_created_files", [])
-        dual_root = getattr(self, "_AbstractImageMethod__dual_root", None)
+        created_ids = getattr(
+            self, "_AbstractImageMethod__dual_created_identities", {}
+        )
+        created_dirs = getattr(self, "_AbstractImageMethod__dual_created_dirs", [])
+        created_dir_ids = getattr(
+            self, "_AbstractImageMethod__dual_created_dir_identities", {}
+        )
+        existed = getattr(self, "_AbstractImageMethod__dual_folder_existed", True)
+        created_by_op = getattr(
+            self, "_AbstractImageMethod__dual_root_created_by_op", False
+        )
+        root_id = getattr(self, "_AbstractImageMethod__dual_root_identity", None)
         rollback_failures = []
-        for path in reversed(created):
-            p_obj = Path(path)
-            try:
-                if not os.path.lexists(p_obj):
-                    continue
-                if p_obj.is_symlink() or not p_obj.is_file():
-                    rollback_failures.append(
-                        f"{path}: refused to unlink symlink or non-regular file"
+
+        try:
+            _dual_raw, dual_root = self._authenticate_dual_root(
+                allow_missing=True, require_identity_if_exists=True
+            )
+        except (_DestinationSecurityError, OSError) as exc:
+            rollback_failures.append(f"dual_root: {type(exc).__name__}: {exc}")
+            dual_root = None
+
+        if dual_root is not None:
+            for path in reversed(created):
+                try:
+                    p_obj, _rel = self._validate_rollback_path(
+                        dual_root,
+                        path,
+                        target_kind="file",
+                        created_dirs=created_dirs,
+                        created_dir_ids=created_dir_ids,
                     )
-                    continue
-                if dual_root is not None:
-                    resolved_parent = p_obj.parent.resolve(strict=False)
-                    if resolved_parent != dual_root and not resolved_parent.is_relative_to(dual_root):
+                    if not os.path.lexists(p_obj):
+                        continue
+                    st = os.lstat(p_obj)
+                    if not stat.S_ISREG(st.st_mode):
                         rollback_failures.append(
-                            f"{path}: outside canonical dual export root"
+                            f"{path}: refused to unlink symlink or non-regular file"
                         )
                         continue
-                os.unlink(p_obj)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                rollback_failures.append(f"{path}: {type(exc).__name__}: {exc}")
+                    expected_id = created_ids.get(path)
+                    if expected_id is None:
+                        rollback_failures.append(
+                            f"{path}: refused to unlink file without accredited creation identity"
+                        )
+                        continue
+                    if (st.st_dev, st.st_ino) != expected_id:
+                        rollback_failures.append(
+                            f"{path}: refused to unlink file whose identity changed since creation"
+                        )
+                        continue
+                    os.unlink(p_obj)
+                except FileNotFoundError:
+                    pass
+                except (_DestinationSecurityError, OSError) as exc:
+                    rollback_failures.append(f"{path}: {type(exc).__name__}: {exc}")
 
-        folder = getattr(self, "folder", None)
-        if folder and os.path.lexists(folder) and not os.path.islink(folder) and os.path.isdir(folder):
-            folder_resolved = Path(folder).resolve(strict=False)
-            if dual_root is None or folder_resolved == dual_root:
-                for root_sub in ("png", "npy"):
-                    sub_path = os.path.join(folder, root_sub)
-                    if (
-                        os.path.lexists(sub_path)
-                        and not os.path.islink(sub_path)
-                        and os.path.isdir(sub_path)
-                    ):
-                        for cur_root, _dirs, _files in os.walk(
-                            sub_path, topdown=False, followlinks=False
-                        ):
-                            if os.path.islink(cur_root):
-                                continue
-                            try:
-                                if not os.listdir(cur_root):
-                                    os.rmdir(cur_root)
-                            except FileNotFoundError:
-                                pass
-                            except OSError as exc:
-                                rollback_failures.append(
-                                    f"{cur_root}: {type(exc).__name__}: {exc}"
-                                )
-                existed = getattr(self, "_AbstractImageMethod__dual_folder_existed", True)
-                if not existed:
-                    try:
-                        if not os.path.islink(folder) and not os.listdir(folder):
-                            os.rmdir(folder)
-                    except FileNotFoundError:
-                        pass
-                    except OSError as exc:
-                        rollback_failures.append(f"{folder}: {type(exc).__name__}: {exc}")
+            ordered_dirs = sorted(
+                enumerate(created_dirs),
+                key=lambda item: (-len(Path(item[1]).parts), -item[0]),
+            )
+            for _idx, dir_str in ordered_dirs:
+                try:
+                    d_obj, _rel = self._validate_rollback_path(
+                        dual_root,
+                        dir_str,
+                        target_kind="dir",
+                        created_dirs=created_dirs,
+                        created_dir_ids=created_dir_ids,
+                    )
+                    if not os.path.lexists(d_obj):
+                        continue
+                    d_st = os.lstat(d_obj)
+                    if not stat.S_ISDIR(d_st.st_mode):
+                        rollback_failures.append(
+                            f"{dir_str}: refused to remove symlink or non-directory"
+                        )
+                        continue
+                    expected_dir_id = created_dir_ids.get(dir_str)
+                    if expected_dir_id is None:
+                        rollback_failures.append(
+                            f"{dir_str}: refused to remove directory without accredited creation identity"
+                        )
+                        continue
+                    if (d_st.st_dev, d_st.st_ino) != expected_dir_id:
+                        rollback_failures.append(
+                            f"{dir_str}: refused to remove directory whose identity changed since creation"
+                        )
+                        continue
+                    if not os.listdir(d_obj):
+                        os.rmdir(d_obj)
+                except FileNotFoundError:
+                    pass
+                except (_DestinationSecurityError, OSError) as exc:
+                    rollback_failures.append(f"{dir_str}: {type(exc).__name__}: {exc}")
+
+            if created_by_op and not existed and not rollback_failures:
+                try:
+                    _dual_raw, dual_root = self._authenticate_dual_root(
+                        allow_missing=True, require_identity_if_exists=True
+                    )
+                    if os.path.lexists(dual_root):
+                        root_st = os.lstat(dual_root)
+                        if not stat.S_ISDIR(root_st.st_mode):
+                            rollback_failures.append(
+                                f"{dual_root}: refused to remove non-directory export root"
+                            )
+                        elif root_id is None or (root_st.st_dev, root_st.st_ino) != root_id:
+                            rollback_failures.append(
+                                f"{dual_root}: refused to remove export root without matching accredited identity"
+                            )
+                        elif not os.listdir(dual_root):
+                            os.rmdir(dual_root)
+                except FileNotFoundError:
+                    pass
+                except (_DestinationSecurityError, OSError) as exc:
+                    rollback_failures.append(
+                        f"{dual_root}: {type(exc).__name__}: {exc}"
+                    )
 
         if rollback_failures:
             detail = "; ".join(rollback_failures)
@@ -284,9 +613,14 @@ class AbstractImageMethod(ABC):
             "_AbstractImageMethod__imgs_routes",
             "_AbstractImageMethod__dual_export_routes",
             "_AbstractImageMethod__dual_created_files",
+            "_AbstractImageMethod__dual_created_identities",
+            "_AbstractImageMethod__dual_created_dirs",
+            "_AbstractImageMethod__dual_created_dir_identities",
             "_AbstractImageMethod__dual_folder_existed",
             "_AbstractImageMethod__dual_folder_raw",
             "_AbstractImageMethod__dual_root",
+            "_AbstractImageMethod__dual_root_created_by_op",
+            "_AbstractImageMethod__dual_root_identity",
             "_AbstractImageMethod__npy_folder_raw",
             "_AbstractImageMethod__npy_root",
             "bar_transform_step",
@@ -371,6 +705,9 @@ class AbstractImageMethod(ABC):
             self.__imgs_routes=[]
             self.__dual_export_routes=[]
             self.__dual_created_files=[]
+            self.__dual_created_identities={}
+            self.__dual_created_dirs=[]
+            self.__dual_created_dir_identities={}
             self.__progress=0
 
             dataset = self._load_data(data)
@@ -385,6 +722,8 @@ class AbstractImageMethod(ABC):
             self.__update_progress_bar(progress=10, text=constants.generating_images_message)
             self.folder = folder
             try:
+                if self.format == constants.both_format:
+                    self._ensure_dual_root_ready()
                 self._transformAlg(x, y)
                 self.__create_csv(x_original)
             except BaseException as primary_exc:
@@ -411,6 +750,9 @@ class AbstractImageMethod(ABC):
             self.__imgs_routes=[]
             self.__dual_export_routes=[]
             self.__dual_created_files=[]
+            self.__dual_created_identities={}
+            self.__dual_created_dirs=[]
+            self.__dual_created_dir_identities={}
             self.bar=bar
             self.__progress = 0
 
@@ -428,6 +770,8 @@ class AbstractImageMethod(ABC):
             self._fitAlg(x, y)
             self.__update_progress_bar(progress=20, text=constants.generating_images_message)
             try:
+                if self.format == constants.both_format:
+                    self._ensure_dual_root_ready()
                 self._transformAlg(x, y)
                 self.__create_csv(x_original)
             except BaseException as primary_exc:
@@ -519,8 +863,8 @@ class AbstractImageMethod(ABC):
         npy_rlt = os.path.join(constants.npy_format, subfolder, npy_file)
         png_abs = self._validate_dual_relpath(png_rlt, require_regular_file=True)
         npy_abs = self._validate_dual_relpath(npy_rlt, require_regular_file=True)
-        os.makedirs(os.path.dirname(png_abs), exist_ok=True)
-        os.makedirs(os.path.dirname(npy_abs), exist_ok=True)
+        self._ensure_dual_dir(os.path.dirname(png_abs))
+        self._ensure_dual_dir(os.path.dirname(npy_abs))
         return png_abs, npy_abs, png_rlt, npy_rlt
 
     def _save_image(self, img_matrix, y,num_image):
@@ -535,8 +879,7 @@ class AbstractImageMethod(ABC):
         if self.format == constants.both_format:
             png_abs, npy_abs, png_rlt, npy_rlt = self.__get_dual_image_routes(y, num_image)
             self._img_to_files(img_matrix, png_abs, npy_abs)
-            self._register_dual_artifact(png_abs)
-            self._register_dual_artifact(npy_abs)
+            self._register_dual_artifacts((png_abs, npy_abs))
             self.__imgs_routes.append({constants.images_subfolder_name: png_rlt, constants.target_column_name: y})
             self.__dual_export_routes.append({
                 "sample_index": int(num_image),
@@ -591,7 +934,7 @@ class AbstractImageMethod(ABC):
             manifest_path = self._validate_dual_relpath(
                 constants.dual_exports_manifest_filename, require_regular_file=True
             )
-            os.makedirs(os.path.dirname(filepath), exist_ok=True)
+            self._ensure_dual_dir(os.path.dirname(filepath))
             _atomic_group(
                 [
                     (filepath, lambda p: df.to_csv(p, index=False)),
@@ -599,8 +942,7 @@ class AbstractImageMethod(ABC):
                 ],
                 overwrite=False,
             )
-            self._register_dual_artifact(filepath)
-            self._register_dual_artifact(manifest_path)
+            self._register_dual_artifacts((filepath, manifest_path))
         elif self.format == constants.npy_format and self._strict_npy_destination_guard():
             from TINTOlib.utils.image_io import _atomic_group
 
