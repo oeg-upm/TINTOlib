@@ -4,6 +4,7 @@ from __future__ import division
 # Standard library imports
 import math
 import os
+from pathlib import Path
 
 # Third-party library imports
 import numpy as np
@@ -18,6 +19,7 @@ from sklearn.preprocessing import MinMaxScaler
 
 # Local application/library imports
 from TINTOlib.abstractImageMethod import AbstractImageMethod
+import TINTOlib.utils.constants as constants
 
 ###########################################################
 ################    SuperTML    ###########################
@@ -59,6 +61,11 @@ class SuperTML(AbstractImageMethod):
     random_seed : int, optional
         Seed for reproducibility. The method uses random forest for feature importance.
         Default is 1. Valid values: integer.
+    format : str, keyword-only, optional
+        Output format: 'png' (default, legacy Pillow RGB uint8), 'npy' (uint8 HWC
+        RGB array extracted directly from the rendered PIL Image), or 'both'
+        (paired legacy PNG in ``png/`` and uint8 HWC NPY in ``npy/`` from a single
+        PIL rendering, with ``image_exports.csv``).
     """
     ###### default values ###############
     default_pixels = 224  # Default image size (width and height in pixels)
@@ -67,6 +74,7 @@ class SuperTML(AbstractImageMethod):
     default_font_size = 10  # Default font size
 
     default_random_seed = 1  # Default random seed for reproducibility
+    default_format = constants.png_format  # Output format ('png', 'npy', 'both')
     
     def __init__(
         self,
@@ -77,11 +85,13 @@ class SuperTML(AbstractImageMethod):
         feature_importance=default_feature_importance,
         font_size=default_font_size,
         random_seed=default_random_seed,
+        *,
+        format=default_format,
     ):
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer)
+        super().__init__(problem=problem, verbose=verbose, transformer=transformer, format=format)
 
         self.image_pixels = pixels
 
@@ -226,5 +236,56 @@ class SuperTML(AbstractImageMethod):
             target = None if Y is None else Y[i]
             self._save_image(image,target,i)
 
+    def _supports_npy_export(self) -> bool:
+        return True
+
+    def _supports_dual_export(self) -> bool:
+        return True
+
+    def _strict_npy_destination_guard(self) -> bool:
+        return True
+
+    def _extract_rgb_array(self, image):
+        if not isinstance(image, Image.Image):
+            raise TypeError(
+                f"SuperTML expects a PIL.Image.Image instance (got {type(image).__name__})"
+            )
+        if image.mode != "RGB":
+            raise ValueError(
+                f"SuperTML expects an RGB PIL Image (got mode={image.mode!r})"
+            )
+        return np.asarray(image, dtype=np.uint8)
+
+    def _img_to_files(self, image, png_file, npy_file):
+        from TINTOlib.utils.image_io import _write_encoder_pair
+
+        rgb = self._extract_rgb_array(image)
+        _write_encoder_pair(
+            rgb,
+            lambda p: image.save(p, format="PNG"),
+            png_file,
+            npy_file,
+            expected_layout="HWC3",
+            expected_dtype=np.uint8,
+            name="SuperTML",
+        )
+
     def _img_to_file(self,image,file):
+        if self.format == constants.both_format:
+            npy_file = str(Path(file).with_suffix("." + constants.npy_format))
+            self._img_to_files(image, file, npy_file)
+            return
+        if self.format == constants.npy_format:
+            from TINTOlib.utils.image_io import _write_encoder_npy
+
+            rgb = self._extract_rgb_array(image)
+            _write_encoder_npy(
+                rgb,
+                file,
+                expected_layout="HWC3",
+                expected_dtype=np.uint8,
+                name="SuperTML",
+                overwrite=True,
+            )
+            return
         image.save(file)

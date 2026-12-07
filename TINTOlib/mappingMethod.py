@@ -78,16 +78,20 @@ class MappingMethod(AbstractImageMethod):
         Returns:
 
         """
-        filepath = os.path.join(self.folder, "features_positions.csv")
         if self.format == constants.both_format:
             from TINTOlib.utils.image_io import _atomic_group
 
+            filepath = self._validate_dual_relpath(
+                "features_positions.csv", require_regular_file=True
+            )
+            os.makedirs(os.path.dirname(filepath), exist_ok=True)
             _atomic_group(
                 [(filepath, lambda p: self._features_mapping.to_csv(p, index=False))],
                 overwrite=False,
             )
             self._register_dual_artifact(filepath)
         else:
+            filepath = os.path.join(self.folder, "features_positions.csv")
             self._features_mapping.to_csv(filepath, index=False)
 
     def _get_features_mapping(self, features=None, columns_names=True):

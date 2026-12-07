@@ -600,6 +600,127 @@ def _write_clusters_pair(uint8_matrix, npy_matrix, png_path, npy_path=None, *, e
     )
 
 
+def _validate_encoder_raster(
+    raster,
+    *,
+    expected_layout,
+    expected_dtype,
+    value_bounds=None,
+    integer_exact=False,
+    name="encoder",
+):
+    """Validate an encoder's native raster before NPY/dual serialization.
+
+    Preserves the caller's input object without mutation, enforces shape/layout,
+    element limits, finiteness, optional value bounds, and optional exact
+    integrality (without rounding or clipping).
+    """
+    arr = np.asarray(raster)
+    if arr.size == 0:
+        raise ValueError(f"Empty {name} raster is not supported")
+    if (
+        arr.dtype.fields is not None
+        or arr.dtype.subdtype is not None
+        or arr.dtype.kind not in ("u", "i", "f")
+    ):
+        raise ValueError(f"Unsupported dtype {arr.dtype!r} in {name} raster")
+    if expected_layout == "HW":
+        if arr.ndim != 2:
+            raise ValueError(
+                f"{name} raster must be a 2D HW array (got shape {arr.shape})"
+            )
+    elif expected_layout == "HWC3":
+        if arr.ndim != 3 or arr.shape[-1] != 3:
+            raise ValueError(
+                f"{name} raster must be a 3D HWC array with 3 channels (got shape {arr.shape})"
+            )
+    else:
+        raise ValueError(f"Unsupported expected_layout: {expected_layout!r}")
+
+    _size(arr.shape)
+    if not np.isfinite(arr).all():
+        raise ValueError(f"Non-finite values (NaN or Inf) detected in {name} raster")
+
+    if value_bounds is not None:
+        lo, hi = value_bounds
+        if np.any(arr < lo) or np.any(arr > hi):
+            raise ValueError(
+                f"{name} raster values lie outside expected bounds [{lo}, {hi}]"
+            )
+
+    if integer_exact and arr.dtype.kind == "f":
+        if not np.array_equal(arr, np.trunc(arr)):
+            raise ValueError(f"Non-integer values detected in {name} raster")
+
+    target = _dtype(expected_dtype)
+    if target == np.dtype(np.uint8):
+        if integer_exact:
+            return np.ascontiguousarray(arr, dtype=np.uint8)
+        if arr.dtype != np.uint8:
+            raise ValueError(f"Expected uint8 {name} raster, got {arr.dtype}")
+        return np.ascontiguousarray(arr, dtype=np.uint8)
+    return np.ascontiguousarray(_finite_cast(arr, target))
+
+
+def _write_encoder_npy(
+    npy_array,
+    npy_path,
+    *,
+    expected_layout,
+    expected_dtype,
+    value_bounds=None,
+    integer_exact=False,
+    name="encoder",
+    overwrite=True,
+):
+    """Validate and atomically write a standalone native NPY raster for an encoder."""
+    npy = _validate_encoder_raster(
+        npy_array,
+        expected_layout=expected_layout,
+        expected_dtype=expected_dtype,
+        value_bounds=value_bounds,
+        integer_exact=integer_exact,
+        name=name,
+    )
+    dst = _path(npy_path, ".npy")
+    _validate_non_symlink_ancestors(dst, target_kind="file", allow_system_root_links=True)
+    _atomic_group([(dst, _npy_writer(npy))], overwrite=overwrite)
+
+
+def _write_encoder_pair(
+    npy_array,
+    png_writer,
+    png_path,
+    npy_path,
+    *,
+    expected_layout,
+    expected_dtype,
+    value_bounds=None,
+    integer_exact=False,
+    name="encoder",
+):
+    """Validate and atomically write a paired legacy PNG and native NPY raster."""
+    npy = _validate_encoder_raster(
+        npy_array,
+        expected_layout=expected_layout,
+        expected_dtype=expected_dtype,
+        value_bounds=value_bounds,
+        integer_exact=integer_exact,
+        name=name,
+    )
+    png_dst = _path(png_path, ".png")
+    npy_dst = _path(npy_path, ".npy")
+    _validate_non_symlink_ancestors(png_dst, target_kind="file", allow_system_root_links=True)
+    _validate_non_symlink_ancestors(npy_dst, target_kind="file", allow_system_root_links=True)
+    _atomic_group(
+        [
+            (png_dst, png_writer),
+            (npy_dst, _npy_writer(npy)),
+        ],
+        overwrite=False,
+    )
+
+
 def _diagnostics(u):
     below = int(np.count_nonzero(u < 0.0))
     above = int(np.count_nonzero(u > 1.0))

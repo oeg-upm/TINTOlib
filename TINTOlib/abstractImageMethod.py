@@ -1,5 +1,6 @@
 # Standard library imports
 import os
+from pathlib import Path
 import pickle
 from abc import ABC, abstractmethod
 import warnings
@@ -63,6 +64,10 @@ class AbstractImageMethod(ABC):
         """Whether this encoder supports native ``format='both'`` export."""
         return False
 
+    def _strict_npy_destination_guard(self) -> bool:
+        """Whether standalone ``format='npy'`` enforces ancestor/confinement guards."""
+        return False
+
     def _validate_format(self, fmt):
         if not isinstance(fmt, str):
             raise TypeError(f"format must be of type str (got {type(fmt)})")
@@ -70,16 +75,16 @@ class AbstractImageMethod(ABC):
             if not self._supports_dual_export():
                 raise ValueError(
                     f"format='both' is not supported by {type(self).__name__}. "
-                    "Native dual export is supported by TINTO, IGTD, REFINED, "
-                    "DeepInsight, Fotomics, BIE, and Clusters."
+                    "Native dual export is supported by all twelve built-in TINTOlib encoders "
+                    "(TINTO, IGTD, REFINED, DeepInsight, Fotomics, BIE, Clusters, "
+                    "BarGraph, DistanceMatrix, Combination, FeatureWrap, and SuperTML)."
                 )
         elif fmt == constants.npy_format:
             if not self._supports_npy_export():
                 raise ValueError(
                     f"format='npy' is not supported natively by {type(self).__name__}. "
-                    "Native NPY export is supported by TINTO, IGTD, REFINED, "
-                    "DeepInsight, Fotomics, BIE, and Clusters; convert PNG outputs "
-                    "explicitly with TINTOlib.utils.image_io.png_to_npy."
+                    "Native NPY export is supported by all twelve built-in TINTOlib encoders; "
+                    "convert PNG outputs explicitly with TINTOlib.utils.image_io.png_to_npy."
                 )
         elif fmt not in constants.format_values_allowed:
             raise ValueError(
@@ -89,58 +94,182 @@ class AbstractImageMethod(ABC):
 
     def _prepare_export_destination(self, folder):
         self._validate_format(self.format)
-        if self.format != constants.both_format:
+        if self.format == constants.both_format:
+            from TINTOlib.utils.image_io import _validate_non_symlink_ancestors
+
+            folder = os.fspath(folder)
+            if not isinstance(folder, str) or not folder:
+                raise TypeError("folder must be a non-empty text path")
+            abs_lex = _validate_non_symlink_ancestors(
+                Path(folder), target_kind="dir", allow_system_root_links=True
+            )
+            if os.path.lexists(folder):
+                if os.path.islink(folder) or not os.path.isdir(folder):
+                    raise ValueError("Dual export requires a regular output directory")
+                if os.listdir(folder):
+                    raise FileExistsError(
+                        f"Dual export (format='both') requires a new or empty output directory: {folder}"
+                    )
+                self.__dual_folder_existed = True
+            else:
+                self.__dual_folder_existed = False
+            self.__dual_folder_raw = abs_lex
+            self.__dual_root = abs_lex.resolve(strict=False)
             return folder
-        folder = os.fspath(folder)
-        if not isinstance(folder, str) or not folder:
-            raise TypeError("folder must be a non-empty text path")
-        if os.path.lexists(folder):
-            if os.path.islink(folder) or not os.path.isdir(folder):
-                raise ValueError("Dual export requires a regular output directory")
-            if os.listdir(folder):
-                raise FileExistsError(
-                    f"Dual export (format='both') requires a new or empty output directory: {folder}"
-                )
-            self.__dual_folder_existed = True
-        else:
-            self.__dual_folder_existed = False
+
+        if self.format == constants.npy_format and self._strict_npy_destination_guard():
+            from TINTOlib.utils.image_io import _validate_non_symlink_ancestors
+
+            folder = os.fspath(folder)
+            if not isinstance(folder, str) or not folder:
+                raise TypeError("folder must be a non-empty text path")
+            abs_lex = _validate_non_symlink_ancestors(
+                Path(folder), target_kind="dir", allow_system_root_links=True
+            )
+            self.__npy_folder_raw = abs_lex
+            self.__npy_root = abs_lex.resolve(strict=False)
+            return folder
+
         return folder
+
+    def _validate_dual_relpath(self, relpath, *, require_regular_file=False):
+        from TINTOlib.utils.image_io import (
+            _DestinationSecurityError,
+            _validate_dest_relpath,
+            _validate_non_symlink_ancestors,
+        )
+
+        raw = getattr(self, "_AbstractImageMethod__dual_folder_raw", None)
+        root = getattr(self, "_AbstractImageMethod__dual_root", None)
+        if raw is None or root is None:
+            raw = _validate_non_symlink_ancestors(
+                Path(self.folder), target_kind="dir", allow_system_root_links=True
+            )
+            root = raw.resolve(strict=False)
+            self.__dual_folder_raw = raw
+            self.__dual_root = root
+        else:
+            _validate_non_symlink_ancestors(
+                raw, target_kind="dir", allow_system_root_links=True
+            )
+            if raw.resolve(strict=False) != root:
+                raise _DestinationSecurityError(
+                    f"Dual export destination root changed unexpectedly: {raw}"
+                )
+        dst_path = _validate_dest_relpath(
+            root,
+            Path(relpath),
+            metadata=False,
+            require_regular_file=require_regular_file,
+        )
+        return str(dst_path)
+
+    def _validate_npy_relpath(self, relpath, *, require_regular_file=False):
+        from TINTOlib.utils.image_io import (
+            _DestinationSecurityError,
+            _validate_dest_relpath,
+            _validate_non_symlink_ancestors,
+        )
+
+        raw = getattr(self, "_AbstractImageMethod__npy_folder_raw", None)
+        root = getattr(self, "_AbstractImageMethod__npy_root", None)
+        if raw is None or root is None:
+            raw = _validate_non_symlink_ancestors(
+                Path(self.folder), target_kind="dir", allow_system_root_links=True
+            )
+            root = raw.resolve(strict=False)
+            self.__npy_folder_raw = raw
+            self.__npy_root = root
+        else:
+            _validate_non_symlink_ancestors(
+                raw, target_kind="dir", allow_system_root_links=True
+            )
+            if raw.resolve(strict=False) != root:
+                raise _DestinationSecurityError(
+                    f"NPY export destination root changed unexpectedly: {raw}"
+                )
+        dst_path = _validate_dest_relpath(
+            root,
+            Path(relpath),
+            metadata=False,
+            require_regular_file=require_regular_file,
+        )
+        return str(dst_path)
 
     def _register_dual_artifact(self, path):
         if hasattr(self, "_AbstractImageMethod__dual_created_files"):
             self.__dual_created_files.append(path)
 
-    def __rollback_dual_export(self):
+    def __rollback_dual_export(self, primary_exc=None):
         created = getattr(self, "_AbstractImageMethod__dual_created_files", [])
+        dual_root = getattr(self, "_AbstractImageMethod__dual_root", None)
+        rollback_failures = []
         for path in reversed(created):
+            p_obj = Path(path)
             try:
-                if os.path.lexists(path) and not os.path.isdir(path):
-                    os.unlink(path)
-            except OSError:
+                if not os.path.lexists(p_obj):
+                    continue
+                if p_obj.is_symlink() or not p_obj.is_file():
+                    rollback_failures.append(
+                        f"{path}: refused to unlink symlink or non-regular file"
+                    )
+                    continue
+                if dual_root is not None:
+                    resolved_parent = p_obj.parent.resolve(strict=False)
+                    if resolved_parent != dual_root and not resolved_parent.is_relative_to(dual_root):
+                        rollback_failures.append(
+                            f"{path}: outside canonical dual export root"
+                        )
+                        continue
+                os.unlink(p_obj)
+            except FileNotFoundError:
                 pass
+            except OSError as exc:
+                rollback_failures.append(f"{path}: {type(exc).__name__}: {exc}")
+
         folder = getattr(self, "folder", None)
-        if folder and os.path.isdir(folder):
-            for root_sub in ("png", "npy"):
-                sub_path = os.path.join(folder, root_sub)
-                if os.path.isdir(sub_path):
-                    for cur_root, dirs, files in os.walk(sub_path, topdown=False):
-                        if not files and not dirs:
+        if folder and os.path.lexists(folder) and not os.path.islink(folder) and os.path.isdir(folder):
+            folder_resolved = Path(folder).resolve(strict=False)
+            if dual_root is None or folder_resolved == dual_root:
+                for root_sub in ("png", "npy"):
+                    sub_path = os.path.join(folder, root_sub)
+                    if (
+                        os.path.lexists(sub_path)
+                        and not os.path.islink(sub_path)
+                        and os.path.isdir(sub_path)
+                    ):
+                        for cur_root, _dirs, _files in os.walk(
+                            sub_path, topdown=False, followlinks=False
+                        ):
+                            if os.path.islink(cur_root):
+                                continue
                             try:
-                                os.rmdir(cur_root)
-                            except OSError:
+                                if not os.listdir(cur_root):
+                                    os.rmdir(cur_root)
+                            except FileNotFoundError:
                                 pass
+                            except OSError as exc:
+                                rollback_failures.append(
+                                    f"{cur_root}: {type(exc).__name__}: {exc}"
+                                )
+                existed = getattr(self, "_AbstractImageMethod__dual_folder_existed", True)
+                if not existed:
                     try:
-                        if not os.listdir(sub_path):
-                            os.rmdir(sub_path)
-                    except OSError:
+                        if not os.path.islink(folder) and not os.listdir(folder):
+                            os.rmdir(folder)
+                    except FileNotFoundError:
                         pass
-            existed = getattr(self, "_AbstractImageMethod__dual_folder_existed", True)
-            if not existed:
-                try:
-                    if not os.listdir(folder):
-                        os.rmdir(folder)
-                except OSError:
-                    pass
+                    except OSError as exc:
+                        rollback_failures.append(f"{folder}: {type(exc).__name__}: {exc}")
+
+        if rollback_failures:
+            detail = "; ".join(rollback_failures)
+            if primary_exc is not None:
+                raise RuntimeError(
+                    f"Dual export failed ({type(primary_exc).__name__}: {primary_exc}) "
+                    f"and rollback failed for: {detail}"
+                ) from primary_exc
+            raise RuntimeError(f"Dual export rollback failed for: {detail}")
 
     def saveHyperparameters(self, filename=default_hyperparameters_filename):
         """
@@ -156,6 +285,10 @@ class AbstractImageMethod(ABC):
             "_AbstractImageMethod__dual_export_routes",
             "_AbstractImageMethod__dual_created_files",
             "_AbstractImageMethod__dual_folder_existed",
+            "_AbstractImageMethod__dual_folder_raw",
+            "_AbstractImageMethod__dual_root",
+            "_AbstractImageMethod__npy_folder_raw",
+            "_AbstractImageMethod__npy_root",
             "bar_transform_step",
             "_AbstractImageMethod__progress",
             "folder",
@@ -175,13 +308,25 @@ class AbstractImageMethod(ABC):
         """
         This function allows LOADING the transformation options to images from a Pickle object.
         This point is basically to be able to reproduce the experiments or reuse the transformation
-        on unlabelled data.
+        on unlabelled data. Only load pickle files from trusted sources.
         """
         with open(filename, 'rb') as f:
             variables = pickle.load(f)
-        
+
+        if not isinstance(variables, dict):
+            raise TypeError(
+                f"Invalid hyperparameters file for {type(self).__name__}: expected a dictionary."
+            )
+
+        if "format" in variables:
+            loaded_format = variables["format"]
+            self._validate_format(loaded_format)
+        else:
+            loaded_format = default_format
+
         for key, val in variables.items():
             setattr(self, key, val)
+        self.format = loaded_format
 
         if self.verbose:
             print(f"Hyperparameters successfully loaded from {filename}.")
@@ -242,9 +387,9 @@ class AbstractImageMethod(ABC):
             try:
                 self._transformAlg(x, y)
                 self.__create_csv(x_original)
-            except BaseException:
+            except BaseException as primary_exc:
                 if self.format == constants.both_format:
-                    self.__rollback_dual_export()
+                    self.__rollback_dual_export(primary_exc)
                 raise
             self.__update_progress_bar(progress=(100-self.__progress), text=constants.images_generated_message)
             self._write_message("Transform process completed.")
@@ -285,9 +430,9 @@ class AbstractImageMethod(ABC):
             try:
                 self._transformAlg(x, y)
                 self.__create_csv(x_original)
-            except BaseException:
+            except BaseException as primary_exc:
                 if self.format == constants.both_format:
-                    self.__rollback_dual_export()
+                    self.__rollback_dual_export(primary_exc)
                 raise
             self._fitted = True  # Mark as fitted after both operations
             self.__update_progress_bar(progress=(100-self.__progress), text=constants.images_generated_message)
@@ -347,6 +492,11 @@ class AbstractImageMethod(ABC):
         abs_route = os.path.join(self.folder, subfolder, image_file)
         rlt_route = os.path.join(subfolder, image_file)
 
+        if self.format == constants.npy_format and self._strict_npy_destination_guard():
+            abs_route = self._validate_npy_relpath(rlt_route, require_regular_file=True)
+            os.makedirs(os.path.dirname(abs_route), exist_ok=True)
+            return abs_route, rlt_route
+
         if not os.path.isdir(folder_route):
             try:
                 os.makedirs(folder_route)
@@ -363,17 +513,14 @@ class AbstractImageMethod(ABC):
         else:
             subfolder = constants.images_subfolder_name
 
-        png_folder = os.path.join(self.folder, constants.png_format, subfolder)
-        npy_folder = os.path.join(self.folder, constants.npy_format, subfolder)
-        os.makedirs(png_folder, exist_ok=True)
-        os.makedirs(npy_folder, exist_ok=True)
-
         png_file = stem + "." + constants.png_format
         npy_file = stem + "." + constants.npy_format
-        png_abs = os.path.join(png_folder, png_file)
-        npy_abs = os.path.join(npy_folder, npy_file)
         png_rlt = os.path.join(constants.png_format, subfolder, png_file)
         npy_rlt = os.path.join(constants.npy_format, subfolder, npy_file)
+        png_abs = self._validate_dual_relpath(png_rlt, require_regular_file=True)
+        npy_abs = self._validate_dual_relpath(npy_rlt, require_regular_file=True)
+        os.makedirs(os.path.dirname(png_abs), exist_ok=True)
+        os.makedirs(os.path.dirname(npy_abs), exist_ok=True)
         return png_abs, npy_abs, png_rlt, npy_rlt
 
     def _save_image(self, img_matrix, y,num_image):
@@ -438,7 +585,13 @@ class AbstractImageMethod(ABC):
                     raise RuntimeError(
                         f"Mismatched dual export routes: {png_rel!r} vs {npy_rel!r}"
                     )
-            manifest_path = os.path.join(self.folder, constants.dual_exports_manifest_filename)
+            filepath = self._validate_dual_relpath(
+                self.problem + ".csv", require_regular_file=True
+            )
+            manifest_path = self._validate_dual_relpath(
+                constants.dual_exports_manifest_filename, require_regular_file=True
+            )
+            os.makedirs(os.path.dirname(filepath), exist_ok=True)
             _atomic_group(
                 [
                     (filepath, lambda p: df.to_csv(p, index=False)),
@@ -448,6 +601,17 @@ class AbstractImageMethod(ABC):
             )
             self._register_dual_artifact(filepath)
             self._register_dual_artifact(manifest_path)
+        elif self.format == constants.npy_format and self._strict_npy_destination_guard():
+            from TINTOlib.utils.image_io import _atomic_group
+
+            filepath = self._validate_npy_relpath(
+                self.problem + ".csv", require_regular_file=True
+            )
+            os.makedirs(os.path.dirname(filepath), exist_ok=True)
+            _atomic_group(
+                [(filepath, lambda p: df.to_csv(p, index=False))],
+                overwrite=True,
+            )
         else:
             df.to_csv(filepath, index=False)
 

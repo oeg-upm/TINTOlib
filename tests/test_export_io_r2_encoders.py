@@ -11,8 +11,9 @@ Covers:
 - Clusters monochannel and RGB (``mixMethod``), uint8 default and opt-in pre-quantization
   float64 NPY, without modifying historical PNG outputs.
 - Positional parameter preservation, successive transforms without refit, legacy pickle
-  compatibility, partial-failure rollback, and explicit rejection of native NPY/dual on
-  BarGraph, DistanceMatrix, Combination, FeatureWrap, and SuperTML.
+  compatibility, partial-failure rollback, native NPY/dual capability on BarGraph,
+  DistanceMatrix, Combination, FeatureWrap, and SuperTML, explicit PNG->NPY conversion,
+  and explicit rejection of unsupported custom AbstractImageMethod subclasses.
 
 REFINED MPI fit tests live separately in ``tests/test_export_io_r2_refined_mpi.py``.
 """
@@ -34,6 +35,7 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 
+from TINTOlib.abstractImageMethod import AbstractImageMethod
 from TINTOlib.barGraph import BarGraph
 from TINTOlib.bie import BIE
 from TINTOlib.clusters import Clusters
@@ -535,7 +537,7 @@ class ClustersExportTests(unittest.TestCase):
 
 
 class SignaturePreservationAndNonTargetInventoryTests(unittest.TestCase):
-    """Historical parameter positions and explicit rejection on the 5 non-target encoders."""
+    """Historical parameter positions, 5-encoder NPY/dual extension, and unsupported-subclass guard."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="tintolib r2 compat ")
@@ -598,7 +600,7 @@ class SignaturePreservationAndNonTargetInventoryTests(unittest.TestCase):
         self.assertEqual(cl_params["npy_dtype"].kind, inspect.Parameter.KEYWORD_ONLY)
         self.assertEqual(cl_params["npy_dtype"].default, "uint8")
 
-    def test_five_non_target_encoders_reject_native_npy_and_dual(self):
+    def test_five_extended_encoders_native_and_png_to_npy_and_unsupported_subclass_reject(self):
         gray = np.array([[0.0, 0.5, 1.0], [1.0, 0.25, 0.0]], dtype=np.float64)
         binary = (gray > 0.4).astype(np.float64)
         rgb = np.stack([gray, gray[::-1], binary], axis=-1)
@@ -615,8 +617,8 @@ class SignaturePreservationAndNonTargetInventoryTests(unittest.TestCase):
         for name, model, raster in cases:
             with self.subTest(method=name):
                 self.assertEqual(model.format, "png")
-                self.assertFalse(model._supports_npy_export())
-                self.assertFalse(model._supports_dual_export())
+                self.assertTrue(model._supports_npy_export())
+                self.assertTrue(model._supports_dual_export())
 
                 # Legacy PNG writer still works and its PNG can be converted via png_to_npy.
                 p = self.root / f"{name}.png"
@@ -628,17 +630,52 @@ class SignaturePreservationAndNonTargetInventoryTests(unittest.TestCase):
                     actual,
                 )
 
-                # Mutating format to 'npy' or 'both' is rejected before fit.
-                for bad_fmt in ("npy", "both"):
+                # Invalid format string or non-str type is still rejected before fit.
+                for bad_fmt, exc_type in (("bmp", ValueError), (123, TypeError)):
                     model.format = bad_fmt
                     with patch.object(
-                        model, "_fitAlg", side_effect=AssertionError("fit on unsupported format")
+                        model, "_fitAlg", side_effect=AssertionError("fit on invalid format")
                     ):
-                        with self.assertRaises(ValueError):
+                        with self.assertRaises(exc_type):
                             model.fit_transform(
                                 _make_dataset("classification", n_samples=6, n_features=4),
-                                str(self.root / f"reject_{name}_{bad_fmt}"),
+                                str(self.root / f"reject_invalid_{name}_{bad_fmt}"),
                             )
+                    model.format = "png"
+
+        # A custom AbstractImageMethod subclass without native NPY/dual opt-in must still
+        # be rejected cleanly in __init__ and before fit on format mutation.
+        class _UnsupportedCustomEncoder(AbstractImageMethod):
+            def __init__(self, problem=None, verbose=None, *, format="png"):
+                super().__init__(problem=problem, verbose=verbose, format=format)
+
+            def _fitAlg(self, x, y):
+                return self
+
+            def _transformAlg(self, x, y):
+                return None
+
+            def _img_to_file(self, image_matrix, file):
+                raise AssertionError("should not write")
+
+        for unsupported_fmt in ("npy", "both"):
+            with self.assertRaises(ValueError):
+                _UnsupportedCustomEncoder(format=unsupported_fmt)
+
+        ctrl = _UnsupportedCustomEncoder()
+        self.assertEqual(ctrl.format, "png")
+        self.assertFalse(ctrl._supports_npy_export())
+        self.assertFalse(ctrl._supports_dual_export())
+        for unsupported_fmt in ("npy", "both"):
+            ctrl.format = unsupported_fmt
+            with patch.object(
+                ctrl, "_fitAlg", side_effect=AssertionError("fit on unsupported subclass")
+            ):
+                with self.assertRaises(ValueError):
+                    ctrl.fit_transform(
+                        _make_dataset("classification", n_samples=6, n_features=4),
+                        str(self.root / f"reject_custom_{unsupported_fmt}"),
+                    )
 
 
 if __name__ == "__main__":

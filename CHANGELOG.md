@@ -1,5 +1,43 @@
 # Changelog
 
+## 1.4.2 - 2026-12-07
+
+TINTOlib 1.4.2 is a **GitHub-only release** (tagged on GitHub without a PyPI upload; `pip install TINTOlib` on PyPI remains at `1.4.1`). It extends native NumPy (`.npy`) and separated dual PNG/NPY (`format="both"`) exports to the five previously PNG-only encoders while preserving all historical defaults, positional signatures, PNG outputs, and encoding algorithms across all twelve built-in encoders.
+
+> **Documentation notice:** By maintainer decision, updates to `README.md`, ReadTheDocs, and general documentation are deferred until the next cumulative PyPI release. Packaged `README.md` still reflects `1.4.1` (including the earlier note listing the five encoders as PNG-only), and `docs/image_io.md` / `examples/export_io_r2_example.py` retain candidate labels from `NPY-ALL-01`. Use this `CHANGELOG.md` entry and the GitHub `v1.4.2` Release notes as the authoritative delta reference for `1.4.2`.
+
+### Added
+
+- **Native `.npy` and separated dual export (`format="both"`) across the five remaining encoders** (bringing all twelve built-in encoders to native `png` / `npy` / `both` support; default remains `format="png"`, keyword-only `format` appended at the end of `__init__`, no `npy_dtype` added, and no `features_positions.csv` emitted):
+  - `BarGraph`: `uint8` `HW` `(0, 255)` array `(S*zoom, S*zoom)` extracted directly from the resized in-memory Pillow `L` image (`NEAREST`), matching decoded PNG `L` pixel-for-pixel.
+  - `DistanceMatrix`: pre-quantization `float64` `HW` `(d*zoom, d*zoom)` raster. Legacy `format="png"` keeps exact `np.uint8(np.squeeze(image_matrix) * 255)` behavior; non-finite rasters (e.g., constant zero-range or overflow observations) raise `ValueError` in `format="npy"` and `format="both"` without imputing values (rolling back `both` exports cleanly).
+  - `Combination`: pre-quantization `float64` `HWC` `(d*zoom, d*zoom, 3)` raster with channels `(R=DistanceMatrix, G=BarGraph 0/1, B=row-normalized values)`. Applies the same non-finite policy as `DistanceMatrix` (legacy PNG unchanged; `ValueError` in `npy`/`both` with rollback in `both`).
+  - `FeatureWrap`: `uint8` `HW` `(size[0]*zoom, size[1]*zoom)` packed byte raster (`0..255`) validated for finiteness, bounds `[0, 255]`, and exact integrality before cast (no rounding or clipping); legacy matplotlib `gray` RGBA PNG unchanged.
+  - `SuperTML`: `uint8` `HWC` `(pixels, pixels, 3)` RGB array extracted directly from the rendered PIL `RGB` image, matching decoded PNG `RGB` pixel-for-pixel. `SuperTML-EF` supports all problem types; `SuperTML-VF` requires targets `y` during `fit` (raising `ValueError` for `problem="unsupervised"` across all formats) and requires a resolvable `arial.ttf` font without silent fallback.
+- **Standalone `format="npy"` destination guard on the five newly enabled encoders:** Pre-`fit`/`mkdir` ancestor-symlink and root-confinement checks while preserving standalone `overwrite=True` semantics for regular files.
+
+### Changed
+
+- **Behavior change (`format="both"` destination hardening across all twelve encoders, including the seven from `1.4.1`):** Dual export now validates the full ancestor directory chain before `fit` and directory creation, rejecting non-empty or non-directory targets, lexical `..` path traversal, and symlink ancestors (preserving only macOS system links `/tmp`, `/var`, and `/etc` as non-final ancestors), confining sample files, `<problem>.csv`, `image_exports.csv`, and `features_positions.csv` under the canonical output root, and surfacing rollback failures (`RuntimeError`) instead of hiding them. Callers using symlinked parent paths or `..` segments in `format="both"` must pass a canonical/resolved new or empty directory path.
+
+### Known Limitations & Scope Notes
+
+- **Preserved historical behaviors (not altered in `1.4.2`, tracked in maintenance backlog):**
+  - `BarGraph` and channel G of `Combination` can wrap negative bar heights via Python negative slicing when `transform`/holdout values fall below `TRAIN` minima under default `MinMaxScaler(clip=False)`.
+  - `FeatureWrap` retains its pre-existing internal preprocessor refit inside `transform` (batch-dependent) and base numeric-only input validation.
+  - `SuperTML-VF` retains its pre-existing unseeded global `np.random.shuffle` prior to `RandomForest` fitting and silent omission of unplaced text boxes when canvas space is exhausted.
+  - Legacy `format="png"` on degenerate constant `DistanceMatrix`/`Combination` rows preserves historical platform-dependent `NaN -> uint8` casting (`RuntimeWarning`).
+- **I/O, persistence, and compatibility boundaries:**
+  - Files published via `TINTOlib.utils.image_io._atomic_group` (`format="both"`, atomic `npy`, and `image_io` writers) inherit mode `0600` (including on overwrite), and non-destructive publication (`overwrite=False` / `format="both"`) requires filesystem hard-link support (`os.link`).
+  - `load_images` enforces the `16,777,216`-element cap across the full stacked batch (approx. 111 `224x224x3` RGB `SuperTML` images).
+  - Standalone `format="npy"` guarantees differ across encoder families (five newly enabled encoders: ancestor guard + atomic write; `BIE`/`Clusters`: atomic write without ancestor guard; `MappingMethod`: historical direct `np.save`). Rollback in `format="both"` removes created files and the leaf output directory but may leave newly created empty intermediate parent directories.
+  - Third-party `AbstractImageMethod` subclasses (or `MappingMethod` subclasses overriding `_img_to_file`) require `_supports_npy_export() -> True` for `format="npy"` since `1.4.1`. Downgrading `1.4.1`/`1.4.2` pickles saved with `format="npy"` or `"both"` into `1.4.0` is unsupported.
+- **Validation profile scope:** Runtime evidence for `1.4.2` (`156/156` synthetic cases + `18` selected unit methods, with `19` unchanged unit methods transferred by impact analysis; `REFINED` transform-only without a new MPI run) was collected exclusively on CPython `3.14.10` / macOS `arm64` (`NumPy 2.5.5`, `Pillow 12.3.0`, without `torch`). Cross-platform, older Python/NumPy, and predictive-performance claims are out of scope.
+
+### Installation
+
+Version `1.4.2` is distributed exclusively via GitHub Release `v1.4.2` (not uploaded to PyPI). Once published, install from the attached GitHub Release wheel or tag; `pip install TINTOlib` from PyPI continues to install `1.4.1`.
+
 ## 1.4.1 - 2026-12-06
 
 TINTOlib 1.4.1 adds native numerical NumPy (`.npy`) and separated dual PNG/NPY (`format="both"`) exports across seven encoders, along with explicit single-image/batch conversion, scalar scaling, and array-loading utilities in `TINTOlib.utils.image_io`, while preserving backward compatibility for historical single-format PNG outputs and existing algorithm parameters.

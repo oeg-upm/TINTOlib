@@ -1,5 +1,6 @@
 # Standard library imports
 import os
+from pathlib import Path
 
 # Third-party library imports
 import numpy as np
@@ -13,6 +14,7 @@ from sklearn.preprocessing import MinMaxScaler
 
 # Local application/library imports
 from TINTOlib.abstractImageMethod import AbstractImageMethod
+import TINTOlib.utils.constants as constants
 
 ###########################################################
 ################    Distance Matrix    ####################
@@ -40,8 +42,15 @@ class DistanceMatrix(AbstractImageMethod):
     zoom : int, optional
         Multiplication factor determining the size of the saved image relative to the original size. 
         Default is 1. Valid values: integer > 0.
+    format : str, keyword-only, optional
+        Output format: 'png' (default, legacy Pillow L uint8 via truncation), 'npy'
+        (pre-quantization float64 HW raster), or 'both' (paired legacy PNG in ``png/``
+        and float64 NPY in ``npy/`` from a single rasterization, with ``image_exports.csv``).
+        Non-finite rasters (e.g., constant zero-range observations) raise ``ValueError``
+        in ``'npy'`` and ``'both'`` modes without imputing values.
     """
     default_zoom = 1  # Rescale factor for saving the image              
+    default_format = constants.png_format  # Output format ('png', 'npy', 'both')
 
     def __init__(
         self,
@@ -49,15 +58,59 @@ class DistanceMatrix(AbstractImageMethod):
         transformer=_DEFAULT_TRANSFORMER,
         verbose = None,
         zoom: int = default_zoom,
+        *,
+        format: str = default_format,
     ):
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer)
+        super().__init__(problem=problem, verbose=verbose, transformer=transformer, format=format)
 
         self.zoom = zoom
 
+    def _supports_npy_export(self) -> bool:
+        return True
+
+    def _supports_dual_export(self) -> bool:
+        return True
+
+    def _strict_npy_destination_guard(self) -> bool:
+        return True
+
+    def _img_to_files(self, image_matrix, png_file, npy_file):
+        from TINTOlib.utils.image_io import _write_encoder_pair
+
+        def _write_pil_png(p):
+            img = Image.fromarray(np.uint8(np.squeeze(image_matrix) * 255))
+            img.save(p, format="PNG")
+
+        _write_encoder_pair(
+            image_matrix,
+            _write_pil_png,
+            png_file,
+            npy_file,
+            expected_layout="HW",
+            expected_dtype=np.float64,
+            name="DistanceMatrix",
+        )
+
     def _img_to_file(self, image_matrix, file):
+        if self.format == constants.both_format:
+            npy_file = str(Path(file).with_suffix("." + constants.npy_format))
+            self._img_to_files(image_matrix, file, npy_file)
+            return
+        if self.format == constants.npy_format:
+            from TINTOlib.utils.image_io import _write_encoder_npy
+
+            _write_encoder_npy(
+                image_matrix,
+                file,
+                expected_layout="HW",
+                expected_dtype=np.float64,
+                name="DistanceMatrix",
+                overwrite=True,
+            )
+            return
         img = Image.fromarray(np.uint8(np.squeeze(image_matrix) * 255))
         img.save(file)
 

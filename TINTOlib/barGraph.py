@@ -1,5 +1,6 @@
 # Standard library imports
 import os
+from pathlib import Path
 
 # Third-party library imports
 import numpy as np
@@ -12,6 +13,7 @@ from typing import Optional, Union
 
 # Local application/library imports
 from TINTOlib.abstractImageMethod import AbstractImageMethod
+import TINTOlib.utils.constants as constants
 
 ###########################################################
 ################    BarGraph    ###########################
@@ -47,11 +49,17 @@ class BarGraph(AbstractImageMethod):
     zoom : int, optional
         Multiplication factor determining the size of the saved image relative to the original size. 
         Default is 1. Valid values: integer > 0.
+    format : str, keyword-only, optional
+        Output format: 'png' (default, legacy Pillow L uint8), 'npy' (uint8 HW {0, 255}
+        raster extracted directly from the resized in-memory PIL image), or 'both'
+        (paired legacy PNG in ``png/`` and uint8 NPY in ``npy/`` from a single
+        rasterization and resize, with ``image_exports.csv`` manifest).
     """
     ###### Default values ###############
     default_pixel_width = 1  # Width of the bars in pixels
     default_gap = 0  # Gap between the bars
     default_zoom = 1  # Rescale factor for saving the image
+    default_format = constants.png_format  # Output format ('png', 'npy', 'both')
 
     def __init__(
         self,
@@ -62,11 +70,13 @@ class BarGraph(AbstractImageMethod):
         pixel_width: int = default_pixel_width,
         gap: int = default_gap,
         zoom: int = default_zoom,
+        *,
+        format: str = default_format,
     ):
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer)
+        super().__init__(problem=problem, verbose=verbose, transformer=transformer, format=format)
 
         if not isinstance(pixel_width, int):
             raise TypeError(f"pixel_width must be of type int (got {type(pixel_width)})")
@@ -82,9 +92,67 @@ class BarGraph(AbstractImageMethod):
 
         self.zoom = zoom
 
-    def _img_to_file(self, image_matrix, file):
+    def _supports_npy_export(self) -> bool:
+        return True
+
+    def _supports_dual_export(self) -> bool:
+        return True
+
+    def _strict_npy_destination_guard(self) -> bool:
+        return True
+
+    def _build_pil_image(self, image_matrix):
         img = Image.fromarray(np.uint8(np.squeeze(image_matrix) * 255))
-        img = img.resize(size=(img.size[0] * self.zoom, img.size[1] * self.zoom), resample=Image.Resampling.NEAREST)
+        return img.resize(
+            size=(img.size[0] * self.zoom, img.size[1] * self.zoom),
+            resample=Image.Resampling.NEAREST,
+        )
+
+    def _extract_binary_uint8(self, image_matrix):
+        raw = np.asarray(image_matrix)
+        if not np.isfinite(raw).all():
+            raise ValueError("Non-finite values (NaN or Inf) detected in BarGraph raster")
+        img = self._build_pil_image(image_matrix)
+        npy_arr = np.asarray(img, dtype=np.uint8)
+        if not np.all((npy_arr == 0) | (npy_arr == 255)):
+            raise ValueError("BarGraph binary raster must contain only levels 0 and 255")
+        return img, npy_arr
+
+    def _img_to_files(self, image_matrix, png_file, npy_file):
+        from TINTOlib.utils.image_io import _write_encoder_pair
+
+        img, npy_arr = self._extract_binary_uint8(image_matrix)
+        _write_encoder_pair(
+            npy_arr,
+            lambda p: img.save(p, format="PNG"),
+            png_file,
+            npy_file,
+            expected_layout="HW",
+            expected_dtype=np.uint8,
+            value_bounds=(0, 255),
+            name="BarGraph",
+        )
+
+    def _img_to_file(self, image_matrix, file):
+        if self.format == constants.both_format:
+            npy_file = str(Path(file).with_suffix("." + constants.npy_format))
+            self._img_to_files(image_matrix, file, npy_file)
+            return
+        if self.format == constants.npy_format:
+            from TINTOlib.utils.image_io import _write_encoder_npy
+
+            _, npy_arr = self._extract_binary_uint8(image_matrix)
+            _write_encoder_npy(
+                npy_arr,
+                file,
+                expected_layout="HW",
+                expected_dtype=np.uint8,
+                value_bounds=(0, 255),
+                name="BarGraph",
+                overwrite=True,
+            )
+            return
+        img = self._build_pil_image(image_matrix)
         img.save(file)
 
     
