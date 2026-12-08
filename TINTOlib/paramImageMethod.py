@@ -1,5 +1,5 @@
 from abc import abstractmethod
-from typing import Union
+from typing import Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 from TINTOlib.utils.assigner import AssignerFactory
@@ -58,6 +58,12 @@ class ParamImageMethod(MappingMethod):
        random_seed : int, optional
            Seed for reproducibility.
            Default is 1. Valid values: integer.
+       png_clip : bool, keyword-only, optional
+           If True, render PNG outputs on fixed nominal bounds with explicit
+           clipping instead of matplotlib per-image autoscale. Default is False.
+       png_range : tuple of (float, float), keyword-only, optional
+           Explicit nominal ``(lo, hi)`` bounds for PNG rendering when
+           ``png_clip=True`` (forbidden when ``png_clip=False``).
        """
     def __init__(self,
             dim,
@@ -71,7 +77,10 @@ class ParamImageMethod(MappingMethod):
             zoom=default_zoom,
             format=constants.png_format,
             cmap=default_cmap,
-            random_seed=default_random_seed
+            random_seed=default_random_seed,
+            *,
+            png_clip: bool = False,
+            png_range: Optional[Tuple[float, float]] = None,
     ):
         if (assignment_method not in assigners_allowed):
             raise ValueError(f"Algorithm_rd parameter must be in {assigners_allowed}")
@@ -82,7 +91,16 @@ class ParamImageMethod(MappingMethod):
         if (group_method not in group_methods_allowed):
             raise ValueError(f"Group method must be in {group_methods_allowed}")
 
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer,format=format, zoom=zoom, cmap=cmap)
+        super().__init__(
+            problem=problem,
+            verbose=verbose,
+            transformer=transformer,
+            format=format,
+            zoom=zoom,
+            cmap=cmap,
+            png_clip=png_clip,
+            png_range=png_range,
+        )
         self._image_dim = dim
         self._algorithm_opt = algorithm_opt
         self._random_seed = random_seed

@@ -14,7 +14,7 @@ from sklearn.manifold import MDS
 from sklearn.metrics.pairwise import euclidean_distances
 
 # Typing imports
-from typing import Optional, Union
+from typing import Optional, Tuple, Union
 
 from sklearn.preprocessing import MinMaxScaler
 
@@ -66,6 +66,12 @@ class REFINED(MappingMethod):
     random_seed : int, optional
         Seed for reproducibility. 
         Default is 1. Valid values: integer.
+    png_clip : bool, keyword-only, optional
+        If True, render PNG outputs on fixed nominal bounds with explicit
+        clipping instead of matplotlib per-image autoscale. Default is False.
+    png_range : tuple of (float, float), keyword-only, optional
+        Explicit nominal ``(lo, hi)`` bounds for PNG rendering when
+        ``png_clip=True`` (forbidden when ``png_clip=False``).
     """
     ###### default values ###############
     default_hc_iterations = 5  # Number of iterations for the hill climbing algorithm
@@ -87,11 +93,23 @@ class REFINED(MappingMethod):
         format=default_format,
         cmap=default_cmap,
         random_seed: Optional[int] = default_random_seed,
+        *,
+        png_clip: bool = False,
+        png_range: Optional[Tuple[float, float]] = None,
     ):   
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer, zoom=zoom,format=format, cmap=cmap)
+        super().__init__(
+            problem=problem,
+            verbose=verbose,
+            transformer=transformer,
+            zoom=zoom,
+            format=format,
+            cmap=cmap,
+            png_clip=png_clip,
+            png_range=png_range,
+        )
         if n_processors < 2:
             raise ValueError(f"n_processors must be greater than 1 (got {n_processors})")
         

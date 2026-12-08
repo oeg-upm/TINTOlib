@@ -13,7 +13,7 @@ from sklearn.manifold import Isomap
 from sklearn.metrics.pairwise import pairwise_distances
 
 # Typing imports
-from typing import List, Optional, Union
+from typing import List, Optional, Tuple, Union
 
 from sklearn.preprocessing import MinMaxScaler
 
@@ -83,7 +83,14 @@ class IGTD(MappingMethod):
         Default is gray
     random_seed : int, optional
         Seed for reproducibility. 
-        Default is 1. Valid values: integer.    
+        Default is 1. Valid values: integer.
+    png_clip : bool, keyword-only, optional
+        If True, render PNG outputs on fixed nominal bounds with explicit
+        clipping instead of matplotlib per-image autoscale. Default is False.
+    png_range : tuple of (float, float), keyword-only, optional
+        Explicit nominal ``(lo, hi)`` bounds for PNG rendering when
+        ``png_clip=True`` (defaults to ``(0.0, 255.0)`` for IGTD; forbidden
+        when ``png_clip=False``).
     """
     #Default hyperparameters
     default_scale = [6,6]                       # Characteristic pixels of the final image (row x col). [row x col] must be equal or greater than the number of features.
@@ -122,11 +129,23 @@ class IGTD(MappingMethod):
         format=default_format,
         cmap=default_cmap,
         random_seed: Optional[int] = default_random_seed,
+        *,
+        png_clip: bool = False,
+        png_range: Optional[Tuple[float, float]] = None,
     ):
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer, zoom=zoom,format=format, cmap=cmap)
+        super().__init__(
+            problem=problem,
+            verbose=verbose,
+            transformer=transformer,
+            zoom=zoom,
+            format=format,
+            cmap=cmap,
+            png_clip=png_clip,
+            png_range=png_range,
+        )
 
         self.scale = scale
         self.fea_dist_method = fea_dist_method
@@ -138,6 +157,9 @@ class IGTD(MappingMethod):
         self.switch_t = switch_t
         self.min_gain = min_gain
         self.random_seed = random_seed
+
+    def _resolve_default_png_nominal_bounds(self, transformer):
+        return (0.0, 255.0)
 
     def __min_max_transform(self, data: np.ndarray):
         '''

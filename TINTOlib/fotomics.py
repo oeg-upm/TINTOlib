@@ -1,3 +1,4 @@
+from typing import Optional, Tuple
 import numpy as np
 from TINTOlib.abstractImageMethod import AbstractImageMethod
 from TINTOlib.utils.LogScaler import LogScaler
@@ -66,6 +67,12 @@ class Fotomics(ParamImageMethod):
     random_seed : int, optional
         Seed for reproducibility.
         Default is 1. Valid values: integer.
+    png_clip : bool, keyword-only, optional
+        If True, render PNG outputs on fixed nominal bounds with explicit
+        clipping instead of matplotlib per-image autoscale. Default is False.
+    png_range : tuple of (float, float), keyword-only, optional
+        Explicit nominal ``(lo, hi)`` bounds for PNG rendering when
+        ``png_clip=True`` (forbidden when ``png_clip=False``).
     """
 
     def __init__(self,
@@ -84,13 +91,31 @@ class Fotomics(ParamImageMethod):
             zoom=default_zoom,
             format=constants.png_format,
             cmap=default_cmap,
-            random_seed=default_random_seed
+            random_seed=default_random_seed,
+            *,
+            png_clip: bool = False,
+            png_range: Optional[Tuple[float, float]] = None,
             ):
 
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = LogScaler()
                 
-        super().__init__(image_dim,problem,transformer,verbose,assignment_method,relocate,algorithm_opt,group_method,zoom,format,cmap,random_seed)
+        super().__init__(
+            image_dim,
+            problem,
+            transformer,
+            verbose,
+            assignment_method,
+            relocate,
+            algorithm_opt,
+            group_method,
+            zoom,
+            format,
+            cmap,
+            random_seed,
+            png_clip=png_clip,
+            png_range=png_range,
+        )
         self.__min_percentile = min_percentile
         self.__max_percentile = max_percentile
         self.__outliers = outliers

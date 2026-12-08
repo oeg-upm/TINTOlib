@@ -54,6 +54,11 @@ class BarGraph(AbstractImageMethod):
         raster extracted directly from the resized in-memory PIL image), or 'both'
         (paired legacy PNG in ``png/`` and uint8 NPY in ``npy/`` from a single
         rasterization and resize, with ``image_exports.csv`` manifest).
+    clip_bars : bool, keyword-only, optional
+        If True, validate finiteness of post-preprocessing bar fractions and
+        clip a non-mutating copy to ``[0, 1]`` (preserving input numeric dtype)
+        before computing ``floor(s * max_bar_height)``; no bars are lit when
+        ``max_bar_height <= 0``. Default is False (exact legacy behavior).
     """
     ###### Default values ###############
     default_pixel_width = 1  # Width of the bars in pixels
@@ -72,11 +77,15 @@ class BarGraph(AbstractImageMethod):
         zoom: int = default_zoom,
         *,
         format: str = default_format,
+        clip_bars: bool = False,
     ):
+        from TINTOlib.utils.image_io import _strict_bool
+
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
         super().__init__(problem=problem, verbose=verbose, transformer=transformer, format=format)
+        _strict_bool(clip_bars, "clip_bars")
 
         if not isinstance(pixel_width, int):
             raise TypeError(f"pixel_width must be of type int (got {type(pixel_width)})")
@@ -91,6 +100,37 @@ class BarGraph(AbstractImageMethod):
         self.gap = gap
 
         self.zoom = zoom
+        self.clip_bars = clip_bars
+
+    def _prepare_export_destination(self, folder):
+        from TINTOlib.utils.image_io import _strict_bool
+
+        self._validate_format(self.format)
+        _strict_bool(self.clip_bars, "clip_bars")
+        return super()._prepare_export_destination(folder)
+
+    def loadHyperparameters(self, filename='objs.pkl'):
+        """Load saved hyperparameters from a trusted pickle file (single deserialization)."""
+        from TINTOlib.utils.image_io import _load_hyperparameters_dict, _strict_bool
+
+        variables = _load_hyperparameters_dict(filename, type(self).__name__)
+
+        if "format" in variables:
+            loaded_format = variables["format"]
+            self._validate_format(loaded_format)
+        else:
+            loaded_format = constants.png_format
+
+        loaded_clip_bars = variables["clip_bars"] if "clip_bars" in variables else False
+        _strict_bool(loaded_clip_bars, "clip_bars")
+
+        for key, val in variables.items():
+            setattr(self, key, val)
+        self.format = loaded_format
+        self.clip_bars = loaded_clip_bars
+
+        if self.verbose:
+            print(f"Hyperparameters successfully loaded from {filename}.")
 
     def _supports_npy_export(self) -> bool:
         return True
@@ -177,16 +217,28 @@ class BarGraph(AbstractImageMethod):
         # Step of column (width + gap)
         step_column = self.gap + self.pixel_width
 
+        if self.clip_bars:
+            from TINTOlib.utils.image_io import _compute_clipped_bar_heights
+
         for i,sample in enumerate(x):
             # Create the image (the image is squared)
             image = np.zeros([image_size, image_size, 1])
-            # Multiply the values in the sample time the height of the bar
-            bar_heights = np.floor(sample * max_bar_height).astype(np.int64)
-            for i_bar,val_bar in enumerate(bar_heights):
-                image[
-                    top_padding : (top_padding + val_bar),                                         # The height of the column
-                    (self.gap+(step_column*i_bar)) : (self.gap+(step_column*i_bar)) + self.pixel_width # The width of the column
-                ] = 1
+            if self.clip_bars:
+                bar_heights = _compute_clipped_bar_heights(sample, max_bar_height)
+                if max_bar_height > 0:
+                    for i_bar, val_bar in enumerate(bar_heights):
+                        image[
+                            top_padding : (top_padding + val_bar),
+                            (self.gap + (step_column * i_bar)) : (self.gap + (step_column * i_bar)) + self.pixel_width
+                        ] = 1
+            else:
+                # Multiply the values in the sample time the height of the bar
+                bar_heights = np.floor(sample * max_bar_height).astype(np.int64)
+                for i_bar,val_bar in enumerate(bar_heights):
+                    image[
+                        top_padding : (top_padding + val_bar),                                         # The height of the column
+                        (self.gap+(step_column*i_bar)) : (self.gap+(step_column*i_bar)) + self.pixel_width # The width of the column
+                    ] = 1
                 
             target = None if Y is None else Y[i]
             self._save_image(image,target,i)

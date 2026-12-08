@@ -51,6 +51,13 @@ class Combination(AbstractImageMethod):
         ``png/`` and float64 HWC NPY in ``npy/`` from a single rasterization, with
         ``image_exports.csv``). Non-finite rasters (e.g., constant zero-range observations)
         raise ``ValueError`` in ``'npy'`` and ``'both'`` modes without imputing values.
+    clip_bars : bool, keyword-only, optional
+        If True, validate finiteness of post-preprocessing sample fractions before
+        Level-1/Level-3 calculations and clip a non-mutating copy to ``[0, 1]``
+        (preserving input numeric dtype) for Level-2 (G channel) bars only; no
+        bars are lit when ``max_bar_height <= 0``. Level-1 (R) and Level-3 (B)
+        continue to use the unmodified sample vector. Default is False (exact
+        legacy behavior).
     """
     ###### Default values ###############
     default_zoom = 1  # Rescale factor for saving the image
@@ -64,13 +71,48 @@ class Combination(AbstractImageMethod):
         zoom=default_zoom,
         *,
         format: str = default_format,
+        clip_bars: bool = False,
     ):
+        from TINTOlib.utils.image_io import _strict_bool
+
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
         super().__init__(problem=problem, verbose=verbose, transformer=transformer, format=format)
+        _strict_bool(clip_bars, "clip_bars")
 
         self.zoom = zoom
+        self.clip_bars = clip_bars
+
+    def _prepare_export_destination(self, folder):
+        from TINTOlib.utils.image_io import _strict_bool
+
+        self._validate_format(self.format)
+        _strict_bool(self.clip_bars, "clip_bars")
+        return super()._prepare_export_destination(folder)
+
+    def loadHyperparameters(self, filename='objs.pkl'):
+        """Load saved hyperparameters from a trusted pickle file (single deserialization)."""
+        from TINTOlib.utils.image_io import _load_hyperparameters_dict, _strict_bool
+
+        variables = _load_hyperparameters_dict(filename, type(self).__name__)
+
+        if "format" in variables:
+            loaded_format = variables["format"]
+            self._validate_format(loaded_format)
+        else:
+            loaded_format = constants.png_format
+
+        loaded_clip_bars = variables["clip_bars"] if "clip_bars" in variables else False
+        _strict_bool(loaded_clip_bars, "clip_bars")
+
+        for key, val in variables.items():
+            setattr(self, key, val)
+        self.format = loaded_format
+        self.clip_bars = loaded_clip_bars
+
+        if self.verbose:
+            print(f"Hyperparameters successfully loaded from {filename}.")
 
     def _supports_npy_export(self) -> bool:
         return True
@@ -147,8 +189,16 @@ class Combination(AbstractImageMethod):
         # Matrix for level 3 calculations
         lvl3img = np.empty((n_columns, n_columns))
 
+        if self.clip_bars:
+            from TINTOlib.utils.image_io import _compute_clipped_bar_heights
+
         # for each instance
         for ins,dataInstance in enumerate(X):
+            if self.clip_bars:
+                clipped_bar_heights = _compute_clipped_bar_heights(
+                    dataInstance, max_bar_height
+                )
+
             """LEVEL - 1 (MATRIX)"""
             for i in range(n_columns):
                 for j in range(n_columns):
@@ -161,12 +211,20 @@ class Combination(AbstractImageMethod):
             """LEVEL - 2 (BARS)"""
             # TODO: reorder the columns
             imgage = np.zeros([n_columns, n_columns, 1])
-            bar_heights = np.floor(X[ins] * max_bar_height).astype(np.int64)
-            for i_bar,val_bar in enumerate(bar_heights):
-                imgage[
-                    top_padding : (top_padding + val_bar),                              # The height of the column
-                    (gap+(step_column*i_bar)) : (gap+(step_column*i_bar)) + pixel_width # The width of the column
-                ] = 1
+            if self.clip_bars:
+                if max_bar_height > 0:
+                    for i_bar, val_bar in enumerate(clipped_bar_heights):
+                        imgage[
+                            top_padding : (top_padding + val_bar),
+                            (gap + (step_column * i_bar)) : (gap + (step_column * i_bar)) + pixel_width
+                        ] = 1
+            else:
+                bar_heights = np.floor(X[ins] * max_bar_height).astype(np.int64)
+                for i_bar,val_bar in enumerate(bar_heights):
+                    imgage[
+                        top_padding : (top_padding + val_bar),                              # The height of the column
+                        (gap+(step_column*i_bar)) : (gap+(step_column*i_bar)) + pixel_width # The width of the column
+                    ] = 1
             # Apply zoom
             imgI2 = np.repeat(np.repeat(imgage, self.zoom, axis=0), self.zoom, axis=1)
 

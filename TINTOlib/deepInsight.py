@@ -1,3 +1,4 @@
+from typing import Optional, Tuple
 import numpy as np
 from sklearn.decomposition import PCA, KernelPCA
 from sklearn.manifold import TSNE
@@ -59,6 +60,12 @@ class DeepInsight(ParamImageMethod):
     random_seed : int, optional
         Seed for reproducibility.
         Default is 1. Valid values: integer.
+    png_clip : bool, keyword-only, optional
+        If True, render PNG outputs on fixed nominal bounds with explicit
+        clipping instead of matplotlib per-image autoscale. Default is False.
+    png_range : tuple of (float, float), keyword-only, optional
+        Explicit nominal ``(lo, hi)`` bounds for PNG rendering when
+        ``png_clip=True`` (forbidden when ``png_clip=False``).
     """
 
 
@@ -76,7 +83,10 @@ class DeepInsight(ParamImageMethod):
             zoom=default_zoom,
             format=constants.png_format,
             cmap=default_cmap,
-            random_seed=default_random_seed
+            random_seed=default_random_seed,
+            *,
+            png_clip: bool = False,
+            png_range: Optional[Tuple[float, float]] = None,
     ):
         if (algorithm_rd not in [constants.pca_algorithm, constants.tsne_algorithm,constants.kpca_algorithm]):
             raise TypeError(f"Algorithm_rd parameter must be in {[constants.pca_algorithm, constants.tsne_algorithm,constants.kpca_algorithm]}")
@@ -87,7 +97,22 @@ class DeepInsight(ParamImageMethod):
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
-        super().__init__( image_dim,problem,transformer,verbose,assignment_method,relocate,algorithm_opt,group_method,zoom,format,cmap,random_seed)
+        super().__init__(
+            image_dim,
+            problem,
+            transformer,
+            verbose,
+            assignment_method,
+            relocate,
+            algorithm_opt,
+            group_method,
+            zoom,
+            format,
+            cmap,
+            random_seed,
+            png_clip=png_clip,
+            png_range=png_range,
+        )
 
         self.__algorithm_rd = algorithm_rd
 

@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from typing import Optional, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -39,19 +40,141 @@ class MappingMethod(AbstractImageMethod):
            rasterization, with ``image_exports.csv`` manifest).
        cmap : str, optional
            color map to use with matplotlib.
+       png_clip : bool, keyword-only, optional
+           If True, render PNG outputs on fixed nominal bounds with explicit
+           clipping instead of matplotlib per-image autoscale. Default is False
+           (exact legacy behavior). Forbidden with ``format='npy'``.
+       png_range : tuple of (float, float), keyword-only, optional
+           Explicit nominal ``(lo, hi)`` display bounds for PNG rendering when
+           ``png_clip=True`` (forbidden when ``png_clip=False``). When omitted
+           with ``png_clip=True``, inferred only from exact ``MinMaxScaler``,
+           exact ``LogScaler``, or ``(0.0, 255.0)`` for ``IGTD``.
 
        Attributes:
        ----------
        error_pos : bool
            Indicates overlap of characteristic pixels during image creation.
        """
-    def __init__(self, problem, verbose=False, transformer=None,format=default_format,zoom=default_zoom,cmap=None):
+    def __init__(
+        self,
+        problem,
+        verbose=False,
+        transformer=None,
+        format=default_format,
+        zoom=default_zoom,
+        cmap=None,
+        *,
+        png_clip: bool = False,
+        png_range: Optional[Tuple[float, float]] = None,
+    ):
         super().__init__(problem=problem, verbose=verbose, transformer=transformer,format=format)
         self._features_mapping = None
         self.cmap=cmap
         self.zoom=zoom
         if(self.cmap!=None and self.cmap not in plt.colormaps()):
             raise Exception('cmap must be in matplotlib colormaps')
+        canonical_range = self._validate_png_clip_config(
+            format_val=self.format,
+            png_clip=png_clip,
+            png_range=png_range,
+            transformer=self.transformer,
+        )
+        self.png_clip = png_clip
+        self.png_range = canonical_range
+
+    def _resolve_default_png_nominal_bounds(self, transformer):
+        from sklearn.preprocessing import MinMaxScaler
+        from TINTOlib.utils.LogScaler import LogScaler
+        from TINTOlib.utils.image_io import RasterScale
+
+        if type(transformer) is MinMaxScaler:
+            return RasterScale.from_bounds(transformer.feature_range).bounds
+        if type(transformer) is LogScaler:
+            return (0.0, 1.0)
+        raise ValueError(
+            f"png_clip=True requires explicit png_range=(lo, hi) for {type(self).__name__} "
+            f"when transformer is {type(transformer).__name__ if transformer is not None else 'None'} "
+            "(automatic nominal bounds are inferred only for exact MinMaxScaler or LogScaler)."
+        )
+
+    def _validate_png_clip_config(self, *, format_val, png_clip, png_range, transformer):
+        from TINTOlib.utils.image_io import RasterScale, _strict_bool
+
+        _strict_bool(png_clip, "png_clip")
+        if not png_clip:
+            if png_range is not None:
+                raise ValueError(
+                    "png_range cannot be set when png_clip=False; "
+                    "set png_clip=True to enable fixed-bounds PNG clipping."
+                )
+            return None
+        if format_val == constants.npy_format:
+            raise ValueError(
+                "png_clip=True cannot be combined with format='npy' "
+                "(no PNG output is produced in 'npy' mode)."
+            )
+        if png_range is not None:
+            return RasterScale.from_bounds(png_range).bounds
+        self._resolve_default_png_nominal_bounds(transformer)
+        return None
+
+    def _resolve_png_bounds(self):
+        canonical = self._validate_png_clip_config(
+            format_val=self.format,
+            png_clip=self.png_clip,
+            png_range=self.png_range,
+            transformer=self.transformer,
+        )
+        if not self.png_clip:
+            return None
+        if canonical is not None:
+            return canonical
+        return self._resolve_default_png_nominal_bounds(self.transformer)
+
+    def _prepare_export_destination(self, folder):
+        self._validate_format(self.format)
+        canonical_range = self._validate_png_clip_config(
+            format_val=self.format,
+            png_clip=self.png_clip,
+            png_range=self.png_range,
+            transformer=self.transformer,
+        )
+        self.png_range = canonical_range
+        return super()._prepare_export_destination(folder)
+
+    def loadHyperparameters(self, filename='objs.pkl'):
+        """Load saved hyperparameters from a trusted pickle file (single deserialization)."""
+        from TINTOlib.utils.image_io import _load_hyperparameters_dict
+
+        variables = _load_hyperparameters_dict(filename, type(self).__name__)
+
+        if "format" in variables:
+            loaded_format = variables["format"]
+            self._validate_format(loaded_format)
+        else:
+            loaded_format = constants.png_format
+
+        loaded_png_clip = variables["png_clip"] if "png_clip" in variables else False
+        loaded_png_range = variables["png_range"] if "png_range" in variables else None
+        loaded_transformer = (
+            variables["transformer"] if "transformer" in variables else self.transformer
+        )
+
+        canonical_range = self._validate_png_clip_config(
+            format_val=loaded_format,
+            png_clip=loaded_png_clip,
+            png_range=loaded_png_range,
+            transformer=loaded_transformer,
+        )
+
+        for key, val in variables.items():
+            setattr(self, key, val)
+        self.format = loaded_format
+        self.png_clip = loaded_png_clip
+        self.png_range = canonical_range
+
+        if self.verbose:
+            print(f"Hyperparameters successfully loaded from {filename}.")
 
     def _supports_npy_export(self) -> bool:
         return type(self)._img_to_file is MappingMethod._img_to_file
@@ -116,12 +239,15 @@ class MappingMethod(AbstractImageMethod):
     def _img_to_files(self, image_matrix, png_file, npy_file):
         from TINTOlib.utils.image_io import _validate_native_dual, _write_native_pair
 
+        bounds = self._resolve_png_bounds() if self.png_clip else None
         image_matrix = _validate_native_dual(image_matrix, self.zoom)
         if self.zoom != 1:
             image_matrix = np.repeat(
                 np.repeat(image_matrix, self.zoom, axis=0), self.zoom, axis=1
             )
-        _write_native_pair(image_matrix, png_file, npy_file, cmap=self.cmap)
+        _write_native_pair(
+            image_matrix, png_file, npy_file, cmap=self.cmap, png_bounds=bounds
+        )
 
     def _img_to_file(self,image_matrix,file):
         if self.format == constants.both_format:
@@ -135,5 +261,10 @@ class MappingMethod(AbstractImageMethod):
 
         if(self.format=='npy'):
             np.save(file, image_matrix.astype(np.float64))
+        elif self.png_clip:
+            from TINTOlib.utils.image_io import _write_native_png
+
+            bounds = self._resolve_png_bounds()
+            _write_native_png(image_matrix, file, cmap=self.cmap, png_bounds=bounds)
         else:
             plt.imsave(file, image_matrix, cmap=self.cmap, format=self.format)
