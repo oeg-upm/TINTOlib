@@ -10,13 +10,21 @@ from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
 
 # Typing imports
-from typing import Optional, Tuple, Union
+from typing import Literal, Optional, Tuple, Union
 
 from sklearn.preprocessing import MinMaxScaler
 
 # Local application/library imports
 from TINTOlib.mappingMethod import MappingMethod
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils.relocate import (
+    normalize_tinto_relocate,
+    solve_tinto_e2_relocation,
+    validate_tinto_active_pipeline_fields,
+    validate_tinto_active_relocate_config,
+    validate_tinto_active_relocated_state,
+    validate_unique_feature_labels,
+)
 
 
 ###########################################################
@@ -89,6 +97,12 @@ class TINTO(MappingMethod):
     png_range : tuple of (float, float), keyword-only, optional
         Explicit nominal ``(lo, hi)`` bounds for PNG rendering when
         ``png_clip=True`` (forbidden when ``png_clip=False``).
+    relocate : {'lsa', 'greedy'} or None, keyword-only, optional
+        Canonical feature-to-pixel relocation selector. ``None`` (default) keeps
+        the historical legacy TINTO path intact. ``'lsa'`` activates global
+        quadratic Euclidean linear sum assignment (E2 operator, PCA with
+        ``submatrix=True``). ``'greedy'`` dispatches the same global assignment
+        problem to the optional ``TINTOlib[greedy]`` backend without fallback.
 
     Attributes:
     ----------
@@ -137,8 +151,22 @@ class TINTO(MappingMethod):
         *,
         png_clip: bool = False,
         png_range: Optional[Tuple[float, float]] = None,
+        relocate: Optional[Literal["lsa", "greedy"]] = None,
     ):
-        
+        canonical_relocate = validate_tinto_active_relocate_config(
+            relocate=relocate,
+            algorithm=algorithm,
+            submatrix=submatrix,
+            blur=blur,
+            pixels=pixels,
+            distance=distance,
+            steps=steps,
+            amplification=amplification,
+            option=option,
+            train_m=train_m,
+            context="TINTO",
+        )
+
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
             
@@ -169,6 +197,8 @@ class TINTO(MappingMethod):
 
         self.zoom = zoom
         self.random_seed = random_seed
+        self.relocate = canonical_relocate
+        self._relocate_fit_mode = None
 
         self.error_pos = False  # Indicates the overlap of characteristic pixels.
 
@@ -481,7 +511,135 @@ class TINTO(MappingMethod):
         else:
             self.m = self.__imageSampleFilter(X, Y, self.pos_pixel_caract, self.m)
 
+    def _is_model_fitted(self) -> bool:
+        raw_fitted = getattr(self, "_fitted", False)
+        return isinstance(raw_fitted, (bool, np.bool_)) and bool(raw_fitted)
+
+    def _clear_unfitted_relocate_state(self) -> None:
+        """Clear active relocate fit marker and learned layout attributes when unfitted."""
+        self._relocate_fit_mode = None
+        self._coord_layout_available = False
+        self.pos_pixel_caract = None
+        self.m = None
+        self._features_mapping = None
+        self.obtain_coord = None
+        self.initial_coordinates = None
+        self.vertices = None
+        self.error_pos = False
+
+    def _prepare_export_destination(self, folder):
+        if not self._is_model_fitted() and (
+            getattr(self, "relocate", None) is not None
+            or getattr(self, "_relocate_fit_mode", None) is not None
+        ):
+            self._clear_unfitted_relocate_state()
+        return super()._prepare_export_destination(folder)
+
+    def _load_data(self, data):
+        if not self._is_model_fitted() and (
+            getattr(self, "relocate", None) is not None
+            or getattr(self, "_relocate_fit_mode", None) is not None
+        ):
+            self._clear_unfitted_relocate_state()
+        return super()._load_data(data)
+
+    def saveHyperparameters(self, filename='objs.pkl'):
+        if not self._is_model_fitted() and (
+            getattr(self, "relocate", None) is not None
+            or getattr(self, "_relocate_fit_mode", None) is not None
+        ):
+            self._clear_unfitted_relocate_state()
+        return super().saveHyperparameters(filename)
+
+    def _split_features_targets(self, dataset: pd.DataFrame):
+        """Split features/target and enforce raw active-relocate schema guard before transformer.
+
+        Contract: under active ``relocate`` (``'lsa'`` or ``'greedy'``), any configured
+        ``transformer`` is expected to preserve 1-to-1 column alignment and order
+        (``AbstractImageMethod`` re-attaches ``x.columns`` after ``transformer``).
+        This narrow extension point validates fit-mode binding, active learned state,
+        and raw column count/order/uniqueness BEFORE invoking ``self.transformer``
+        without modifying ``AbstractImageMethod`` or reading the dataset twice.
+        Historical ``relocate=None`` (with ``_relocate_fit_mode=None``) passes through
+        unchanged.
+        """
+        x, y = super()._split_features_targets(dataset)
+        relocate_val = getattr(self, "relocate", None)
+        fit_mode = getattr(self, "_relocate_fit_mode", None)
+        is_fitted = self._is_model_fitted()
+
+        if is_fitted:
+            if relocate_val is None and fit_mode is None:
+                return x, y
+            if relocate_val is None and fit_mode is not None:
+                raise RuntimeError(
+                    f"TINTO model was fitted with relocate={fit_mode!r} but current "
+                    "relocate is None; refit the encoder before transforming."
+                )
+            _, _, expected_features = validate_tinto_active_relocated_state(
+                relocate=relocate_val,
+                relocate_fit_mode=fit_mode,
+                algorithm=getattr(self, "algorithm", None),
+                submatrix=getattr(self, "submatrix", None),
+                blur=getattr(self, "blur", None),
+                pixels=getattr(self, "pixels", None),
+                distance=getattr(self, "distance", None),
+                steps=getattr(self, "steps", None),
+                amplification=getattr(self, "amplification", None),
+                option=getattr(self, "option", None),
+                train_m=getattr(self, "train_m", None),
+                pos_pixel_caract=getattr(self, "pos_pixel_caract", None),
+                m_matrix=getattr(self, "m", None),
+                features_mapping=getattr(self, "_features_mapping", None),
+                context="TINTO",
+            )
+            validate_unique_feature_labels(x.columns, context="TINTO")
+            if x.shape[1] != len(expected_features):
+                raise ValueError(
+                    f"TINTO transform received {x.shape[1]} features, expected {len(expected_features)}."
+                )
+            if list(x.columns) != expected_features:
+                raise ValueError(
+                    "TINTO transform feature columns or order do not match fitted active-relocate schema."
+                )
+            return x, y
+
+        if relocate_val is not None or fit_mode is not None:
+            self._clear_unfitted_relocate_state()
+        if relocate_val is not None:
+            validate_tinto_active_relocate_config(
+                relocate=relocate_val,
+                algorithm=self.algorithm,
+                submatrix=self.submatrix,
+                blur=self.blur,
+                pixels=self.pixels,
+                distance=self.distance,
+                steps=self.steps,
+                amplification=self.amplification,
+                option=self.option,
+                train_m=self.train_m,
+                context="TINTO",
+            )
+            validate_unique_feature_labels(x.columns, context="TINTO")
+        return x, y
+
     def _fitAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
+        self._relocate_fit_mode = None
+        relocate_mode = validate_tinto_active_relocate_config(
+            relocate=getattr(self, "relocate", None),
+            algorithm=self.algorithm,
+            submatrix=self.submatrix,
+            blur=self.blur,
+            pixels=self.pixels,
+            distance=self.distance,
+            steps=self.steps,
+            amplification=self.amplification,
+            option=self.option,
+            train_m=self.train_m,
+            context="TINTO",
+        )
+        self.relocate = relocate_mode
+
         if not self.blur:
             self.amplification = 0
             self.distance = 2
@@ -490,13 +648,92 @@ class TINTO(MappingMethod):
         X = x.values
         Y = y.values if y is not None else None
 
+        if relocate_mode is not None:
+            validate_unique_feature_labels(x.columns, context="TINTO")
+            (
+                coords,
+                m_matrix,
+                shifted_coords,
+                vertices,
+                pca_coords,
+            ) = solve_tinto_e2_relocation(
+                X,
+                pixels=self.pixels,
+                random_seed=self.random_seed,
+                solver=relocate_mode,
+            )
+            self.obtain_coord = pca_coords
+            self.initial_coordinates = shifted_coords
+            self.vertices = vertices
+            self.pos_pixel_caract = coords
+            self.m = m_matrix
+            self.error_pos = False
+            self._build_features_mapping(x.columns, self.pos_pixel_caract)
+            self._relocate_fit_mode = relocate_mode
+            return
+
         self.__obtainCoord(X)
         self.__areaDelimitation()
         self.__matrixPositions()
         positions = self.pos_pixel_caract if self.submatrix else self.pos_pixel_caract[:, ::-1]
         self._build_features_mapping(x.columns,positions)
+        self._relocate_fit_mode = None
 
     def _transformAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
+        relocate_mode = validate_tinto_active_relocate_config(
+            relocate=getattr(self, "relocate", None),
+            algorithm=self.algorithm,
+            submatrix=self.submatrix,
+            blur=self.blur,
+            pixels=self.pixels,
+            distance=self.distance,
+            steps=self.steps,
+            amplification=self.amplification,
+            option=self.option,
+            train_m=self.train_m,
+            context="TINTO",
+        )
+        self.relocate = relocate_mode
+        fit_mode = getattr(self, "_relocate_fit_mode", None)
+
+        if relocate_mode is None and fit_mode is not None:
+            raise RuntimeError(
+                f"TINTO model was fitted with relocate={fit_mode!r} but current "
+                "relocate is None; refit the encoder before transforming."
+            )
+
+        if relocate_mode is not None:
+            _, _, expected_features = validate_tinto_active_relocated_state(
+                relocate=relocate_mode,
+                relocate_fit_mode=fit_mode,
+                algorithm=self.algorithm,
+                submatrix=self.submatrix,
+                blur=self.blur,
+                pixels=self.pixels,
+                distance=self.distance,
+                steps=self.steps,
+                amplification=self.amplification,
+                option=self.option,
+                train_m=self.train_m,
+                pos_pixel_caract=getattr(self, "pos_pixel_caract", None),
+                m_matrix=getattr(self, "m", None),
+                features_mapping=getattr(self, "_features_mapping", None),
+                context="TINTO",
+            )
+            if x.shape[1] != len(expected_features):
+                raise ValueError(
+                    f"TINTO transform received {x.shape[1]} features, expected {len(expected_features)}."
+                )
+            if list(x.columns) != expected_features:
+                raise ValueError(
+                    "TINTO transform feature columns or order do not match fitted active-relocate schema."
+                )
+            x_arr = np.asarray(x.values, dtype=np.float64)
+            if x_arr.ndim != 2 or not np.isfinite(x_arr).all():
+                raise ValueError(
+                    "TINTO transform received non-finite values under active relocate."
+                )
+
         if not self.blur:
             self.amplification = 0
             self.distance = 2
@@ -504,8 +741,104 @@ class TINTO(MappingMethod):
 
         if (y is None):
             y = np.zeros(x.shape[0])
-        self.__createImage(x, y, self.folder)
-        self._features_mapping_to_csv()
+        try:
+            self.__createImage(x, y, self.folder)
+            self._features_mapping_to_csv()
+        except BaseException:
+            if not self._is_model_fitted() and (
+                relocate_mode is not None or getattr(self, "_relocate_fit_mode", None) is not None
+            ):
+                self._clear_unfitted_relocate_state()
+            raise
+
+    def _normalize_loaded_hyperparameters(self, variables: dict) -> dict:
+        out = dict(variables)
+        if "relocate" not in out:
+            if "_relocate_fit_mode" in out and out["_relocate_fit_mode"] is not None:
+                raise ValueError(
+                    "Loaded TINTO state is missing 'relocate' but carries non-None "
+                    f"_relocate_fit_mode={out['_relocate_fit_mode']!r}; refusing to silently "
+                    "downgrade an inconsistent active-relocate state to legacy None."
+                )
+            out["relocate"] = None
+            out["_relocate_fit_mode"] = None
+            return out
+
+        mode = normalize_tinto_relocate(out["relocate"], context="TINTO.relocate")
+        out["relocate"] = mode
+        if mode is None:
+            if "_relocate_fit_mode" in out and out["_relocate_fit_mode"] is not None:
+                raise ValueError(
+                    "Loaded TINTO state with relocate=None has conflicting "
+                    f"_relocate_fit_mode={out['_relocate_fit_mode']!r}."
+                )
+            out["_relocate_fit_mode"] = None
+            return out
+
+        validate_tinto_active_pipeline_fields(out, context="TINTO")
+        raw_fitted = out["_fitted"]
+
+        validate_tinto_active_relocate_config(
+            relocate=mode,
+            algorithm=out["algorithm"],
+            submatrix=out["submatrix"],
+            blur=out["blur"],
+            pixels=out["pixels"],
+            distance=out["distance"],
+            steps=out["steps"],
+            amplification=out["amplification"],
+            option=out["option"],
+            train_m=out["train_m"],
+            context="TINTO",
+        )
+
+        if raw_fitted is False:
+            if "_relocate_fit_mode" in out and out["_relocate_fit_mode"] is not None:
+                raise ValueError(
+                    f"Loaded unfitted TINTO state with relocate={mode!r} cannot declare "
+                    f"_relocate_fit_mode={out['_relocate_fit_mode']!r}."
+                )
+            out["_relocate_fit_mode"] = None
+            out["_coord_layout_available"] = False
+            out["pos_pixel_caract"] = None
+            out["m"] = None
+            out["_features_mapping"] = None
+            out["obtain_coord"] = None
+            out["initial_coordinates"] = None
+            out["vertices"] = None
+            out["error_pos"] = False
+            return out
+
+        required_fitted = (
+            "_relocate_fit_mode",
+            "pos_pixel_caract",
+            "m",
+            "_features_mapping",
+        )
+        for key in required_fitted:
+            if key not in out:
+                raise ValueError(
+                    f"Loaded fitted TINTO state with relocate={mode!r} is missing required field {key!r}."
+                )
+
+        validate_tinto_active_relocated_state(
+            relocate=mode,
+            relocate_fit_mode=out["_relocate_fit_mode"],
+            algorithm=out["algorithm"],
+            submatrix=out["submatrix"],
+            blur=out["blur"],
+            pixels=out["pixels"],
+            distance=out["distance"],
+            steps=out["steps"],
+            amplification=out["amplification"],
+            option=out["option"],
+            train_m=out["train_m"],
+            pos_pixel_caract=out["pos_pixel_caract"],
+            m_matrix=out["m"],
+            features_mapping=out["_features_mapping"],
+            context="TINTO",
+        )
+        return out
 
     def _coord_loaded_state_complete(self, variables) -> bool:
         required_keys = (
@@ -534,6 +867,36 @@ class TINTO(MappingMethod):
 
     def _validate_coord_mapping_state(self) -> None:
         from TINTOlib.utils.coordinates import coerce_exact_int_vector, strict_int
+
+        relocate_val = getattr(self, "relocate", None)
+        fit_mode = getattr(self, "_relocate_fit_mode", None)
+        if relocate_val is None and fit_mode is not None:
+            raise RuntimeError(
+                f"TINTO spatial state mode mismatch: model was fitted with relocate={fit_mode!r} "
+                "but current relocate is None; refit the encoder before querying coordinates_."
+            )
+        if relocate_val is not None:
+            try:
+                validate_tinto_active_relocated_state(
+                    relocate=relocate_val,
+                    relocate_fit_mode=fit_mode,
+                    algorithm=getattr(self, "algorithm", None),
+                    submatrix=getattr(self, "submatrix", None),
+                    blur=getattr(self, "blur", None),
+                    pixels=getattr(self, "pixels", None),
+                    distance=getattr(self, "distance", None),
+                    steps=getattr(self, "steps", None),
+                    amplification=getattr(self, "amplification", None),
+                    option=getattr(self, "option", None),
+                    train_m=getattr(self, "train_m", None),
+                    pos_pixel_caract=getattr(self, "pos_pixel_caract", None),
+                    m_matrix=getattr(self, "m", None),
+                    features_mapping=getattr(self, "_features_mapping", None),
+                    context="TINTO",
+                )
+            except (TypeError, ValueError, RuntimeError) as exc:
+                raise RuntimeError(f"Invalid TINTO active relocate spatial state: {exc}") from exc
+            return
 
         p = strict_int(self.pixels, "pixels", minimum=1)
         if not isinstance(self.submatrix, (bool, np.bool_)):
@@ -675,4 +1038,6 @@ class TINTO(MappingMethod):
             if blur_meta["blur_mode"] == "submatrix":
                 return "blur_mean" if self.option == "mean" else "blur_maximum"
             return "legacy_blur_sequential"
+        if getattr(self, "relocate", None) is not None:
+            return "none"
         return "last_write_wins"

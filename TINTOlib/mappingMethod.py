@@ -143,6 +143,10 @@ class MappingMethod(AbstractImageMethod):
         self.png_range = canonical_range
         return super()._prepare_export_destination(folder)
 
+    def _normalize_loaded_hyperparameters(self, variables: dict) -> dict:
+        """Pre-mutation hook to validate/normalize a loaded pickle dictionary before setattr."""
+        return variables
+
     def loadHyperparameters(self, filename='objs.pkl'):
         """Load saved hyperparameters from a trusted pickle file (single deserialization)."""
         from TINTOlib.utils.image_io import _load_hyperparameters_dict
@@ -167,6 +171,8 @@ class MappingMethod(AbstractImageMethod):
             png_range=loaded_png_range,
             transformer=loaded_transformer,
         )
+
+        variables = self._normalize_loaded_hyperparameters(variables)
 
         for key, val in variables.items():
             setattr(self, key, val)

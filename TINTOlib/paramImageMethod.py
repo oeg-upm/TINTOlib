@@ -1,9 +1,13 @@
 from abc import abstractmethod
-from typing import Optional, Tuple, Union
+from typing import Literal, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 from TINTOlib.utils.assigner import AssignerFactory
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils.relocate import (
+    _DEFAULT_ALGORITHM_OPT,
+    normalize_param_relocate_and_opt,
+)
 from TINTOlib.mappingMethod import MappingMethod
 from sklearn.preprocessing import MinMaxScaler
 
@@ -39,10 +43,16 @@ class ParamImageMethod(MappingMethod):
            Default is False. Valid values: [True, False].
        assignment_method : str, optional
            Using to apply different techniques to mapping features with pixels. Default is 'bin'.
-       relocate: bool, optional
-           Relocate features so that each pixel can represent a single feature. Use the relevance of features and pixels shift to build a cost function
+       relocate : {'lsa', 'greedy'} or None, optional
+           Canonical feature-to-pixel relocation selector. ``None`` (default)
+           disables additional relocation (using internal ``'lsa'`` when the
+           initial assigner optimizes). Legacy boolean values are accepted
+           exclusively via the transitional compatibility layer.
        algorithm_opt : str, optional
-           Optimization algorithm that could be apply in pixels assignment stage.
+           Transitional legacy parameter preserved for backward compatibility
+           with historical calls (including independent initial-assignment
+           optimization when ``relocate`` is ``None``/``False``). Not part of
+           the new canonical API.
        group_method : str, optional
            Using to apply different techniques to calculate pixels values that share multiples features. Default is 'avg'.
        zoom : int, optional
@@ -71,8 +81,8 @@ class ParamImageMethod(MappingMethod):
             transformer=None,
             verbose=None,
             assignment_method=constants.bin_assigner,
-            relocate=False,
-            algorithm_opt=constants.linear_sum_assigner,
+            relocate: Optional[Literal["lsa", "greedy"]] = None,
+            algorithm_opt=_DEFAULT_ALGORITHM_OPT,
             group_method=constants.avg_option,
             zoom=default_zoom,
             format=constants.png_format,
@@ -85,8 +95,12 @@ class ParamImageMethod(MappingMethod):
         if (assignment_method not in assigners_allowed):
             raise ValueError(f"Algorithm_rd parameter must be in {assigners_allowed}")
 
-        if (algorithm_opt not in opt_algorithms_allowed):
-            raise ValueError(f"Algorithm_rd parameter must be in {opt_algorithms_allowed}")
+        relocate_mode, effective_opt = normalize_param_relocate_and_opt(
+            relocate,
+            algorithm_opt,
+            allow_legacy_bool=True,
+            context=type(self).__name__,
+        )
 
         if (group_method not in group_methods_allowed):
             raise ValueError(f"Group method must be in {group_methods_allowed}")
@@ -102,10 +116,10 @@ class ParamImageMethod(MappingMethod):
             png_range=png_range,
         )
         self._image_dim = dim
-        self._algorithm_opt = algorithm_opt
+        self._algorithm_opt = effective_opt
         self._random_seed = random_seed
         self._assignment_method = assignment_method
-        self._relocate = relocate
+        self._relocate = relocate_mode
         self._group_method=group_method
 
 
@@ -119,9 +133,18 @@ class ParamImageMethod(MappingMethod):
                Returns:
 
                """
+        relocate_mode, effective_opt = normalize_param_relocate_and_opt(
+            self._relocate,
+            self._algorithm_opt,
+            allow_legacy_bool=True,
+            context=type(self).__name__,
+        )
+        self._relocate = relocate_mode
+        self._algorithm_opt = effective_opt
+
         x_transposed = x.T
         self._features_coord=self._get_features_coords(x_transposed)
-        if(self._relocate or self._group_method==constants.relevance_option):
+        if(self._relocate is not None or self._group_method==constants.relevance_option):
             self._features_relevance = self._compute_relevance(x,self._features_coord)
 
         # Mapping features coordinates with image
@@ -129,13 +152,36 @@ class ParamImageMethod(MappingMethod):
         self._build_features_mapping(x.columns,self._features_positions)
 
     def _mapping_features(self,x):
+        relocate_mode, effective_opt = normalize_param_relocate_and_opt(
+            self._relocate,
+            self._algorithm_opt,
+            allow_legacy_bool=True,
+            context=type(self).__name__,
+        )
+        self._relocate = relocate_mode
+        self._algorithm_opt = effective_opt
+
         assigner = AssignerFactory.get_assigner(self._assignment_method,
                                                 algorithm=self._algorithm_opt)
         self._features_positions = assigner.assign(self._features_coord, self._image_dim)
-        if (self._relocate):
+        if (self._relocate is not None):
             if (self._duplicated(self._features_positions)):
                 optimizer = AssignerFactory.get_assigner(constants.relevance_assigner, algorithm=self._algorithm_opt)
                 self._features_positions = optimizer.assign(np.hstack((self._features_positions,self._features_relevance)), self._image_dim)
+
+    def _normalize_loaded_hyperparameters(self, variables: dict) -> dict:
+        out = dict(variables)
+        raw_relocate = out.get("_relocate", None)
+        raw_opt = out["_algorithm_opt"] if "_algorithm_opt" in out else _DEFAULT_ALGORITHM_OPT
+        relocate_mode, effective_opt = normalize_param_relocate_and_opt(
+            raw_relocate,
+            raw_opt,
+            allow_legacy_bool=True,
+            context=type(self).__name__,
+        )
+        out["_relocate"] = relocate_mode
+        out["_algorithm_opt"] = effective_opt
+        return out
 
 
     def _duplicated(self, features_positions):

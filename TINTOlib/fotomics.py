@@ -1,10 +1,11 @@
-from typing import Optional, Tuple
+from typing import Literal, Optional, Tuple
 import numpy as np
 from TINTOlib.abstractImageMethod import AbstractImageMethod
 from TINTOlib.utils.LogScaler import LogScaler
 from TINTOlib.utils.geometry import get_minimum_rectangle
 from TINTOlib.paramImageMethod import ParamImageMethod
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils.relocate import _DEFAULT_ALGORITHM_OPT
 
 ###########################################################
 ################    Fotomics    ##############################
@@ -48,10 +49,14 @@ class Fotomics(ParamImageMethod):
         Using to apply different techniques to treat outlier. Default is zero
     assignment_method : str, optional
         Using to apply different techniques to mapping features with pixels. Default is 'bin'.
-    relocate: bool, optional
-        Relocate features so that each pixel can represent a single feature. Use the relevance of features and pixels shift to build a cost function
+    relocate : {'lsa', 'greedy'} or None, optional
+        Canonical feature-to-pixel relocation selector. ``None`` (default)
+        disables additional relocation (using internal ``'lsa'`` when the
+        initial assigner optimizes). Legacy boolean values are accepted
+        exclusively via the transitional compatibility layer.
     algorithm_opt : str, optional
-        Optimization algorithm that could be apply in pixels assignment stage.
+        Transitional legacy parameter preserved for backward compatibility with
+        historical calls (not part of the new canonical API).
     group_method : str, optional
         Using to apply different techniques to calculate pixels values that share multiples features. Default is 'avg'.
     zoom : int, optional
@@ -85,8 +90,8 @@ class Fotomics(ParamImageMethod):
             max_percentile=90,
             outliers_treatment=constants.zero_option,
             assignment_method=constants.bin_digitize_assigner,
-            relocate=False,
-            algorithm_opt=constants.linear_sum_assigner,
+            relocate: Optional[Literal["lsa", "greedy"]] = None,
+            algorithm_opt=_DEFAULT_ALGORITHM_OPT,
             group_method=constants.avg_option,
             zoom=default_zoom,
             format=constants.png_format,

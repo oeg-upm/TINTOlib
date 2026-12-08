@@ -905,9 +905,16 @@ class TestClip01BarRange01(unittest.TestCase):
                 if p.kind == inspect.Parameter.KEYWORD_ONLY
             ]
             self.assertEqual(pos, pos_names, f"Positional drift in {cls.__name__}")
-            self.assertEqual(kw, ["png_clip", "png_range"], f"Keyword-only drift in {cls.__name__}")
+            expected_kw = (
+                ["png_clip", "png_range", "relocate"]
+                if cls is TINTO
+                else ["png_clip", "png_range"]
+            )
+            self.assertEqual(kw, expected_kw, f"Keyword-only drift in {cls.__name__}")
             self.assertIs(sig.parameters["png_clip"].default, False)
             self.assertIsNone(sig.parameters["png_range"].default)
+            if cls is TINTO:
+                self.assertIsNone(sig.parameters["relocate"].default)
 
     # ------------------------------------------------------------------
     # CLIP-01-T06

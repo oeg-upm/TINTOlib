@@ -1,4 +1,4 @@
-from typing import Optional, Tuple
+from typing import Literal, Optional, Tuple
 import numpy as np
 from sklearn.decomposition import PCA, KernelPCA
 from sklearn.manifold import TSNE
@@ -6,6 +6,10 @@ from TINTOlib.utils.geometry import get_minimum_rectangle
 from TINTOlib.paramImageMethod import ParamImageMethod
 from sklearn.preprocessing import MinMaxScaler
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils.relocate import (
+    _DEFAULT_ALGORITHM_OPT,
+    normalize_param_relocate_and_opt,
+)
 
 ###########################################################
 ################    DeepInsight    ##############################
@@ -41,10 +45,14 @@ class DeepInsight(ParamImageMethod):
         Default is False. Valid values: [True, False].
     assignment_method : str, optional
         Using to apply different techniques to mapping features with pixels. Default is 'bin'.
-    relocate: bool, optional
-        Relocate features so that each pixel can represent a single feature. Use the relevance of features and pixels shift to build a cost function
+    relocate : {'lsa', 'greedy'} or None, optional
+        Canonical feature-to-pixel relocation selector. ``None`` (default)
+        disables additional relocation (using internal ``'lsa'`` when the
+        initial assigner optimizes). Legacy boolean values are accepted
+        exclusively via the transitional compatibility layer.
     algorithm_opt : str, optional
-        Optimization algorithm that could be apply in pixels assignment stage.
+        Transitional legacy parameter preserved for backward compatibility with
+        historical calls (not part of the new canonical API).
     group_method : str, optional
         Using to apply different techniques to calculate pixels values that share multiples features. Default is 'avg'.
     zoom : int, optional
@@ -77,8 +85,8 @@ class DeepInsight(ParamImageMethod):
             verbose=None,
             algorithm_rd=constants.pca_algorithm,
             assignment_method=constants.bin_assigner,
-            relocate=False,
-            algorithm_opt=constants.linear_sum_assigner,
+            relocate: Optional[Literal["lsa", "greedy"]] = None,
+            algorithm_opt=_DEFAULT_ALGORITHM_OPT,
             group_method=constants.avg_option,
             zoom=default_zoom,
             format=constants.png_format,
@@ -90,8 +98,15 @@ class DeepInsight(ParamImageMethod):
     ):
         if (algorithm_rd not in [constants.pca_algorithm, constants.tsne_algorithm,constants.kpca_algorithm]):
             raise TypeError(f"Algorithm_rd parameter must be in {[constants.pca_algorithm, constants.tsne_algorithm,constants.kpca_algorithm]}")
+
+        relocate_mode, effective_opt = normalize_param_relocate_and_opt(
+            relocate,
+            algorithm_opt,
+            allow_legacy_bool=True,
+            context="DeepInsight",
+        )
         
-        if(algorithm_rd != constants.pca_algorithm and (relocate == True or group_method == constants.relevance_option or assignment_method == constants.relevance_assigner)): 
+        if(algorithm_rd != constants.pca_algorithm and (relocate_mode is not None or group_method == constants.relevance_option or assignment_method == constants.relevance_assigner)):
             raise TypeError(f"PCA extract method is required to optimize or group using features relevance based on loadings")
 
         if transformer is _DEFAULT_TRANSFORMER:
@@ -103,8 +118,8 @@ class DeepInsight(ParamImageMethod):
             transformer,
             verbose,
             assignment_method,
-            relocate,
-            algorithm_opt,
+            relocate_mode,
+            effective_opt,
             group_method,
             zoom,
             format,
@@ -115,6 +130,47 @@ class DeepInsight(ParamImageMethod):
         )
 
         self.__algorithm_rd = algorithm_rd
+
+    def _fitAlg(self, x, y):
+        relocate_mode, effective_opt = normalize_param_relocate_and_opt(
+            self._relocate,
+            self._algorithm_opt,
+            allow_legacy_bool=True,
+            context="DeepInsight",
+        )
+        if (
+            self.__algorithm_rd != constants.pca_algorithm
+            and (
+                relocate_mode is not None
+                or self._group_method == constants.relevance_option
+                or self._assignment_method == constants.relevance_assigner
+            )
+        ):
+            raise TypeError(
+                "PCA extract method is required to optimize or group using features relevance based on loadings"
+            )
+        self._relocate = relocate_mode
+        self._algorithm_opt = effective_opt
+        super()._fitAlg(x, y)
+
+    def _normalize_loaded_hyperparameters(self, variables: dict) -> dict:
+        out = super()._normalize_loaded_hyperparameters(variables)
+        alg_key = "_DeepInsight__algorithm_rd"
+        allowed_rd = (constants.pca_algorithm, constants.tsne_algorithm, constants.kpca_algorithm)
+        if alg_key in out:
+            if out[alg_key] not in allowed_rd:
+                raise TypeError(
+                    f"Algorithm_rd parameter must be in {list(allowed_rd)}"
+                )
+            if out["_relocate"] is not None and out[alg_key] != constants.pca_algorithm:
+                raise TypeError(
+                    "PCA extract method is required to optimize or group using features relevance based on loadings"
+                )
+        elif out["_relocate"] is not None:
+            raise ValueError(
+                "Loaded DeepInsight state with active relocate is missing '_DeepInsight__algorithm_rd'."
+            )
+        return out
 
 
 
