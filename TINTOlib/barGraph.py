@@ -101,6 +101,8 @@ class BarGraph(AbstractImageMethod):
 
         self.zoom = zoom
         self.clip_bars = clip_bars
+        self._coord_feature_names = None
+        self._coord_state_available = False
 
     def _prepare_export_destination(self, folder):
         from TINTOlib.utils.image_io import _strict_bool
@@ -128,6 +130,27 @@ class BarGraph(AbstractImageMethod):
             setattr(self, key, val)
         self.format = loaded_format
         self.clip_bars = loaded_clip_bars
+        from TINTOlib.utils.coordinates import (
+            check_persisted_coord_flag,
+            safe_copy_coord_payload,
+        )
+
+        persisted_flag = check_persisted_coord_flag(variables, "_coord_state_available")
+        loaded_names = (
+            safe_copy_coord_payload(variables["_coord_feature_names"])
+            if "_coord_feature_names" in variables
+            else None
+        )
+        self._coord_feature_names = loaded_names
+        if persisted_flag is False:
+            self._coord_state_available = False
+        else:
+            raw_fitted = variables.get("_fitted", False)
+            loaded_fitted = isinstance(raw_fitted, (bool, np.bool_)) and bool(raw_fitted)
+            loaded_geom_ok = all(k in variables for k in ("pixel_width", "gap", "zoom"))
+            self._coord_state_available = bool(
+                loaded_fitted and loaded_geom_ok and loaded_names is not None
+            )
 
         if self.verbose:
             print(f"Hyperparameters successfully loaded from {filename}.")
@@ -198,9 +221,116 @@ class BarGraph(AbstractImageMethod):
     
     def _fitAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
         """
-        Fit method for stateless transformers. Does nothing and returns self.
+        Fit method for stateless transformers. Records compact feature schema metadata and returns self.
         """
+        self._coord_feature_names = tuple(x.columns)
+        self._coord_state_available = True
         return self
+
+    def _build_feature_regions_payload(self):
+        from TINTOlib.utils.coordinates import (
+            build_feature_regions_df,
+            build_region_spatial_metadata,
+            is_flag_strict_true,
+            strict_int,
+            validate_feature_names,
+        )
+
+        raw_fitted = getattr(self, "_fitted", False)
+        if not (isinstance(raw_fitted, (bool, np.bool_)) and bool(raw_fitted)):
+            raise RuntimeError(constants.untrained_model_message)
+        if not is_flag_strict_true(self, "_coord_state_available") or self._coord_feature_names is None:
+            raise RuntimeError(
+                "BarGraph spatial region metadata is unavailable or invalidated (e.g., legacy or "
+                "incomplete loaded state); refit the encoder to query get_feature_regions()."
+            )
+        features = validate_feature_names(self._coord_feature_names, owner="BarGraph")
+        pw = strict_int(self.pixel_width, "pixel_width", minimum=1)
+        gap = strict_int(self.gap, "gap", minimum=0)
+        zoom = strict_int(self.zoom, "zoom", minimum=1)
+        d = len(features)
+        image_size = pw * d + (d + 1) * gap
+        if image_size < 1:
+            raise ValueError(f"BarGraph logical image_size must be >= 1 (got {image_size})")
+        top_pad = pw
+        bottom_pad = pw
+        max_bar_height_raw = image_size - (bottom_pad + top_pad)
+        max_bar_height_eff = max(0, max_bar_height_raw)
+        step = gap + pw
+        clipped = bool(self.clip_bars)
+        support_sem = (
+            "nominal_upper_bound_clipped_sample_dependent"
+            if clipped
+            else "nominal_unclipped_legacy_may_overflow_or_wrap"
+        )
+
+        records = []
+        r0 = top_pad
+        r1 = top_pad + max_bar_height_eff
+        for j, feat in enumerate(features):
+            c0 = gap + step * j
+            c1 = c0 + pw
+            records.append(
+                {
+                    "feature_index": j,
+                    "feature": feat,
+                    "channel_index": 0,
+                    "channel_name": "L",
+                    "role": "bar_column_nominal",
+                    "correspondence_type": "one_to_region_nominal",
+                    "support_semantics": support_sem,
+                    "exclusive_ownership": True,
+                    "logical_row_start": r0,
+                    "logical_row_end": r1,
+                    "logical_col_start": c0,
+                    "logical_col_end": c1,
+                    "row_start": r0 * zoom,
+                    "row_end": r1 * zoom,
+                    "col_start": c0 * zoom,
+                    "col_end": c1 * zoom,
+                }
+            )
+        df = build_feature_regions_df(records)
+        meta = build_region_spatial_metadata(
+            encoder_name="BarGraph",
+            logical_shape=(image_size, image_size),
+            exported_shape=(image_size * zoom, image_size * zoom),
+            layout="HW",
+            zoom=zoom,
+            n_features=d,
+            n_region_rows=len(records),
+            channels=[
+                {
+                    "channel_index": 0,
+                    "channel_name": "L",
+                    "role_summary": "bar_column_nominal",
+                    "support_semantics": support_sem,
+                }
+            ],
+            encoder_details={
+                "pixel_width": pw,
+                "gap": gap,
+                "top_padding": top_pad,
+                "bottom_padding": bottom_pad,
+                "bar_growth_direction": "top_to_bottom_from_top_padding",
+                "max_bar_height_raw": max_bar_height_raw,
+                "max_bar_height_effective": max_bar_height_eff,
+                "clip_bars": clipped,
+                "nominal_bounds_guaranteed": clipped,
+            },
+        )
+        return df, meta
+
+    def get_feature_regions(self) -> pd.DataFrame:
+        """Return defensive DataFrame of nominal BarGraph column regions per original feature."""
+        df, _ = self._build_feature_regions_payload()
+        return df
+
+    @property
+    def spatial_metadata_(self) -> dict:
+        """Read-only defensive dict describing BarGraph nominal geometry and bar clipping semantics."""
+        _, meta = self._build_feature_regions_payload()
+        return meta
     
     def _transformAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
         x = x.values

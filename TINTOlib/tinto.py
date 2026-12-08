@@ -506,3 +506,173 @@ class TINTO(MappingMethod):
             y = np.zeros(x.shape[0])
         self.__createImage(x, y, self.folder)
         self._features_mapping_to_csv()
+
+    def _coord_loaded_state_complete(self, variables) -> bool:
+        required_keys = (
+            "pixels",
+            "pos_pixel_caract",
+            "m",
+            "submatrix",
+            "blur",
+            "distance",
+            "steps",
+            "amplification",
+            "option",
+            "train_m",
+        )
+        return (
+            all(k in variables for k in required_keys)
+            and variables["pos_pixel_caract"] is not None
+            and variables["m"] is not None
+        )
+
+    def _get_logical_grid_shape(self) -> Tuple[int, int]:
+        from TINTOlib.utils.coordinates import strict_int
+
+        p = strict_int(self.pixels, "pixels", minimum=1)
+        return (p, p)
+
+    def _validate_coord_mapping_state(self) -> None:
+        from TINTOlib.utils.coordinates import coerce_exact_int_vector, strict_int
+
+        p = strict_int(self.pixels, "pixels", minimum=1)
+        if not isinstance(self.submatrix, (bool, np.bool_)):
+            raise RuntimeError(f"TINTO.submatrix must be a bool (got {type(self.submatrix).__name__}).")
+        if not isinstance(self.blur, (bool, np.bool_)):
+            raise RuntimeError(f"TINTO.blur must be a bool (got {type(self.blur).__name__}).")
+        if not isinstance(self.train_m, (bool, np.bool_)):
+            raise RuntimeError(f"TINTO.train_m must be a bool (got {type(self.train_m).__name__}).")
+
+        m_mat = getattr(self, "m", None)
+        if m_mat is None:
+            raise RuntimeError("TINTO fitted state is missing effective raster template m.")
+        m_arr = np.asarray(m_mat)
+        if m_arr.ndim != 2 or m_arr.shape != (p, p):
+            raise RuntimeError(
+                f"TINTO effective matrix m shape {m_arr.shape} disagrees with pixels ({p}, {p})."
+            )
+
+        pos = getattr(self, "pos_pixel_caract", None)
+        if pos is None:
+            raise RuntimeError("TINTO fitted state is missing pos_pixel_caract.")
+        pos_arr = np.asarray(pos)
+        if pos_arr.ndim != 2 or pos_arr.shape[1] != 2 or pos_arr.shape[0] != len(self._features_mapping):
+            raise RuntimeError(
+                f"TINTO pos_pixel_caract shape {pos_arr.shape} is inconsistent with "
+                f"_features_mapping length {len(self._features_mapping)}."
+            )
+        expected = pos_arr if bool(self.submatrix) else pos_arr[:, ::-1]
+        exp_r = coerce_exact_int_vector(expected[:, 0], "TINTO.expected_row")
+        exp_c = coerce_exact_int_vector(expected[:, 1], "TINTO.expected_column")
+        map_r = coerce_exact_int_vector(self._features_mapping["row"].to_numpy(copy=True), "TINTO.map_row")
+        map_c = coerce_exact_int_vector(self._features_mapping["column"].to_numpy(copy=True), "TINTO.map_column")
+        if not (np.array_equal(exp_r, map_r) and np.array_equal(exp_c, map_c)):
+            raise RuntimeError(
+                "TINTO _features_mapping orientation does not match current submatrix/pos_pixel_caract "
+                "(e.g., submatrix was mutated after fit or state is inconsistent)."
+            )
+
+    def _get_blur_metadata(self) -> dict:
+        from TINTOlib.utils.coordinates import strict_int
+
+        p = strict_int(self.pixels, "pixels", minimum=1)
+        blur_requested = bool(self.blur)
+        dist = self.distance
+        steps = self.steps
+        amp = self.amplification
+        opt = self.option
+        subm = bool(self.submatrix)
+        train_m = bool(self.train_m)
+
+        params = {
+            "distance": dist,
+            "steps": steps,
+            "amplification": amp,
+            "option": opt,
+            "submatrix": subm,
+            "train_m": train_m,
+        }
+
+        if not blur_requested:
+            return {
+                "blur_requested": False,
+                "blur_active": False,
+                "blur_mode": "none",
+                "blur_radius_logical": None,
+                "blur_parameters": params,
+                "blur_support_semantics": "none",
+            }
+
+        if subm:
+            prod_nonzero = False
+            try:
+                prod_nonzero = bool(dist * steps * amp != 0)
+            except Exception:
+                prod_nonzero = False
+            if (
+                not prod_nonzero
+                or isinstance(dist, (bool, np.bool_))
+                or isinstance(steps, (bool, np.bool_))
+                or not isinstance(dist, (int, np.integer))
+                or not isinstance(steps, (int, np.integer))
+                or int(dist) <= 0
+                or int(steps) <= 0
+                or opt not in ("mean", "maximum")
+            ):
+                return {
+                    "blur_requested": True,
+                    "blur_active": False,
+                    "blur_mode": "submatrix",
+                    "blur_radius_logical": None,
+                    "blur_parameters": params,
+                    "blur_support_semantics": "degenerate_blur_params_fallback_anchor",
+                }
+            radius = int(dist) * int(steps)
+            support = (
+                "nominal_disk_clamped_submatrix_mean_positive_denominator"
+                if opt == "mean"
+                else "nominal_disk_clamped_submatrix_maximum_zero_init"
+            )
+            return {
+                "blur_requested": True,
+                "blur_active": True,
+                "blur_mode": "submatrix",
+                "blur_radius_logical": radius,
+                "blur_parameters": params,
+                "blur_support_semantics": support,
+            }
+
+        # Non-submatrix legacy branch (__imageSampleFilter / __blurringFilter)
+        if (
+            not isinstance(steps, (int, np.integer))
+            or isinstance(steps, (bool, np.bool_))
+            or int(steps) <= 0
+            or isinstance(dist, (bool, np.bool_))
+            or not isinstance(dist, (int, float, np.integer, np.floating))
+            or float(dist) <= 0
+        ):
+            return {
+                "blur_requested": True,
+                "blur_active": False,
+                "blur_mode": "legacy_full",
+                "blur_radius_logical": None,
+                "blur_parameters": params,
+                "blur_support_semantics": "degenerate_blur_params_fallback_anchor",
+            }
+        max_r = int(p * float(dist) * int(steps))
+        return {
+            "blur_requested": True,
+            "blur_active": True,
+            "blur_mode": "legacy_full",
+            "blur_radius_logical": max_r,
+            "blur_parameters": params,
+            "blur_support_semantics": "legacy_full_sequential_batch_dependent",
+        }
+
+    def _get_collision_rule(self) -> str:
+        blur_meta = self._get_blur_metadata()
+        if blur_meta["blur_active"]:
+            if blur_meta["blur_mode"] == "submatrix":
+                return "blur_mean" if self.option == "mean" else "blur_maximum"
+            return "legacy_blur_sequential"
+        return "last_write_wins"

@@ -83,6 +83,8 @@ class Combination(AbstractImageMethod):
 
         self.zoom = zoom
         self.clip_bars = clip_bars
+        self._coord_feature_names = None
+        self._coord_state_available = False
 
     def _prepare_export_destination(self, folder):
         from TINTOlib.utils.image_io import _strict_bool
@@ -110,6 +112,27 @@ class Combination(AbstractImageMethod):
             setattr(self, key, val)
         self.format = loaded_format
         self.clip_bars = loaded_clip_bars
+        from TINTOlib.utils.coordinates import (
+            check_persisted_coord_flag,
+            safe_copy_coord_payload,
+        )
+
+        persisted_flag = check_persisted_coord_flag(variables, "_coord_state_available")
+        loaded_names = (
+            safe_copy_coord_payload(variables["_coord_feature_names"])
+            if "_coord_feature_names" in variables
+            else None
+        )
+        self._coord_feature_names = loaded_names
+        if persisted_flag is False:
+            self._coord_state_available = False
+        else:
+            raw_fitted = variables.get("_fitted", False)
+            loaded_fitted = isinstance(raw_fitted, (bool, np.bool_)) and bool(raw_fitted)
+            loaded_geom_ok = "zoom" in variables
+            self._coord_state_available = bool(
+                loaded_fitted and loaded_geom_ok and loaded_names is not None
+            )
 
         if self.verbose:
             print(f"Hyperparameters successfully loaded from {filename}.")
@@ -163,9 +186,182 @@ class Combination(AbstractImageMethod):
     
     def _fitAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
         """
-        Fit method for stateless transformers. Does nothing and returns self.
+        Fit method for stateless transformers. Records compact feature schema metadata and returns self.
         """
+        self._coord_feature_names = tuple(x.columns)
+        self._coord_state_available = True
         return self
+
+    def _build_feature_regions_payload(self):
+        from TINTOlib.utils.coordinates import (
+            build_feature_regions_df,
+            build_region_spatial_metadata,
+            is_flag_strict_true,
+            strict_int,
+            validate_feature_names,
+        )
+
+        raw_fitted = getattr(self, "_fitted", False)
+        if not (isinstance(raw_fitted, (bool, np.bool_)) and bool(raw_fitted)):
+            raise RuntimeError(constants.untrained_model_message)
+        if not is_flag_strict_true(self, "_coord_state_available") or self._coord_feature_names is None:
+            raise RuntimeError(
+                "Combination spatial region metadata is unavailable or invalidated (e.g., legacy or "
+                "incomplete loaded state); refit the encoder to query get_feature_regions()."
+            )
+        features = validate_feature_names(self._coord_feature_names, owner="Combination")
+        zoom = strict_int(self.zoom, "zoom", minimum=1)
+        d = len(features)
+        clipped = bool(self.clip_bars)
+        g_max_raw = d - 2
+        g_max_eff = max(0, g_max_raw)
+        g_r0 = 1
+        g_r1 = 1 + g_max_eff
+        r_sem = "exact_deterministic_sample_normalized_pairwise"
+        g_sem = (
+            "nominal_upper_bound_clipped_sample_dependent"
+            if clipped
+            else "nominal_unclipped_legacy_may_overflow_or_wrap"
+        )
+        b_sem = "exact_deterministic_sample_normalized_row"
+
+        records = []
+        for k, feat in enumerate(features):
+            records.append(
+                {
+                    "feature_index": k,
+                    "feature": feat,
+                    "channel_index": 0,
+                    "channel_name": "R",
+                    "role": "pair_row_axis",
+                    "correspondence_type": "axis_of_ordered_pairs",
+                    "support_semantics": r_sem,
+                    "exclusive_ownership": False,
+                    "logical_row_start": k,
+                    "logical_row_end": k + 1,
+                    "logical_col_start": 0,
+                    "logical_col_end": d,
+                    "row_start": k * zoom,
+                    "row_end": (k + 1) * zoom,
+                    "col_start": 0,
+                    "col_end": d * zoom,
+                }
+            )
+            records.append(
+                {
+                    "feature_index": k,
+                    "feature": feat,
+                    "channel_index": 0,
+                    "channel_name": "R",
+                    "role": "pair_col_axis",
+                    "correspondence_type": "axis_of_ordered_pairs",
+                    "support_semantics": r_sem,
+                    "exclusive_ownership": False,
+                    "logical_row_start": 0,
+                    "logical_row_end": d,
+                    "logical_col_start": k,
+                    "logical_col_end": k + 1,
+                    "row_start": 0,
+                    "row_end": d * zoom,
+                    "col_start": k * zoom,
+                    "col_end": (k + 1) * zoom,
+                }
+            )
+            records.append(
+                {
+                    "feature_index": k,
+                    "feature": feat,
+                    "channel_index": 1,
+                    "channel_name": "G",
+                    "role": "bar_column_nominal",
+                    "correspondence_type": "one_to_region_nominal",
+                    "support_semantics": g_sem,
+                    "exclusive_ownership": True,
+                    "logical_row_start": g_r0,
+                    "logical_row_end": g_r1,
+                    "logical_col_start": k,
+                    "logical_col_end": k + 1,
+                    "row_start": g_r0 * zoom,
+                    "row_end": g_r1 * zoom,
+                    "col_start": k * zoom,
+                    "col_end": (k + 1) * zoom,
+                }
+            )
+            records.append(
+                {
+                    "feature_index": k,
+                    "feature": feat,
+                    "channel_index": 2,
+                    "channel_name": "B",
+                    "role": "repeated_row",
+                    "correspondence_type": "one_to_row_exact",
+                    "support_semantics": b_sem,
+                    "exclusive_ownership": True,
+                    "logical_row_start": k,
+                    "logical_row_end": k + 1,
+                    "logical_col_start": 0,
+                    "logical_col_end": d,
+                    "row_start": k * zoom,
+                    "row_end": (k + 1) * zoom,
+                    "col_start": 0,
+                    "col_end": d * zoom,
+                }
+            )
+
+        df = build_feature_regions_df(records)
+        meta = build_region_spatial_metadata(
+            encoder_name="Combination",
+            logical_shape=(d, d, 3),
+            exported_shape=(d * zoom, d * zoom, 3),
+            layout="HWC",
+            zoom=zoom,
+            n_features=d,
+            n_region_rows=len(records),
+            channels=[
+                {
+                    "channel_index": 0,
+                    "channel_name": "R",
+                    "role_summary": "ordered_pair_row_and_col_axes",
+                    "support_semantics": r_sem,
+                },
+                {
+                    "channel_index": 1,
+                    "channel_name": "G",
+                    "role_summary": "bar_column_nominal",
+                    "support_semantics": g_sem,
+                },
+                {
+                    "channel_index": 2,
+                    "channel_name": "B",
+                    "role_summary": "repeated_row",
+                    "support_semantics": b_sem,
+                },
+            ],
+            encoder_details={
+                "clip_bars_channel": "G",
+                "g_pixel_width": 1,
+                "g_gap": 0,
+                "g_top_padding": 1,
+                "g_bottom_padding": 1,
+                "g_max_bar_height_raw": g_max_raw,
+                "g_max_bar_height_effective": g_max_eff,
+                "clip_bars": clipped,
+                "g_nominal_bounds_guaranteed": clipped,
+                "r_and_b_sample_normalized": True,
+            },
+        )
+        return df, meta
+
+    def get_feature_regions(self) -> pd.DataFrame:
+        """Return compact O(d) DataFrame (4*d rows) of Combination R/G/B feature regions and axes."""
+        df, _ = self._build_feature_regions_payload()
+        return df
+
+    @property
+    def spatial_metadata_(self) -> dict:
+        """Read-only defensive dict describing Combination 3-channel geometry and semantics."""
+        _, meta = self._build_feature_regions_payload()
+        return meta
     
     def _transformAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
         X = x.values

@@ -99,6 +99,56 @@ class SuperTML(AbstractImageMethod):
         self.font_size = font_size
 
         self.random_seed = random_seed
+        self._coord_feature_names = None
+        self._coord_state_available = False
+
+    def loadHyperparameters(self, filename='objs.pkl'):
+        """Load saved hyperparameters from a trusted pickle file (single deserialization)."""
+        from TINTOlib.utils.image_io import _load_hyperparameters_dict
+
+        variables = _load_hyperparameters_dict(filename, type(self).__name__)
+
+        if "format" in variables:
+            loaded_format = variables["format"]
+            self._validate_format(loaded_format)
+        else:
+            loaded_format = constants.png_format
+
+        for key, val in variables.items():
+            setattr(self, key, val)
+        self.format = loaded_format
+        from TINTOlib.utils.coordinates import (
+            check_persisted_coord_flag,
+            safe_copy_coord_payload,
+        )
+
+        persisted_flag = check_persisted_coord_flag(variables, "_coord_state_available")
+        loaded_names = (
+            safe_copy_coord_payload(variables["_coord_feature_names"])
+            if "_coord_feature_names" in variables
+            else None
+        )
+        self._coord_feature_names = loaded_names
+        if persisted_flag is False:
+            self._coord_state_available = False
+        else:
+            raw_fitted = variables.get("_fitted", False)
+            loaded_fitted = isinstance(raw_fitted, (bool, np.bool_)) and bool(raw_fitted)
+            loaded_fi_present = "feature_importance" in variables
+            loaded_fi = bool(variables.get("feature_importance", False))
+            loaded_cfg_ok = all(
+                k in variables for k in ("columns", "image_pixels", "font_size")
+            )
+            self._coord_state_available = bool(
+                loaded_fitted
+                and loaded_fi_present
+                and (not loaded_fi)
+                and loaded_cfg_ok
+                and loaded_names is not None
+            )
+
+        if self.verbose:
+            print(f"Hyperparameters successfully loaded from {filename}.")
 
     def check_overlap(self, x, y, text_width, text_height, positions):
         for px, py, pw, ph in positions:
@@ -223,9 +273,125 @@ class SuperTML(AbstractImageMethod):
                 )
             # Calculate the feature importance for SuperTML-VF
             self.calculate_feature_importances(X, Y)
+            self._coord_feature_names = None
+            self._coord_state_available = False
         else:
             # Calculate the number of columns
             self.columns = math.ceil(math.sqrt(X.shape[1]))
+            self._coord_feature_names = tuple(x.columns)
+            self._coord_state_available = True
+
+    def _build_feature_regions_payload(self):
+        from TINTOlib.utils.coordinates import (
+            build_feature_regions_df,
+            build_region_spatial_metadata,
+            is_flag_strict_true,
+            strict_int,
+            validate_feature_names,
+        )
+
+        if bool(getattr(self, "feature_importance", False)):
+            raise NotImplementedError(
+                "SuperTML-VF (feature_importance=True) uses dynamic, observation- and font-dependent "
+                "greedy text placement with possible silent feature omission; fixed spatial regions "
+                "and spatial_metadata_ are not supported (deferred to STML-REPRO-01)."
+            )
+        raw_fitted = getattr(self, "_fitted", False)
+        if not (isinstance(raw_fitted, (bool, np.bool_)) and bool(raw_fitted)):
+            raise RuntimeError(constants.untrained_model_message)
+        if not is_flag_strict_true(self, "_coord_state_available") or self._coord_feature_names is None:
+            raise RuntimeError(
+                "SuperTML-EF spatial region metadata is unavailable or invalidated (e.g., legacy or "
+                "incomplete loaded state); refit the encoder to query get_feature_regions()."
+            )
+        features = validate_feature_names(self._coord_feature_names, owner="SuperTML-EF")
+        d = len(features)
+        pixels = strict_int(self.image_pixels, "image_pixels", minimum=1)
+        cols_attr = getattr(self, "columns", None)
+        cols = strict_int(cols_attr, "columns", minimum=1)
+        expected_cols = math.ceil(math.sqrt(d))
+        if cols != expected_cols:
+            raise RuntimeError(
+                f"SuperTML-EF self.columns ({cols}) disagrees with ceil(sqrt({d}))={expected_cols}."
+            )
+        rows = math.ceil(d / cols)
+        cell_width = pixels // cols
+        cell_height = pixels // rows
+        if cell_width < 1 or cell_height < 1:
+            raise ValueError(
+                f"SuperTML-EF image_pixels={pixels} is too small for {rows}x{cols} nominal grid "
+                f"(cell_width={cell_width}, cell_height={cell_height})."
+            )
+        support_sem = "nominal_cell_font_and_value_dependent_may_overflow"
+        records = []
+        for i, feat in enumerate(features):
+            r0 = (i // cols) * cell_height
+            r1 = r0 + cell_height
+            c0 = (i % cols) * cell_width
+            c1 = c0 + cell_width
+            records.append(
+                {
+                    "feature_index": i,
+                    "feature": feat,
+                    "channel_index": pd.NA,
+                    "channel_name": "RGB",
+                    "role": "nominal_text_cell",
+                    "correspondence_type": "nominal_text_cell",
+                    "support_semantics": support_sem,
+                    "exclusive_ownership": False,
+                    "logical_row_start": r0,
+                    "logical_row_end": r1,
+                    "logical_col_start": c0,
+                    "logical_col_end": c1,
+                    "row_start": r0,
+                    "row_end": r1,
+                    "col_start": c0,
+                    "col_end": c1,
+                }
+            )
+        df = build_feature_regions_df(records)
+        meta = build_region_spatial_metadata(
+            encoder_name="SuperTML",
+            logical_shape=(pixels, pixels, 3),
+            exported_shape=(pixels, pixels, 3),
+            layout="HWC",
+            zoom=1,
+            n_features=d,
+            n_region_rows=len(records),
+            channels=[
+                {
+                    "channel_index": None,
+                    "channel_name": "RGB",
+                    "role_summary": "nominal_text_cell_rendered_white_across_rgb",
+                    "support_semantics": support_sem,
+                }
+            ],
+            encoder_details={
+                "variant": "EF",
+                "grid_columns": cols,
+                "grid_rows": rows,
+                "cell_width": cell_width,
+                "cell_height": cell_height,
+                "empty_grid_cells": (rows * cols) - d,
+                "remainder_right_pixels": pixels - (cols * cell_width),
+                "remainder_bottom_pixels": pixels - (rows * cell_height),
+                "font_size": self.font_size,
+                "nominal_cells_only": True,
+                "glyph_bbox_not_guaranteed": True,
+            },
+        )
+        return df, meta
+
+    def get_feature_regions(self) -> pd.DataFrame:
+        """Return defensive DataFrame of nominal grid cells for SuperTML-EF (NotImplementedError for VF)."""
+        df, _ = self._build_feature_regions_payload()
+        return df
+
+    @property
+    def spatial_metadata_(self) -> dict:
+        """Read-only defensive dict describing SuperTML-EF nominal grid geometry (NotImplementedError for VF)."""
+        _, meta = self._build_feature_regions_payload()
+        return meta
 
     def _transformAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
         X = x.values

@@ -240,3 +240,70 @@ class ParamImageMethod(MappingMethod):
     @abstractmethod
     def _compute_relevance(self, x=None,features_coord=None):
         raise NotImplementedError("Subclasses must implement _compute_relevance.")
+
+    def _coord_loaded_state_complete(self, variables) -> bool:
+        if not (
+            "_image_dim" in variables
+            and "_features_positions" in variables
+            and variables["_features_positions"] is not None
+            and "_group_method" in variables
+        ):
+            return False
+        gm = variables["_group_method"]
+        if gm not in (constants.avg_option, constants.relevance_option):
+            return False
+        if gm == constants.relevance_option:
+            return (
+                "_features_relevance" in variables
+                and variables["_features_relevance"] is not None
+            )
+        return True
+
+    def _get_logical_grid_shape(self) -> Tuple[int, int]:
+        from TINTOlib.utils.coordinates import strict_int
+
+        dim = strict_int(self._image_dim, "_image_dim", minimum=1)
+        return (dim, dim)
+
+    def _validate_coord_mapping_state(self) -> None:
+        from TINTOlib.utils.coordinates import coerce_exact_int_vector
+
+        if self._group_method not in (constants.avg_option, constants.relevance_option):
+            raise RuntimeError(
+                f"{type(self).__name__} has invalid _group_method {self._group_method!r}."
+            )
+        pos = getattr(self, "_features_positions", None)
+        if pos is None:
+            raise RuntimeError(f"{type(self).__name__} fitted state is missing _features_positions.")
+        pos_arr = np.asarray(pos)
+        d = len(self._features_mapping)
+        if pos_arr.ndim != 2 or pos_arr.shape != (d, 2):
+            raise RuntimeError(
+                f"{type(self).__name__} _features_positions shape {pos_arr.shape} does not match ({d}, 2)."
+            )
+        if self._group_method == constants.relevance_option:
+            rev = getattr(self, "_features_relevance", None)
+            if rev is None:
+                raise RuntimeError(
+                    f"{type(self).__name__} with group_method='rev' is missing _features_relevance."
+                )
+            rev_arr = np.asarray(rev)
+            if rev_arr.ndim != 2 or rev_arr.shape != (d, 1) or not np.isfinite(rev_arr).all():
+                raise RuntimeError(
+                    f"{type(self).__name__} _features_relevance shape/values invalid for d={d}."
+                )
+        exp_r = coerce_exact_int_vector(pos_arr[:, 0], f"{type(self).__name__}.pos_row")
+        exp_c = coerce_exact_int_vector(pos_arr[:, 1], f"{type(self).__name__}.pos_col")
+        map_r = coerce_exact_int_vector(self._features_mapping["row"].to_numpy(copy=True), f"{type(self).__name__}.map_row")
+        map_c = coerce_exact_int_vector(self._features_mapping["column"].to_numpy(copy=True), f"{type(self).__name__}.map_column")
+        if not (np.array_equal(exp_r, map_r) and np.array_equal(exp_c, map_c)):
+            raise RuntimeError(
+                f"{type(self).__name__} _features_mapping does not match _features_positions."
+            )
+
+    def _get_collision_rule(self) -> str:
+        if self._group_method == constants.relevance_option:
+            return "rev"
+        if self._group_method == constants.avg_option:
+            return "avg"
+        raise RuntimeError(f"Unsupported _group_method: {self._group_method!r}")

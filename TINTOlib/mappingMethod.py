@@ -69,6 +69,7 @@ class MappingMethod(AbstractImageMethod):
     ):
         super().__init__(problem=problem, verbose=verbose, transformer=transformer,format=format)
         self._features_mapping = None
+        self._coord_layout_available = False
         self.cmap=cmap
         self.zoom=zoom
         if(self.cmap!=None and self.cmap not in plt.colormaps()):
@@ -172,6 +173,27 @@ class MappingMethod(AbstractImageMethod):
         self.format = loaded_format
         self.png_clip = loaded_png_clip
         self.png_range = canonical_range
+        from TINTOlib.utils.coordinates import check_persisted_coord_flag
+
+        persisted_flag = check_persisted_coord_flag(variables, "_coord_layout_available")
+        if persisted_flag is False:
+            self._coord_layout_available = False
+        else:
+            raw_fitted = variables.get("_fitted", False)
+            loaded_fitted = isinstance(raw_fitted, (bool, np.bool_)) and bool(raw_fitted)
+            raw_map = variables.get("_features_mapping")
+            loaded_has_map = (
+                isinstance(raw_map, pd.DataFrame)
+                and len(raw_map) > 0
+                and all(c in raw_map.columns for c in ("feature", "row", "column"))
+            )
+            loaded_has_zoom = "zoom" in variables
+            self._coord_layout_available = bool(
+                loaded_fitted
+                and loaded_has_map
+                and loaded_has_zoom
+                and self._coord_loaded_state_complete(variables)
+            )
 
         if self.verbose:
             print(f"Hyperparameters successfully loaded from {filename}.")
@@ -194,6 +216,74 @@ class MappingMethod(AbstractImageMethod):
         """
         self._features_mapping = pd.DataFrame(
             {"feature": features, "row": features_positions[:, 0], "column": features_positions[:, 1]})
+        self._coord_layout_available = True
+
+    def _coord_loaded_state_complete(self, variables) -> bool:
+        """Verify subclass-specific learned layout fields are present in loaded pickle dict."""
+        return True
+
+    def _get_logical_grid_shape(self) -> Tuple[int, int]:
+        raise RuntimeError(
+            f"{type(self).__name__} does not define a logical grid shape for coordinates_."
+        )
+
+    def _get_collision_rule(self) -> str:
+        return "none"
+
+    def _get_blur_metadata(self) -> dict:
+        return {
+            "blur_requested": False,
+            "blur_active": False,
+            "blur_mode": "none",
+            "blur_radius_logical": None,
+            "blur_parameters": None,
+            "blur_support_semantics": "none",
+        }
+
+    def _validate_coord_mapping_state(self) -> None:
+        """Validate subclass-specific layout integrity before building coordinates_."""
+        return None
+
+    def _build_coordinates_payload(self):
+        from TINTOlib.utils.coordinates import (
+            build_mapping_coordinates_and_metadata,
+            is_flag_strict_true,
+            validate_features_mapping_structure,
+        )
+
+        raw_fitted = getattr(self, "_fitted", False)
+        if not (isinstance(raw_fitted, (bool, np.bool_)) and bool(raw_fitted)):
+            raise RuntimeError(constants.untrained_model_message)
+        if not is_flag_strict_true(self, "_coord_layout_available", default_if_absent=True):
+            raise RuntimeError(
+                f"Spatial layout metadata is incomplete, invalidated, or unavailable for {type(self).__name__} "
+                "(e.g., incomplete/vetoed loaded state); refit the encoder before querying coordinates_."
+            )
+        validate_features_mapping_structure(self._features_mapping, owner=type(self).__name__)
+        self._validate_coord_mapping_state()
+        logical_h, logical_w = self._get_logical_grid_shape()
+        blur_meta = self._get_blur_metadata()
+        return build_mapping_coordinates_and_metadata(
+            encoder_name=type(self).__name__,
+            features_mapping=self._features_mapping,
+            logical_height=logical_h,
+            logical_width=logical_w,
+            zoom=self.zoom,
+            collision_rule=self._get_collision_rule(),
+            **blur_meta,
+        )
+
+    @property
+    def coordinates_(self) -> pd.DataFrame:
+        """Read-only defensive DataFrame mapping each original feature to its learned anchor pixel."""
+        df, _ = self._build_coordinates_payload()
+        return df
+
+    @property
+    def spatial_metadata_(self) -> dict:
+        """Read-only defensive dict describing logical/exported grid geometry and layout semantics."""
+        _, meta = self._build_coordinates_payload()
+        return meta
 
     def _features_mapping_to_csv(self):
         """

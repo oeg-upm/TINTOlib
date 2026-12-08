@@ -714,3 +714,88 @@ class IGTD(MappingMethod):
             labels=Y
         )
         self._features_mapping_to_csv()
+
+    def _coord_loaded_state_complete(self, variables) -> bool:
+        return (
+            "scale" in variables
+            and "coordinate" in variables
+            and variables["coordinate"] is not None
+            and "index" in variables
+            and variables["index"] is not None
+            and "min_id" in variables
+            and variables["min_id"] is not None
+        )
+
+    def _get_logical_grid_shape(self) -> Tuple[int, int]:
+        from TINTOlib.utils.coordinates import strict_int
+
+        if not isinstance(self.scale, (list, tuple)) or len(self.scale) != 2:
+            raise RuntimeError(f"IGTD scale must be a 2-element sequence (got {self.scale!r}).")
+        num_r = strict_int(self.scale[0], "scale[0]", minimum=1)
+        num_c = strict_int(self.scale[1], "scale[1]", minimum=1)
+        return (num_r, num_c)
+
+    def _validate_coord_mapping_state(self) -> None:
+        from TINTOlib.utils.coordinates import (
+            coerce_exact_int_vector,
+            strict_int,
+            validate_numpy_int_index_vector,
+            validate_permutation,
+        )
+
+        num_r, num_c = self._get_logical_grid_shape()
+        d = len(self._features_mapping)
+        if d > num_r * num_c:
+            raise RuntimeError(
+                f"IGTD feature count ({d}) exceeds scale capacity ({num_r}x{num_c}={num_r * num_c})."
+            )
+
+        coord = getattr(self, "coordinate", None)
+        if type(coord) is not tuple or len(coord) != 2:
+            raise RuntimeError(
+                f"IGTD fitted state requires exact 2-tuple self.coordinate for data_i[coord] indexing "
+                f"(got {type(coord).__name__})."
+            )
+        coord_r = validate_numpy_int_index_vector(coord[0], "IGTD.coordinate[0]")
+        coord_c = validate_numpy_int_index_vector(coord[1], "IGTD.coordinate[1]")
+        if coord_r.shape[0] != d or coord_c.shape[0] != d:
+            raise RuntimeError(
+                f"IGTD self.coordinate lengths ({coord_r.shape[0]}, {coord_c.shape[0]}) "
+                f"do not match feature count ({d})."
+            )
+        if np.any(coord_r < 0) or np.any(coord_r >= num_r) or np.any(coord_c < 0) or np.any(coord_c >= num_c):
+            raise RuntimeError(
+                f"IGTD self.coordinate contains out-of-bounds indices for scale ({num_r}, {num_c})."
+            )
+        if len(set(zip(coord_r.tolist(), coord_c.tolist()))) != d:
+            raise RuntimeError("IGTD self.coordinate contains duplicate pixel positions.")
+
+        idx_raw = getattr(self, "index", None)
+        min_id_raw = getattr(self, "min_id", None)
+        if idx_raw is None or min_id_raw is None:
+            raise RuntimeError("IGTD fitted state is missing permutation attributes (index/min_id).")
+        idx_arr = np.asarray(idx_raw)
+        if idx_arr.ndim != 2 or idx_arr.shape[1] != d or idx_arr.shape[0] < 1:
+            raise RuntimeError(
+                f"IGTD self.index shape {idx_arr.shape} is invalid for feature count ({d})."
+            )
+        min_id_int = strict_int(min_id_raw, "IGTD.min_id", minimum=0)
+        if min_id_int >= idx_arr.shape[0]:
+            raise RuntimeError(
+                f"IGTD.min_id ({min_id_int}) is out of bounds for index rows ({idx_arr.shape[0]})."
+            )
+
+        perm = validate_permutation(idx_arr[min_id_int, :], d, name="IGTD.index[min_id]")
+        inv_perm = np.argsort(perm)
+        eff_r = coord_r[inv_perm]
+        eff_c = coord_c[inv_perm]
+        map_r = coerce_exact_int_vector(self._features_mapping["row"].to_numpy(copy=True), "IGTD.map_row")
+        map_c = coerce_exact_int_vector(self._features_mapping["column"].to_numpy(copy=True), "IGTD.map_column")
+        if not (np.array_equal(eff_r, map_r) and np.array_equal(eff_c, map_c)):
+            raise RuntimeError(
+                "IGTD _features_mapping disagrees with effective renderer geometry "
+                "(self.coordinate indexed by inverse permutation of index[min_id])."
+            )
+
+    def _get_collision_rule(self) -> str:
+        return "none"
