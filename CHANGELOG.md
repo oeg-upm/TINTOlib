@@ -20,6 +20,24 @@ TINTOlib 1.4.2 is a **GitHub-only release** (tagged on GitHub without a PyPI upl
 
 - **Behavior change (`format="both"` destination hardening across all twelve encoders, including the seven from `1.4.1`):** Dual export now validates the full ancestor directory chain before `fit` and directory creation, rejecting non-empty or non-directory targets, lexical `..` path traversal, and symlink ancestors (preserving only macOS system links `/tmp`, `/var`, and `/etc` as non-final ancestors), confining sample files, `<problem>.csv`, `image_exports.csv`, and `features_positions.csv` under the canonical output root, and surfacing rollback failures (`RuntimeError`) instead of hiding them. Callers using symlinked parent paths or `..` segments in `format="both"` must pass a canonical/resolved new or empty directory path.
 
+### Deprecated
+
+- **Boolean `relocate` and the `algorithm_opt` parameter in `DeepInsight` and `Fotomics`** (change prepared for `1.4.2`). The canonical API is `relocate=None`, `"lsa"` or `"greedy"`. Legacy arguments keep working with the same effective configuration and the same errors, and a valid legacy call to either constructor now emits one `FutureWarning` (subject to Python's standard warning filters). No removal version or date has been set. `fit`, `transform`, `saveHyperparameters` and `loadHyperparameters`, including loading older saved states, emit no migration warning. `TINTO` is unaffected.
+
+#### Migration notes
+
+The same replacements apply to `Fotomics`:
+
+| Before | After |
+| --- | --- |
+| `DeepInsight(image_dim=8, relocate=True)` | `DeepInsight(image_dim=8, relocate="lsa")` |
+| `DeepInsight(image_dim=8, relocate=True, algorithm_opt="greedy")` | `DeepInsight(image_dim=8, relocate="greedy")` |
+| `DeepInsight(image_dim=8, relocate=False)` | `DeepInsight(image_dim=8)` |
+| `DeepInsight(image_dim=8, relocate=False, algorithm_opt="lsa")` | `DeepInsight(image_dim=8)` |
+| `DeepInsight(image_dim=8, relocate="greedy", algorithm_opt="greedy")` | `DeepInsight(image_dim=8, relocate="greedy")` |
+
+**Exception: `algorithm_opt="greedy"` with `relocate=None` or `False`.** This selects the optimizer of the initial assignment (for example with `assignment_method="pixel_centroids_assigner"`) without enabling relocation. The behavior is retained for compatibility and has no universally equivalent canonical replacement. Do not switch to `relocate="greedy"` just to remove the warning: that enables additional relocation and can change the resulting layout.
+
 ### Known Limitations & Scope Notes
 
 - **Preserved historical behaviors (not altered in `1.4.2`, tracked in maintenance backlog):**

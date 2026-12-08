@@ -19,6 +19,14 @@ Scope:
   * OR-V04: authenticated verbatim ``tinto_pca_relocated_blur_adapter_r1.py`` (SHA verified).
   * OR-COORD: independent analytical pixel-to-coordinate raster oracle (exact for non-blur TINTO,
     analytical grouped avg/rev for DeepInsight/Fotomics).
+
+RELOCATE-DEPRECATION-01 (``TestRelocateDeprecation01``, RELOC-DEPR-R01..R05):
+- Constructor and unfitted-persistence checks of the DeepInsight / Fotomics
+  migration ``FutureWarning``; no ``fit``, ``transform``, raster or solver call.
+- OR-BASE175: isolated subprocess against the integrated base tree
+  ``b226ac3032f6faaff5b5180b06854c30dabd19d8`` (``RELOCDEPR_BASE_REPO``).
+- The R01 constructor expectations follow the new contract; the zero-warning
+  (W-2) results recorded for R01..R10 on tree ``b226ac30`` remain historical.
 """
 
 from __future__ import annotations
@@ -53,6 +61,7 @@ from TINTOlib.tinto import TINTO
 import TINTOlib.utils.constants as constants
 from TINTOlib.utils.relocate import (
     _DEFAULT_ALGORITHM_OPT,
+    normalize_param_relocate_and_opt,
     solve_tinto_e2_relocation,
 )
 
@@ -331,6 +340,55 @@ class _InjectInfTransformer:
         return arr
 
 
+_DEPR_HEAD = (
+    "boolean 'relocate' and the 'algorithm_opt' parameter are deprecated as of "
+    "TINTOlib 1.4.2 and kept only for temporary compatibility. "
+    "The canonical API is relocate=None, 'lsa' or 'greedy'. "
+)
+_DEPR_GUIDANCE = {
+    "use_lsa": "Use relocate='lsa' and omit algorithm_opt.",
+    "use_greedy": "Use relocate='greedy' and omit algorithm_opt.",
+    "keep_lsa": "Keep relocate='lsa' and remove algorithm_opt.",
+    "keep_greedy": "Keep relocate='greedy' and remove algorithm_opt.",
+    "use_none": "Use relocate=None (the default) and omit algorithm_opt.",
+    "independent": (
+        "The legacy independent initial-assignment optimizer (algorithm_opt='greedy' "
+        "without relocation) is retained for compatibility and has no universally "
+        "equivalent canonical replacement. Do not switch to relocate='greedy' just to "
+        "remove this warning: that enables additional relocation."
+    ),
+}
+
+# DI/FT valid constructor rows: (kwargs, effective _relocate, effective _algorithm_opt, guidance).
+# guidance None means a purely canonical call: no warning at all.
+_DI_FT_VALID_ROWS = (
+    ({}, None, "lsa", None),
+    ({"relocate": None}, None, "lsa", None),
+    ({"relocate": "lsa"}, "lsa", "lsa", None),
+    ({"relocate": "greedy"}, "greedy", "greedy", None),
+    ({"relocate": None, "algorithm_opt": "lsa"}, None, "lsa", "use_none"),
+    ({"relocate": None, "algorithm_opt": "greedy"}, None, "greedy", "independent"),
+    ({"relocate": False}, None, "lsa", "use_none"),
+    ({"relocate": False, "algorithm_opt": "lsa"}, None, "lsa", "use_none"),
+    ({"relocate": False, "algorithm_opt": "greedy"}, None, "greedy", "independent"),
+    ({"relocate": True}, "lsa", "lsa", "use_lsa"),
+    ({"relocate": True, "algorithm_opt": "lsa"}, "lsa", "lsa", "use_lsa"),
+    ({"relocate": True, "algorithm_opt": "greedy"}, "greedy", "greedy", "use_greedy"),
+    ({"relocate": "lsa", "algorithm_opt": "lsa"}, "lsa", "lsa", "keep_lsa"),
+    ({"relocate": "greedy", "algorithm_opt": "greedy"}, "greedy", "greedy", "keep_greedy"),
+)
+
+
+def _depr_expected_warnings(cls_name, guidance):
+    if guidance is None:
+        return []
+    return [(FutureWarning, f"{cls_name}: {_DEPR_HEAD}{_DEPR_GUIDANCE[guidance]}")]
+
+
+def _depr_seen(caught):
+    return [(w.category, str(w.message)) for w in caught]
+
+
 class TestTintoRelocate01(unittest.TestCase):
     """Core profile synthetic test suite for TINTO-RELOCATE-01 (groups R01..R09)."""
 
@@ -342,7 +400,7 @@ class TestTintoRelocate01(unittest.TestCase):
         self._tmp.cleanup()
 
     # ------------------------------------------------------------------
-    # R01: Exclusive canonical API, DI/FT 18-row transitional matrix, W-2 zero warnings, domain guards
+    # R01: Exclusive canonical API, DI/FT 18-row transitional matrix, migration warnings, domain guards
     # ------------------------------------------------------------------
     def test_r01_unified_api_matrix_types_sentinel_and_domain_guards(self):
         ev = _ParityEvidenceRecorder("RELOC-R01", self.root)
@@ -359,7 +417,7 @@ class TestTintoRelocate01(unittest.TestCase):
             self.assertIsNone(sig.parameters["relocate"].default)
             self.assertIs(sig.parameters["algorithm_opt"].default, _DEFAULT_ALGORITHM_OPT)
 
-        # 2. TINTO canonical values accepted cleanly with zero warnings (W-2)
+        # 2. TINTO canonical values accepted cleanly with zero warnings
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             t_none = TINTO()
@@ -407,32 +465,20 @@ class TestTintoRelocate01(unittest.TestCase):
         # Legacy relocate=None keeps t-SNE and submatrix=False constructible
         self.assertIsNone(TINTO(algorithm="t-SNE", submatrix=False, relocate=None).relocate)
 
-        # 4. Complete 18-row DI & Fotomics matrix (Rows 1-14 valid with zero W-2 warnings; Rows 15-18 rejected)
-        valid_rows = [
-            ({}, None, "lsa"),
-            ({"relocate": None}, None, "lsa"),
-            ({"relocate": "lsa"}, "lsa", "lsa"),
-            ({"relocate": "greedy"}, "greedy", "greedy"),
-            ({"relocate": None, "algorithm_opt": "lsa"}, None, "lsa"),
-            ({"relocate": None, "algorithm_opt": "greedy"}, None, "greedy"),
-            ({"relocate": False}, None, "lsa"),
-            ({"relocate": False, "algorithm_opt": "lsa"}, None, "lsa"),
-            ({"relocate": False, "algorithm_opt": "greedy"}, None, "greedy"),
-            ({"relocate": True}, "lsa", "lsa"),
-            ({"relocate": True, "algorithm_opt": "lsa"}, "lsa", "lsa"),
-            ({"relocate": True, "algorithm_opt": "greedy"}, "greedy", "greedy"),
-            ({"relocate": "lsa", "algorithm_opt": "lsa"}, "lsa", "lsa"),
-            ({"relocate": "greedy", "algorithm_opt": "greedy"}, "greedy", "greedy"),
-        ]
+        # 4. Complete 18-row DI & Fotomics matrix (Rows 1-14 valid: 4 canonical rows silent,
+        #    10 legacy rows with exactly one migration FutureWarning each; Rows 15-18 rejected)
+        migration_warnings = 0
         for cls in (DeepInsight, Fotomics):
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                for kw, exp_rel, exp_opt in valid_rows:
+            for kw, exp_rel, exp_opt, guidance in _DI_FT_VALID_ROWS:
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
                     inst = cls(image_dim=8, **kw)
-                    self.assertEqual(inst._relocate, exp_rel, f"{cls.__name__} {kw}")
-                    self.assertEqual(inst._algorithm_opt, exp_opt, f"{cls.__name__} {kw}")
-                    self.assertIsNot(inst._algorithm_opt, _DEFAULT_ALGORITHM_OPT)
-            self.assertEqual(len(caught), 0, f"W-2 violated: warnings emitted in {cls.__name__}: {caught}")
+                self.assertEqual(inst._relocate, exp_rel, f"{cls.__name__} {kw}")
+                self.assertEqual(inst._algorithm_opt, exp_opt, f"{cls.__name__} {kw}")
+                self.assertIsNot(inst._algorithm_opt, _DEFAULT_ALGORITHM_OPT)
+                expected = _depr_expected_warnings(cls.__name__, guidance)
+                self.assertEqual(_depr_seen(caught), expected, f"{cls.__name__} {kw}")
+                migration_warnings += len(expected)
 
             with self.assertRaises(ValueError):
                 cls(image_dim=8, relocate="lsa", algorithm_opt="greedy")
@@ -475,8 +521,8 @@ class TestTintoRelocate01(unittest.TestCase):
         ev.set_section("r01_summary", {
             "tinto_kwonly_relocate": True,
             "tinto_no_algorithm_opt": True,
-            "di_ft_valid_rows_checked": len(valid_rows),
-            "warnings_count": 0,
+            "di_ft_valid_rows_checked": len(_DI_FT_VALID_ROWS),
+            "warnings_count": migration_warnings,
             "fits_completed": 2,
             "fits_expected_error": 1,
         })
@@ -1730,6 +1776,541 @@ print(json.dumps({
         self.assertEqual(len(res.failures), 0, f"Targeted regression failures: {res.failures}")
         self.assertEqual(len(res.errors), 0, f"Targeted regression errors: {res.errors}")
         self.assertEqual(len(res.skipped), 0, f"Targeted regression skips: {res.skipped}")
+
+
+# ----------------------------------------------------------------------
+# RELOCATE-DEPRECATION-01: constructor / unfitted-persistence checks only
+# ----------------------------------------------------------------------
+_DEPR_BASE_MODULE_SHA256 = {
+    "TINTOlib/deepInsight.py": "e68a0228b6737133cfdc317c24f400d3cdc9367da769c1c105cd5e1ca38b9b4a",
+    "TINTOlib/fotomics.py": "7120d7751849e5d9ab3fd23cbfe7725f7414803b9cbfe454da567363a94209e0",
+    "TINTOlib/utils/relocate.py": "3029634b9c9510808cb310c35f5842611a5b781b0bab98f9bbd5c98690605d4a",
+    "TINTOlib/paramImageMethod.py": "ec041d46d6e475145aebc0a00092d394931e8b5e0a7717ca178111da3cee3cf4",
+}
+_DEPR_MARKER = "boolean 'relocate' and the 'algorithm_opt' parameter are deprecated"
+_DEPR_SUPERVISED_MESSAGE = "Problem type supervised will be deprecated. Instead use classification."
+
+# Historical positional slots (they differ between the two classes).
+_DEPR_SLOTS = {
+    "DeepInsight": (
+        "image_dim", "problem", "transformer", "verbose", "algorithm_rd", "assignment_method",
+        "relocate", "algorithm_opt", "group_method", "zoom", "format", "cmap", "random_seed",
+    ),
+    "Fotomics": (
+        "image_dim", "problem", "transformer", "verbose", "outliers", "min_percentile",
+        "max_percentile", "outliers_treatment", "assignment_method",
+        "relocate", "algorithm_opt", "group_method", "zoom", "format", "cmap", "random_seed",
+    ),
+}
+_DEPR_PREFIX = {
+    "DeepInsight": (8, "regression", "@default_transformer", False, "PCA", "bin"),
+    "Fotomics": (8, "regression", "@default_transformer", False, True, 10, 90, "zero", "bin_digitize"),
+}
+_DEPR_SUFFIX = ("avg", 2, "npy", "viridis", 7)
+# (values from the relocate slot on, effective _relocate, effective _algorithm_opt, guidance).
+# One value: the call stops at ``relocate``. Two values: the full positional list follows.
+_DEPR_POSITIONAL = (
+    ((False,), None, "lsa", "use_none"),
+    ((True,), "lsa", "lsa", "use_lsa"),
+    (("greedy",), "greedy", "greedy", None),
+    ((False, "lsa"), None, "lsa", "use_none"),
+    ((None, "lsa"), None, "lsa", "use_none"),
+    ((None, "greedy"), None, "greedy", "independent"),
+    ((True, "greedy"), "greedy", "greedy", "use_greedy"),
+    (("lsa", "lsa"), "lsa", "lsa", "keep_lsa"),
+)
+
+# (kwargs, exact exception type name). "@np_true"/"@np_false" decode to numpy booleans.
+_DEPR_NEGATIVE_COMMON = (
+    ({"relocate": "lsa", "algorithm_opt": "greedy"}, "ValueError"),
+    ({"relocate": "greedy", "algorithm_opt": "lsa"}, "ValueError"),
+    ({"relocate": 0}, "TypeError"),
+    ({"relocate": 1, "algorithm_opt": "lsa"}, "TypeError"),
+    ({"relocate": "@np_true"}, "TypeError"),
+    ({"relocate": "@np_false", "algorithm_opt": "greedy"}, "TypeError"),
+    ({"relocate": "LSA"}, "ValueError"),
+    ({"relocate": True, "algorithm_opt": None}, "ValueError"),
+    ({"relocate": True, "algorithm_opt": "bad"}, "ValueError"),
+    ({"algorithm_opt": True}, "ValueError"),
+    # Failures raised after the selectors have been accepted.
+    ({"relocate": True, "assignment_method": "bad"}, "ValueError"),
+    ({"relocate": True, "assignment_method": "relevance_assigner"}, "ValueError"),
+    ({"relocate": True, "group_method": "bad"}, "ValueError"),
+    ({"relocate": True, "problem": "bad"}, "ValueError"),
+    ({"relocate": True, "format": "jpg"}, "ValueError"),
+    ({"relocate": True, "cmap": "not_a_cmap"}, "Exception"),
+    ({"relocate": True, "png_range": [0, 1]}, "ValueError"),
+    ({"relocate": False, "algorithm_opt": "lsa", "verbose": "yes"}, "TypeError"),
+)
+_DEPR_NEGATIVE_ONLY = {
+    "DeepInsight": (
+        ({"relocate": True, "algorithm_rd": "t-SNE"}, "TypeError"),
+        ({"relocate": True, "algorithm_rd": "KPCA"}, "TypeError"),
+        ({"algorithm_opt": "lsa", "algorithm_rd": "KPCA", "group_method": "rev"}, "TypeError"),
+        ({"relocate": True, "algorithm_rd": "bad"}, "TypeError"),
+    ),
+    "Fotomics": (
+        ({"relocate": True, "outliers_treatment": "bad"}, "ValueError"),
+        ({"relocate": None, "algorithm_opt": "greedy", "outliers_treatment": "bad"}, "ValueError"),
+    ),
+}
+
+# Executed verbatim by this module and by the isolated base subprocess.
+_DEPR_ORACLE_SRC = r'''
+import sys
+import warnings
+
+import numpy as np
+
+
+def decode(value, class_name):
+    if isinstance(value, str) and value == "@np_true":
+        return np.bool_(True)
+    if isinstance(value, str) and value == "@np_false":
+        return np.bool_(False)
+    if isinstance(value, str) and value == "@default_transformer":
+        module = {"DeepInsight": "TINTOlib.deepInsight", "Fotomics": "TINTOlib.fotomics"}[class_name]
+        return sys.modules[module]._DEFAULT_TRANSFORMER
+    return value
+
+
+def describe(value):
+    """Type-preserving, identity-free description of a constructor state value."""
+    if value is None or type(value) in (bool, int, float, str):
+        return [type(value).__name__, repr(value)]
+    if type(value) in (tuple, list):
+        return [type(value).__name__, [describe(item) for item in value]]
+    if type(value) is dict:
+        return ["dict", {str(k): describe(value[k]) for k in sorted(value, key=str)}]
+    return [
+        "object",
+        type(value).__module__ + "." + type(value).__qualname__,
+        describe(dict(vars(value))),
+    ]
+
+
+def run_case(case, classes):
+    name = case["cls"]
+    args = [decode(v, name) for v in case.get("args", [])]
+    kwargs = {k: decode(v, name) for k, v in case.get("kwargs", {}).items()}
+    instance = error = None
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            instance = classes[name](*args, **kwargs)
+        except Exception as exc:
+            error = exc
+    out = {"warnings": [[w.category.__name__, str(w.message)] for w in caught]}
+    if error is None:
+        out.update(ok=True, state=describe(dict(vars(instance))))
+    else:
+        out.update(ok=False, exc_type=type(error).__name__, exc_msg=str(error))
+    return out
+
+
+def guard_targets():
+    """(owner, attribute, category) of every fit / transform / raster / solver entry point."""
+    from sklearn.decomposition import PCA
+    from sklearn.preprocessing import MinMaxScaler
+
+    import TINTOlib.utils.assigner as assigner_module
+    import TINTOlib.utils.relocate as relocate_module
+    from TINTOlib.abstractImageMethod import AbstractImageMethod
+    from TINTOlib.deepInsight import DeepInsight
+    from TINTOlib.mappingMethod import MappingMethod
+    from TINTOlib.paramImageMethod import ParamImageMethod
+    from TINTOlib.utils.LogScaler import LogScaler
+
+    targets = [
+        (AbstractImageMethod, "fit", "fit"),
+        (AbstractImageMethod, "fit_transform", "fit_transform"),
+        (AbstractImageMethod, "transform", "transform"),
+        (DeepInsight, "_fitAlg", "fit"),
+        (ParamImageMethod, "_fitAlg", "fit"),
+        (ParamImageMethod, "_mapping_features", "fit"),
+        (ParamImageMethod, "_transformAlg", "transform"),
+        (ParamImageMethod, "_create_images", "raster"),
+        (MappingMethod, "_img_to_file", "raster"),
+        (assigner_module.AssignerFactory, "get_assigner", "solver"),
+        (assigner_module, "linear_sum_assignment", "solver"),
+        (relocate_module, "linear_sum_assignment", "solver"),
+    ]
+    for owner in (MinMaxScaler, LogScaler, PCA):
+        for attribute in ("fit", "fit_transform", "transform"):
+            targets.append((owner, attribute, attribute))
+    return targets
+
+
+def blocked(counters, category):
+    def _blocked(*args, **kwargs):
+        counters[category] += 1
+        raise AssertionError("RELOC-DEPR forbidden call: " + category)
+
+    return _blocked
+'''
+
+_DEPR_BASE_MAIN = r'''
+import hashlib
+import json
+from pathlib import Path
+
+payload = json.loads(sys.stdin.read())
+base = Path(payload["base"]).resolve(strict=True)
+sys.path.insert(0, str(base))
+import TINTOlib.utils.image_io  # lazily imported by constructors; load before recording
+from TINTOlib.deepInsight import DeepInsight
+from TINTOlib.fotomics import Fotomics
+
+counters = {k: 0 for k in ("fit", "fit_transform", "transform", "raster", "solver")}
+for owner, attribute, category in guard_targets():
+    setattr(owner, attribute, blocked(counters, category))
+classes = {"DeepInsight": DeepInsight, "Fotomics": Fotomics}
+results = [run_case(case, classes) for case in payload["cases"]]
+modules = {}
+for name, module in sorted(sys.modules.items()):
+    if (name == "TINTOlib" or name.startswith("TINTOlib.")) and getattr(module, "__file__", None):
+        path = Path(module.__file__).resolve(strict=True)
+        modules[path.relative_to(base).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+print(json.dumps({
+    "results": results,
+    "forbidden_calls": counters,
+    "optional_backends_loaded": [m for m in ("asymmetric_greedy_search", "numba") if m in sys.modules],
+    "_base_provenance": {"base_repo": str(base), "modules": modules},
+}))
+'''
+
+_DEPR_ORACLE = {}
+exec(compile(_DEPR_ORACLE_SRC, "<reloc_depr_oracle>", "exec"), _DEPR_ORACLE)
+
+
+def _depr_is_migration(message):
+    return _DEPR_MARKER in str(message)
+
+
+def _depr_differential_cases():
+    """The 90 finite cases shared with the base oracle, with their expected guidance."""
+    cases = []
+    for name in ("DeepInsight", "Fotomics"):
+        for kwargs, _rel, _opt, guidance in _DI_FT_VALID_ROWS:
+            cases.append(({"cls": name, "kwargs": dict(kwargs, image_dim=8)}, guidance, None))
+        for tail, _rel, _opt, guidance in _DEPR_POSITIONAL:
+            args = list(_DEPR_PREFIX[name]) + list(tail)
+            if len(tail) == 2:
+                args += list(_DEPR_SUFFIX)
+            cases.append(({"cls": name, "args": args}, guidance, None))
+        for relocate in (None, False):
+            kwargs = {
+                "image_dim": 8,
+                "assignment_method": "pixel_centroids_assigner",
+                "relocate": relocate,
+                "algorithm_opt": "greedy",
+            }
+            cases.append(({"cls": name, "kwargs": kwargs}, "independent", None))
+        for kwargs, exc_name in _DEPR_NEGATIVE_COMMON + _DEPR_NEGATIVE_ONLY[name]:
+            cases.append(({"cls": name, "kwargs": dict(kwargs, image_dim=8)}, None, exc_name))
+    return cases
+
+
+class TestRelocateDeprecation01(unittest.TestCase):
+    """Constructor and unfitted-persistence checks of the DI/FT migration FutureWarning."""
+
+    CLASSES = {"DeepInsight": DeepInsight, "Fotomics": Fotomics}
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="tintolib_relocdepr01_")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.census = {
+            "valid_constructions": 0,
+            "expected_errors": 0,
+            "migration_warnings": 0,
+            "other_warnings": 0,
+            "escalated_warnings": 0,
+            "normalizer_calls": 0,
+            "saves": 0,
+            "loads": 0,
+            "base_valid": 0,
+            "base_errors": 0,
+        }
+        self.forbidden = {k: 0 for k in ("fit", "fit_transform", "transform", "raster", "solver")}
+        for owner, attribute, category in _DEPR_ORACLE["guard_targets"]():
+            patcher = patch.object(owner, attribute, _DEPR_ORACLE["blocked"](self.forbidden, category))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    # -- helpers -------------------------------------------------------
+    def _construct(self, cls, *args, **kwargs):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            instance = cls(*args, **kwargs)
+        migration = [w for w in caught if _depr_is_migration(w.message)]
+        others = [w for w in caught if not _depr_is_migration(w.message)]
+        self.census["valid_constructions"] += 1
+        self.census["migration_warnings"] += len(migration)
+        self.census["other_warnings"] += len(others)
+        return instance, migration, others
+
+    def _assert_state(self, instance, relocate, algorithm_opt, label):
+        self.assertEqual(instance._relocate, relocate, label)
+        self.assertIs(type(instance._relocate), type(relocate), label)
+        self.assertEqual(instance._algorithm_opt, algorithm_opt, label)
+        self.assertIs(type(instance._algorithm_opt), str, label)
+        for value in vars(instance).values():
+            self.assertIsNot(value, _DEFAULT_ALGORITHM_OPT, label)
+
+    def _finish(self, case_label, extra=None):
+        self.assertEqual(self.forbidden, {k: 0 for k in self.forbidden})
+        self.assertNotIn("asymmetric_greedy_search", sys.modules)
+        self.assertNotIn("numba", sys.modules)
+        payload = {
+            "schema": "TINTO_RELOCATE_DEPRECATION_01_EVIDENCE_V1",
+            "case_label": case_label,
+            "census": dict(self.census),
+            "forbidden_calls": dict(self.forbidden),
+            "sections": extra or {},
+            "discrepancies": [],
+        }
+        env_out = os.environ.get("RELOCDEPR_EVIDENCE_OUT", "").strip()
+        out = Path(env_out) if env_out else self.root / f"{case_label}_evidence.json"
+        tmp = out.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, out)
+
+    # -- RELOC-DEPR-R01 ------------------------------------------------
+    def test_depr_r01_keyword_matrix_messages_and_separation(self):
+        for name, cls in self.CLASSES.items():
+            canonical_keys = None
+            for kwargs, relocate, algorithm_opt, guidance in _DI_FT_VALID_ROWS:
+                label = f"{name} {kwargs}"
+                instance, migration, others = self._construct(cls, image_dim=8, **kwargs)
+                self._assert_state(instance, relocate, algorithm_opt, label)
+                self.assertEqual(_depr_seen(migration), _depr_expected_warnings(name, guidance), label)
+                self.assertEqual(_depr_seen(others), [], label)
+                if canonical_keys is None:
+                    canonical_keys = set(vars(instance))
+                self.assertEqual(set(vars(instance)), canonical_keys, label)
+
+            # A pre-existing, unrelated FutureWarning is neither suppressed nor merged.
+            for kwargs, guidance in (({"relocate": True}, "use_lsa"), ({}, None)):
+                _, migration, others = self._construct(cls, image_dim=8, problem="supervised", **kwargs)
+                self.assertEqual(_depr_seen(migration), _depr_expected_warnings(name, guidance))
+                self.assertEqual(_depr_seen(others), [(FutureWarning, _DEPR_SUPERVISED_MESSAGE)])
+
+        for kwargs in (
+            {},
+            {"relocate": None},
+            {"pixels": 10, "blur": False, "relocate": "lsa"},
+            {"pixels": 10, "blur": False, "relocate": "greedy"},
+        ):
+            _, migration, others = self._construct(TINTO, **kwargs)
+            self.assertEqual((migration, others), ([], []), f"TINTO {kwargs}")
+        self._finish("RELOC-DEPR-R01")
+
+    # -- RELOC-DEPR-R02 ------------------------------------------------
+    def test_depr_r02_positional_independent_stacklevel_and_error_filter(self):
+        for name, cls in self.CLASSES.items():
+            slots = _DEPR_SLOTS[name]
+            self.assertEqual(tuple(inspect.signature(cls.__init__).parameters)[1 : 1 + len(slots)], slots)
+            for tail, relocate, algorithm_opt, guidance in _DEPR_POSITIONAL:
+                raw = list(_DEPR_PREFIX[name]) + list(tail)
+                if len(tail) == 2:
+                    raw += list(_DEPR_SUFFIX)
+                args = [_DEPR_ORACLE["decode"](v, name) for v in raw]
+                label = f"{name} positional {tail}"
+                by_position, warned_p, others_p = self._construct(cls, *args)
+                by_keyword, warned_k, others_k = self._construct(cls, **dict(zip(slots, args)))
+                for instance, migration in ((by_position, warned_p), (by_keyword, warned_k)):
+                    self._assert_state(instance, relocate, algorithm_opt, label)
+                    self.assertEqual(_depr_seen(migration), _depr_expected_warnings(name, guidance), label)
+                self.assertEqual((others_p, others_k), ([], []), label)
+                self.assertEqual(
+                    _DEPR_ORACLE["describe"](dict(vars(by_position))),
+                    _DEPR_ORACLE["describe"](dict(vars(by_keyword))),
+                    label,
+                )
+
+            for relocate in (None, False):
+                instance, migration, others = self._construct(
+                    cls,
+                    image_dim=8,
+                    assignment_method=constants.pixel_centroids_assigner,
+                    relocate=relocate,
+                    algorithm_opt="greedy",
+                )
+                self._assert_state(instance, None, "greedy", f"{name} independent {relocate}")
+                self.assertEqual(_depr_seen(migration), _depr_expected_warnings(name, "independent"))
+                self.assertEqual(others, [])
+                self.assertNotIn("Use relocate=", str(migration[0].message))
+                self.assertNotIn("Keep relocate=", str(migration[0].message))
+
+        # stacklevel=2: the warning is attributed to the caller's line, not to the package.
+        here = inspect.currentframe().f_code.co_filename
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            di_line = inspect.currentframe().f_lineno + 1
+            DeepInsight(image_dim=8, relocate=True)
+            ft_line = inspect.currentframe().f_lineno + 1
+            Fotomics(image_dim=8, relocate=True)
+        self.assertEqual([(w.filename, w.lineno) for w in caught], [(here, di_line), (here, ft_line)])
+        self.census["valid_constructions"] += 2
+        self.census["migration_warnings"] += len(caught)
+
+        filters_before = list(warnings.filters)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            for name, cls in self.CLASSES.items():
+                with self.assertRaises(FutureWarning) as raised:
+                    cls(image_dim=8, relocate=True)
+                self.assertTrue(_depr_is_migration(raised.exception))
+                self.census["expected_errors"] += 1
+                self.census["escalated_warnings"] += 1
+                self.assertEqual(cls(image_dim=8, relocate="lsa")._relocate, "lsa")
+                self.census["valid_constructions"] += 1
+        self.assertEqual(list(warnings.filters), filters_before)
+        self._finish("RELOC-DEPR-R02")
+
+    # -- RELOC-DEPR-R03 ------------------------------------------------
+    def test_depr_r03_invalid_calls_fail_without_migration_warning(self):
+        exception_types = {"ValueError": ValueError, "TypeError": TypeError, "Exception": Exception}
+        negatives = []
+        for name, cls in self.CLASSES.items():
+            for kwargs, exc_name in _DEPR_NEGATIVE_COMMON + _DEPR_NEGATIVE_ONLY[name]:
+                decoded = {k: _DEPR_ORACLE["decode"](v, name) for k, v in kwargs.items()}
+                negatives.append((cls, dict(decoded, image_dim=8), exception_types[exc_name]))
+        for bad in (True, False, np.bool_(True)):
+            negatives.append((TINTO, {"relocate": bad}, TypeError))
+
+        for cls, kwargs, expected_type in negatives:
+            label = f"{cls.__name__} {kwargs}"
+            error = None
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                try:
+                    cls(**kwargs)
+                except Exception as exc:
+                    error = exc
+            self.assertIs(type(error), expected_type, f"{label}: {error!r}")
+            self.assertEqual(_depr_seen(caught), [], label)
+            self.census["expected_errors"] += 1
+        self._finish("RELOC-DEPR-R03")
+
+    # -- RELOC-DEPR-R04 ------------------------------------------------
+    def test_depr_r04_normalizer_and_unfitted_persistence_are_silent(self):
+        for args, expected in (
+            ((True,), ("lsa", "lsa")),
+            ((False,), (None, "lsa")),
+            ((True, "greedy"), ("greedy", "greedy")),
+            ((None, "greedy"), (None, "greedy")),
+            ((None, "lsa"), (None, "lsa")),
+            (("lsa", "lsa"), ("lsa", "lsa")),
+        ):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                self.assertEqual(normalize_param_relocate_and_opt(*args), expected)
+            self.assertEqual(caught, [])
+            self.census["normalizer_calls"] += 1
+
+        absent = object()
+        legacy_states = (
+            (True, "lsa", "lsa", "lsa"),
+            (False, "greedy", None, "greedy"),
+            (True, absent, "lsa", "lsa"),
+            (None, "greedy", None, "greedy"),
+        )
+        describe = _DEPR_ORACLE["describe"]
+        for name, cls in self.CLASSES.items():
+            donor, _, _ = self._construct(cls, image_dim=8, relocate="greedy")
+            canonical_keys = set(vars(donor))
+
+            # Genuine unfitted state of a legacy construction: save, then load.
+            legacy, migration, _ = self._construct(cls, image_dim=8, relocate=False, algorithm_opt="greedy")
+            self.assertEqual(_depr_seen(migration), _depr_expected_warnings(name, "independent"))
+            path = self.root / f"{name}_legacy_ctor.pkl"
+            receiver, _, _ = self._construct(cls, image_dim=8)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                legacy.saveHyperparameters(str(path))
+                receiver.loadHyperparameters(str(path))
+            self.assertEqual(caught, [], name)
+            self.census["saves"] += 1
+            self.census["loads"] += 1
+            self.assertEqual(describe(dict(vars(receiver))), describe(dict(vars(legacy))), name)
+            self.assertEqual(set(vars(receiver)), canonical_keys, name)
+
+            # Legacy-shaped states: a genuine unfitted state in which ONLY the two
+            # selector fields are rewritten. No fitted result is fabricated.
+            donor_path = self.root / f"{name}_donor.pkl"
+            donor.saveHyperparameters(str(donor_path))
+            self.census["saves"] += 1
+            with donor_path.open("rb") as f:
+                state = pickle.load(f)
+            for index, (raw_relocate, raw_opt, relocate, algorithm_opt) in enumerate(legacy_states):
+                label = f"{name} legacy state {index}"
+                variables = dict(state, _relocate=raw_relocate)
+                if raw_opt is absent:
+                    del variables["_algorithm_opt"]
+                else:
+                    variables["_algorithm_opt"] = raw_opt
+                path = self.root / f"{name}_legacy_state_{index}.pkl"
+                with path.open("wb") as f:
+                    pickle.dump(variables, f)
+                receiver, _, _ = self._construct(cls, image_dim=8)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    receiver.loadHyperparameters(str(path))
+                self.assertEqual(caught, [], label)
+                self.census["loads"] += 1
+                self._assert_state(receiver, relocate, algorithm_opt, label)
+                self.assertIs(receiver._fitted, False, label)
+                self.assertEqual(set(vars(receiver)), canonical_keys, label)
+        self._finish("RELOC-DEPR-R04")
+
+    # -- RELOC-DEPR-R05 ------------------------------------------------
+    def test_depr_r05_constructor_differential_vs_base_b226ac30(self):
+        base_env = os.environ.get("RELOCDEPR_BASE_REPO", "").strip()
+        self.assertTrue(base_env, "RELOCDEPR_BASE_REPO is required")
+        cases = _depr_differential_cases()
+        self.assertEqual(len(cases), 90)
+
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", _DEPR_ORACLE_SRC + _DEPR_BASE_MAIN],
+            input=json.dumps({"base": base_env, "cases": [c for c, _, _ in cases]}),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Base oracle failed:\n{proc.stdout}\n{proc.stderr}")
+        base = json.loads(proc.stdout.strip().splitlines()[-1])
+        modules = base["_base_provenance"]["modules"]
+        for relative, expected_sha in _DEPR_BASE_MODULE_SHA256.items():
+            self.assertEqual(modules.get(relative), expected_sha, relative)
+        self.assertEqual(base["forbidden_calls"], {k: 0 for k in self.forbidden})
+        self.assertEqual(base["optional_backends_loaded"], [])
+        self.assertEqual(len(base["results"]), len(cases))
+
+        for (case, guidance, exc_name), expected in zip(cases, base["results"]):
+            label = json.dumps(case, sort_keys=True)
+            actual = _DEPR_ORACLE["run_case"](case, self.CLASSES)
+            migration = [w for w in actual["warnings"] if _depr_is_migration(w[1])]
+            actual["warnings"] = [w for w in actual["warnings"] if not _depr_is_migration(w[1])]
+            self.assertEqual(actual, expected, label)
+            self.assertEqual(
+                migration,
+                [[c.__name__, m] for c, m in _depr_expected_warnings(case["cls"], guidance)],
+                label,
+            )
+            self.census["migration_warnings"] += len(migration)
+            self.census["other_warnings"] += len(actual["warnings"])
+            if exc_name is None:
+                self.assertTrue(actual["ok"], label)
+                self.census["valid_constructions"] += 1
+                self.census["base_valid"] += 1
+            else:
+                self.assertFalse(actual["ok"], label)
+                self.assertEqual(actual["exc_type"], exc_name, label)
+                self.census["expected_errors"] += 1
+                self.census["base_errors"] += 1
+        self._finish("RELOC-DEPR-R05", {"base_provenance": base["_base_provenance"]})
 
 
 if __name__ == "__main__":

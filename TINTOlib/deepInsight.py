@@ -1,3 +1,4 @@
+import warnings
 from typing import Literal, Optional, Tuple
 import numpy as np
 from sklearn.decomposition import PCA, KernelPCA
@@ -8,6 +9,7 @@ from sklearn.preprocessing import MinMaxScaler
 import TINTOlib.utils.constants as constants
 from TINTOlib.utils.relocate import (
     _DEFAULT_ALGORITHM_OPT,
+    _param_relocate_migration_message,
     normalize_param_relocate_and_opt,
 )
 
@@ -48,11 +50,15 @@ class DeepInsight(ParamImageMethod):
     relocate : {'lsa', 'greedy'} or None, optional
         Canonical feature-to-pixel relocation selector. ``None`` (default)
         disables additional relocation (using internal ``'lsa'`` when the
-        initial assigner optimizes). Legacy boolean values are accepted
-        exclusively via the transitional compatibility layer.
+        initial assigner optimizes). Boolean values are deprecated since 1.4.2:
+        still accepted for temporary compatibility, with a ``FutureWarning``.
     algorithm_opt : str, optional
-        Transitional legacy parameter preserved for backward compatibility with
-        historical calls (not part of the new canonical API).
+        Deprecated since 1.4.2 (passing it emits a ``FutureWarning``); preserved
+        for historical calls and not part of the canonical API.
+        ``algorithm_opt='greedy'`` with ``relocate=None/False`` keeps the
+        independent initial-assignment optimizer, which has no universally
+        equivalent canonical replacement: ``relocate='greedy'`` additionally
+        enables relocation.
     group_method : str, optional
         Using to apply different techniques to calculate pixels values that share multiples features. Default is 'avg'.
     zoom : int, optional
@@ -130,6 +136,13 @@ class DeepInsight(ParamImageMethod):
         )
 
         self.__algorithm_rd = algorithm_rd
+
+        # Last step, so that invalid calls fail without a migration warning.
+        message = _param_relocate_migration_message(
+            "DeepInsight", relocate, algorithm_opt, relocate_mode, effective_opt
+        )
+        if message is not None:
+            warnings.warn(message, FutureWarning, stacklevel=2)
 
     def _fitAlg(self, x, y):
         relocate_mode, effective_opt = normalize_param_relocate_and_opt(

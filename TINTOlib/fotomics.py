@@ -1,3 +1,4 @@
+import warnings
 from typing import Literal, Optional, Tuple
 import numpy as np
 from TINTOlib.abstractImageMethod import AbstractImageMethod
@@ -5,7 +6,10 @@ from TINTOlib.utils.LogScaler import LogScaler
 from TINTOlib.utils.geometry import get_minimum_rectangle
 from TINTOlib.paramImageMethod import ParamImageMethod
 import TINTOlib.utils.constants as constants
-from TINTOlib.utils.relocate import _DEFAULT_ALGORITHM_OPT
+from TINTOlib.utils.relocate import (
+    _DEFAULT_ALGORITHM_OPT,
+    _param_relocate_migration_message,
+)
 
 ###########################################################
 ################    Fotomics    ##############################
@@ -52,11 +56,15 @@ class Fotomics(ParamImageMethod):
     relocate : {'lsa', 'greedy'} or None, optional
         Canonical feature-to-pixel relocation selector. ``None`` (default)
         disables additional relocation (using internal ``'lsa'`` when the
-        initial assigner optimizes). Legacy boolean values are accepted
-        exclusively via the transitional compatibility layer.
+        initial assigner optimizes). Boolean values are deprecated since 1.4.2:
+        still accepted for temporary compatibility, with a ``FutureWarning``.
     algorithm_opt : str, optional
-        Transitional legacy parameter preserved for backward compatibility with
-        historical calls (not part of the new canonical API).
+        Deprecated since 1.4.2 (passing it emits a ``FutureWarning``); preserved
+        for historical calls and not part of the canonical API.
+        ``algorithm_opt='greedy'`` with ``relocate=None/False`` keeps the
+        independent initial-assignment optimizer, which has no universally
+        equivalent canonical replacement: ``relocate='greedy'`` additionally
+        enables relocation.
     group_method : str, optional
         Using to apply different techniques to calculate pixels values that share multiples features. Default is 'avg'.
     zoom : int, optional
@@ -129,6 +137,13 @@ class Fotomics(ParamImageMethod):
             raise ValueError(f"Type of outliers treatment must be in {outliers_treatment_allowed}")
         else:
             self.__outliers_treatment = outliers_treatment
+
+        # Last step, so that invalid calls fail without a migration warning.
+        message = _param_relocate_migration_message(
+            "Fotomics", relocate, algorithm_opt, self._relocate, self._algorithm_opt
+        )
+        if message is not None:
+            warnings.warn(message, FutureWarning, stacklevel=2)
 
     def __fourier_transform(self,X):
         """

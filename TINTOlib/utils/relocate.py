@@ -12,8 +12,10 @@ Design guarantees (TINTO-RELOCATE-01 / R2):
 - ``DeepInsight`` / ``Fotomics`` / ``ParamImageMethod`` support a transitional
   compatibility layer for legacy boolean ``relocate`` and legacy ``algorithm_opt``
   (including independent ``algorithm_opt="greedy"`` with ``relocate=None/False``)
-  without emitting warnings during v1.4.2 (policy W-2) and without persisting
-  internal sentinels.
+  without persisting internal sentinels. Since v1.4.2 these legacy arguments are
+  deprecated: the ``DeepInsight`` and ``Fotomics`` constructors emit one
+  ``FutureWarning``. Normalization, ``fit``, ``transform`` and
+  ``loadHyperparameters`` emit no migration warning.
 - Native TINTO relocation reproduces the authenticated E2 global quadratic
   Euclidean LSAP operator (``TintoPcaRelocator``) verbatim on preprocessed TRAIN
   features with strict capacity, finiteness, and injectivity validation.
@@ -108,7 +110,7 @@ def normalize_param_relocate_and_opt(
     Preserves historical ``ValueError`` for invalid explicit ``algorithm_opt``
     (including ``algorithm_opt=None``), strictly rejects ``int`` (``0``/``1``)
     and ``np.bool_`` for ``relocate``, and rejects explicit string conflicts.
-    Emits zero warnings (v1.4.2 policy W-2).
+    Emits no warnings: it is shared by constructors, ``fit``, mapping and load.
     """
     if algorithm_opt is _DEFAULT_ALGORITHM_OPT:
         explicit_opt: Optional[str] = None
@@ -155,6 +157,44 @@ def normalize_param_relocate_and_opt(
     raise TypeError(
         f"{context}: relocate must be None, 'lsa', or 'greedy' "
         f"(got {type(relocate).__name__})."
+    )
+
+
+def _param_relocate_migration_message(
+    class_name: str,
+    raw_relocate: Any,
+    raw_algorithm_opt: Any,
+    relocate_mode: Optional[str],
+    effective_opt: str,
+) -> Optional[str]:
+    """Build the DeepInsight / Fotomics migration message, or ``None`` if not needed.
+
+    ``raw_relocate`` and ``raw_algorithm_opt`` are the caller's arguments before
+    normalization; ``relocate_mode`` and ``effective_opt`` are the values already
+    validated by :func:`normalize_param_relocate_and_opt`. Pure function: the
+    calling constructor emits the warning so that it points at the user's call.
+    """
+    legacy_bool = type(raw_relocate) is bool
+    if not legacy_bool and raw_algorithm_opt is _DEFAULT_ALGORITHM_OPT:
+        return None
+
+    head = (
+        f"{class_name}: boolean 'relocate' and the 'algorithm_opt' parameter are "
+        "deprecated as of TINTOlib 1.4.2 and kept only for temporary compatibility. "
+        "The canonical API is relocate=None, 'lsa' or 'greedy'. "
+    )
+    if relocate_mode is not None:
+        if legacy_bool:
+            return head + f"Use relocate='{relocate_mode}' and omit algorithm_opt."
+        return head + f"Keep relocate='{relocate_mode}' and remove algorithm_opt."
+    if effective_opt == constants.linear_sum_assigner:
+        return head + "Use relocate=None (the default) and omit algorithm_opt."
+    return head + (
+        "The legacy independent initial-assignment optimizer "
+        f"(algorithm_opt='{effective_opt}' without relocation) is retained for "
+        "compatibility and has no universally equivalent canonical replacement. "
+        f"Do not switch to relocate='{effective_opt}' just to remove this warning: "
+        "that enables additional relocation."
     )
 
 
