@@ -350,6 +350,10 @@ try:
                         entry["npy_shape"] = list(arr.shape)
                         entry["npy_dtype"] = str(arr.dtype)
                         entry["npy_values_sha256"] = hashlib.sha256(arr.tobytes()).hexdigest()
+                    if slug == "fotomics_avg" and p.suffix in (".png", ".npy"):
+                        # Same array as above, with dtype and shape in the digest (DIFT-C16 format).
+                        head = f"{arr.dtype}|{arr.shape}|".encode("ascii")
+                        entry["content_sha256"] = hashlib.sha256(head + np.ascontiguousarray(arr).tobytes()).hexdigest()
                     rec[rel] = entry
             payload["cases"][slug] = rec
             payload["specs_completed"] += 1
@@ -366,6 +370,158 @@ finally:
         payload["status"] = "INTERRUPTED"
     flush_manifest(payload)
 '''
+
+
+# DI-FT-RELOCATE-FIX-01 (Option B): fotomics_avg is the only COORD-T12 spec whose layout changed.
+# For the nine files that encode the layout the reference is the DIFT-C16 evidence instead of BASE
+# ("content_sha256" covers dtype|shape|bytes). BASE itself must still match the historical COORD-T12
+# records, whose "*_values/pixels_sha256" digests cover the bytes alone and are not interchangeable.
+_T12_OPTION_B_SPEC = "fotomics_avg"
+_T12_OPTION_B_ORACLE = {
+    "amendment": "DI-FT-RELOCATE-FIX-01 Option B",
+    "authority": "DIFT-C16_evidence.json",
+    "authority_sha256": "4e049228099169872a6f3c0deab9829f27aa5ee5e8f6fb7644d3b837a426365c",
+    "authority_run_id": "TINTO_DI_FT_RELOCATE_FIX_01_GO_20261208_01",
+    "historical_base_reference": "COORD-T12_parity_evidence.json",
+    "historical_base_reference_sha256": "3a800dbfb0c218957a6e0950406ef42a8984e471583bed780897ad88ba3bec93",
+}
+_T12_OPTION_B_FIXTURE_SHA256 = {
+    "synth_mapping_train_6x6.csv": "def0a4d1660f252dcd47dc004d71ee39ae6388edfbbe3c6f319dea4c14d33473",
+    "synth_mapping_probe_4x6.csv": "5de66b5f3a5654b7917aef1138d3c38e1671b11ef9cde7fb515f2e94f9dac08e",
+}
+_T12_OPTION_B_PROFILE = {
+    "python": "3.14.10",
+    "system": "Darwin",
+    "machine": "arm64",
+    "numpy": "2.5.5",
+    "pandas": "2.3.3",
+    "scipy": "1.18.1",
+    "scikit-learn": "1.9.1",
+    "matplotlib": "3.11.2",
+    "pillow": "12.3.0",
+}
+_T12_OPTION_B_EXPECTED = {
+    "features_positions.csv": {"sha256": "ce4244546c65bcef9ff047e9455d988829fe98017294a460a1f1fc58b176f3bb"},
+    "npy/images/000000.npy": {
+        "npy_shape": [3, 3],
+        "npy_dtype": "float64",
+        "content_sha256": "141292d1690b0af7b90f1133327f71639229b15f7ab2f83435048c8db9240db3",
+        "sha256": "065cd136e224e9f9eb5c01e000ea8e7179f6d94c4730e6669e5433f7d7d7be8e",
+    },
+    "npy/images/000001.npy": {
+        "npy_shape": [3, 3],
+        "npy_dtype": "float64",
+        "content_sha256": "e77d509cfc360046e0b205a2ac96eec866b3d52de025fa957244c84a9d58e5aa",
+        "sha256": "80886e121f4ec5c6f334f91b769cc6d4be0ae66f80a5ce29c7fa4fc24ad7b80c",
+    },
+    "npy/images/000002.npy": {
+        "npy_shape": [3, 3],
+        "npy_dtype": "float64",
+        "content_sha256": "4b1ffe0ebce0787ccec970846bb3548139519c427ae0d06f01584bec39b0c0e6",
+        "sha256": "c01ccb782d4484fc95df5d300e36acd5eb2af97f0b7151ad2371615be06eb436",
+    },
+    "npy/images/000003.npy": {
+        "npy_shape": [3, 3],
+        "npy_dtype": "float64",
+        "content_sha256": "8f90f0b3b54642f99409b3be9805680678f93d070fc38c0d386166b53f1ed01f",
+        "sha256": "9a042a090576a5746c9da10085678c859ecaa1b7240cc42224d1af3c1a61e8bb",
+    },
+    "png/images/000000.png": {
+        "png_shape": [3, 3, 4],
+        "png_dtype": "uint8",
+        "content_sha256": "f48813c89331b34d283f9581da07bda0cf3dc597310829d55e1de1e70d5059d3",
+    },
+    "png/images/000001.png": {
+        "png_shape": [3, 3, 4],
+        "png_dtype": "uint8",
+        "content_sha256": "08f3f33030b5e110965fe6ed0d0f9112b64cc04db3daa95fd97f3537c052d885",
+    },
+    "png/images/000002.png": {
+        "png_shape": [3, 3, 4],
+        "png_dtype": "uint8",
+        "content_sha256": "ea4f6aaf97b1c04b90184675ca5d706964968e4f9b030c00f51b7d21eecd436a",
+    },
+    "png/images/000003.png": {
+        "png_shape": [3, 3, 4],
+        "png_dtype": "uint8",
+        "content_sha256": "95a363775843721125185d5f4a5bd47ab2f3a44e4e44847aecaec234acf1233e",
+    },
+}
+_T12_OPTION_B_BASE_REFERENCE = {
+    "features_positions.csv": {"sha256": "988400b00fd84f7b93f1762bca96976cac8e3128b5aae311c19247abd7f62bcf"},
+    "image_exports.csv": {"sha256": "3340c80f0db844fcf6ba4ea64484d51c3ae89457b6470225b00f6d7a22f26a23"},
+    "npy/images/000000.npy": {
+        "sha256": "0400634e04a58eed47f90d760a9e8f26b3854acfe59ad690241d0241f64e13d2",
+        "npy_shape": [3, 3],
+        "npy_dtype": "float64",
+        "npy_values_sha256": "2e55eab5763f98507c7f298262a37cba838302f3af87b8ca0d2c5fdcaa05dc22",
+        "content_sha256": "dcbf1e73f5a5e747f0aa1a3f6ba8c3913038660bdcb12777ca3be0ed6070f48a",
+    },
+    "npy/images/000001.npy": {
+        "sha256": "32fee409dc5cf8233bf9db56fc41e029812209e8796bc7e02a0408bb00cc2464",
+        "npy_shape": [3, 3],
+        "npy_dtype": "float64",
+        "npy_values_sha256": "4a9a16740a71fd302a740e42b60637256bcdca0a426049b369f2d93a4be05f28",
+        "content_sha256": "79f2182cc76cfa3c4248f3b53b9e15ff19e01ae90423f646b87976a71e18108a",
+    },
+    "npy/images/000002.npy": {
+        "sha256": "500610159579e51809d06e0110ae9b5a208d6da90d65cf7a590f2c24bb17ad67",
+        "npy_shape": [3, 3],
+        "npy_dtype": "float64",
+        "npy_values_sha256": "a0cac235ff165115267e862bc491ba0739ef43984021c9f3afedcfef79919742",
+        "content_sha256": "4e93959578b995215182f932ba8c1da3689d2c98d7a19383b91688f96c8dd212",
+    },
+    "npy/images/000003.npy": {
+        "sha256": "ca91e99745e24ac899079bd125c3c3cbf2b109d9908274d1ef3affc72e020e6e",
+        "npy_shape": [3, 3],
+        "npy_dtype": "float64",
+        "npy_values_sha256": "53f86a969d7f55e8f8ba5ec9857848568f153eb0720660b883b4f6dc798d0f95",
+        "content_sha256": "3b0ee19e76ef901215d3b4ffeae5db0c1f664fed7cfec1c26214e9a16314c032",
+    },
+    "png/images/000000.png": {
+        "png_shape": [3, 3, 4],
+        "png_dtype": "uint8",
+        "png_pixels_sha256": "1c226cd82aecc6863148503160d82ff08d78f06952ab3046bbfaedbbef2bc20d",
+        "content_sha256": "e5821b338faf3264061b13ffdf1da1a07e9ef1116bb5d9497bc6f889edadc67e",
+    },
+    "png/images/000001.png": {
+        "png_shape": [3, 3, 4],
+        "png_dtype": "uint8",
+        "png_pixels_sha256": "3c2b4ecad00a4ff63b5e673c664d55ed7cff853bd58c72da4a493e3a0d95d204",
+        "content_sha256": "3f234585f3884d4e86860ed4be240e0169de9e54c7fa2bb7bbc7a3a1194a36eb",
+    },
+    "png/images/000002.png": {
+        "png_shape": [3, 3, 4],
+        "png_dtype": "uint8",
+        "png_pixels_sha256": "d78cf73c66865e924bb2692ae58f87fe8e7d6f7c5dcc6361ef178a453209b76c",
+        "content_sha256": "d44a2da87d7e9a048dca1cb2bab7907507e2071b81367773f989766e0354496f",
+    },
+    "png/images/000003.png": {
+        "png_shape": [3, 3, 4],
+        "png_dtype": "uint8",
+        "png_pixels_sha256": "00c43ba1efcc81065f4114bdd0ddab0610662ff5f169a97ac366daaf8aac6581",
+        "content_sha256": "e3a130b0c931e663c3663d40172afe1fd0922410b7fc476781829efcbf36846c",
+    },
+    "regression.csv": {"sha256": "0eabbc3f29b1701f9d7b1037f36af286b289809baa91cc78d13d92b2d12e950a"},
+}
+
+
+def _t12_option_b_binding_failures(fixtures_dir: Path) -> list:
+    """The absolute Option B values hold only for these fixtures and this core profile."""
+    import platform
+    from importlib import metadata
+
+    found = {"python": platform.python_version(), "system": platform.system(), "machine": platform.machine()}
+    for dist in _T12_OPTION_B_PROFILE:
+        if dist not in found:
+            found[dist] = metadata.version(dist)
+    failures = []
+    if found != _T12_OPTION_B_PROFILE:
+        failures.append({"kind": "option_b_profile_drift", "observed": found})
+    shas = {name: _sha256_file(fixtures_dir / name) for name in _T12_OPTION_B_FIXTURE_SHA256}
+    if shas != _T12_OPTION_B_FIXTURE_SHA256:
+        failures.append({"kind": "option_b_fixture_drift", "observed": shas})
+    return failures
 
 
 class TestCoordApi01(unittest.TestCase):
@@ -1575,6 +1731,7 @@ class TestCoordApi01(unittest.TestCase):
         modes_attempted = []
         modes_completed = []
         discrepancies = []
+        intentional_changes = []
         per_spec_comparisons = {}
         comparison_counts = {
             "candidate_unqueried_vs_base_files": 0,
@@ -1632,6 +1789,9 @@ class TestCoordApi01(unittest.TestCase):
                 "comparison_counts": comparison_counts,
                 "discrepancies_count": len(discrepancies),
                 "discrepancies": discrepancies,
+                "intentional_changes_count": len(intentional_changes),
+                "intentional_changes": intentional_changes,
+                "option_b_oracle": _T12_OPTION_B_ORACLE,
                 "manifests": manifests,
             }
             out_p = Path(parity_evidence_out)
@@ -1791,10 +1951,11 @@ class TestCoordApi01(unittest.TestCase):
                         cinfo = cand_files[rel]
                         comparison_counts[count_key] += 1
                         spec_rec["total"] += 1
+                        expected = _T12_OPTION_B_EXPECTED.get(rel) if slug == _T12_OPTION_B_SPEC else None
                         if rel.endswith(".png"):
                             comparison_counts["png_comparisons"] += 1
                             spec_rec["png"] += 1
-                            if (
+                            if expected is None and (
                                 binfo["png_shape"] != cinfo["png_shape"]
                                 or binfo["png_dtype"] != cinfo["png_dtype"]
                                 or binfo["png_pixels_sha256"] != cinfo["png_pixels_sha256"]
@@ -1803,7 +1964,7 @@ class TestCoordApi01(unittest.TestCase):
                         elif rel.endswith(".npy"):
                             comparison_counts["npy_comparisons"] += 1
                             spec_rec["npy"] += 1
-                            if (
+                            if expected is None and (
                                 binfo["npy_shape"] != cinfo["npy_shape"]
                                 or binfo["npy_dtype"] != cinfo["npy_dtype"]
                                 or binfo["npy_values_sha256"] != cinfo["npy_values_sha256"]
@@ -1813,8 +1974,21 @@ class TestCoordApi01(unittest.TestCase):
                         else:
                             comparison_counts["csv_comparisons"] += 1
                             spec_rec["csv"] += 1
-                            if binfo["sha256"] != cinfo["sha256"]:
+                            if expected is None and binfo["sha256"] != cinfo["sha256"]:
                                 discrepancies.append({"mode": cand_mode, "spec": slug, "file": rel, "kind": "csv_drift"})
+                        if expected is not None:
+                            record = {
+                                "mode": cand_mode,
+                                "spec": slug,
+                                "file": rel,
+                                "expected": expected,
+                                "observed": {key: cinfo.get(key) for key in expected},
+                                "base": {key: binfo.get(key) for key in expected},
+                            }
+                            if record["observed"] == expected:
+                                intentional_changes.append(record)
+                            else:
+                                discrepancies.append(dict(record, kind="option_b_expected_drift"))
                     per_spec_comparisons[cand_mode][slug] = spec_rec
                     if spec_rec != expected_spec_counts[slug]:
                         discrepancies.append({
@@ -1825,7 +1999,22 @@ class TestCoordApi01(unittest.TestCase):
                             "expected": expected_spec_counts[slug],
                         })
 
+            discrepancies.extend(_t12_option_b_binding_failures(Path(fixtures_dir)))
+            base_option_b = base_cases.get(_T12_OPTION_B_SPEC, {})
+            if set(base_option_b) != set(_T12_OPTION_B_BASE_REFERENCE):
+                discrepancies.append({"spec": _T12_OPTION_B_SPEC, "kind": "base_reference_file_set_drift"})
+            for rel, reference in sorted(_T12_OPTION_B_BASE_REFERENCE.items()):
+                observed = {key: base_option_b.get(rel, {}).get(key) for key in reference}
+                if observed != reference:
+                    discrepancies.append({"spec": _T12_OPTION_B_SPEC, "file": rel, "kind": "base_reference_drift",
+                                          "expected": reference, "observed": observed})
+            # Querying the coordinates must not change anything this spec writes.
+            if (manifests["candidate_unqueried"]["cases"].get(_T12_OPTION_B_SPEC)
+                    != manifests["candidate_queried"]["cases"].get(_T12_OPTION_B_SPEC)):
+                discrepancies.append({"spec": _T12_OPTION_B_SPEC, "kind": "queried_vs_unqueried_drift"})
+
             self.assertEqual(discrepancies, [], f"Exact parity discrepancies detected: {discrepancies}")
+            self.assertEqual(len(intentional_changes), 2 * len(_T12_OPTION_B_EXPECTED))
         finally:
             signal.signal(signal.SIGTERM, prev_sigterm)
             _flush_parity_evidence()

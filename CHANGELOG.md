@@ -2,7 +2,7 @@
 
 ## 1.4.2 - 2026-12-07
 
-TINTOlib 1.4.2 is a **GitHub-only release** (tagged on GitHub without a PyPI upload; `pip install TINTOlib` on PyPI remains at `1.4.1`). It extends native NumPy (`.npy`) and separated dual PNG/NPY (`format="both"`) exports to the five previously PNG-only encoders while preserving all historical defaults, positional signatures, PNG outputs, and encoding algorithms across all twelve built-in encoders.
+TINTOlib 1.4.2 is a **GitHub-only release** (tagged on GitHub without a PyPI upload; `pip install TINTOlib` on PyPI remains at `1.4.1`). It extends native NumPy (`.npy`) and separated dual PNG/NPY (`format="both"`) exports to the five previously PNG-only encoders while preserving all historical defaults, positional signatures, PNG outputs, and encoding algorithms across all twelve built-in encoders (except the `DeepInsight`/`Fotomics` relocation correction listed under *Fixed*).
 
 > **Documentation notice:** By maintainer decision, updates to `README.md`, ReadTheDocs, and general documentation are deferred until the next cumulative PyPI release. Packaged `README.md` still reflects `1.4.1` (including the earlier note listing the five encoders as PNG-only), and `docs/image_io.md` / `examples/export_io_r2_example.py` retain candidate labels from `NPY-ALL-01`. Use this `CHANGELOG.md` entry and the GitHub `v1.4.2` Release notes as the authoritative delta reference for `1.4.2`.
 
@@ -19,6 +19,12 @@ TINTOlib 1.4.2 is a **GitHub-only release** (tagged on GitHub without a PyPI upl
 ### Changed
 
 - **Behavior change (`format="both"` destination hardening across all twelve encoders, including the seven from `1.4.1`):** Dual export now validates the full ancestor directory chain before `fit` and directory creation, rejecting non-empty or non-directory targets, lexical `..` path traversal, and symlink ancestors (preserving only macOS system links `/tmp`, `/var`, and `/etc` as non-final ancestors), confining sample files, `<problem>.csv`, `image_exports.csv`, and `features_positions.csv` under the canonical output root, and surfacing rollback failures (`RuntimeError`) instead of hiding them. Callers using symlinked parent paths or `..` segments in `format="both"` must pass a canonical/resolved new or empty directory path.
+
+### Fixed
+
+- **Relocation cost in `DeepInsight` and `Fotomics` (`relocate` active)** (change prepared for `1.4.2`). The cost matrix read its columns in the wrong order, so the feature index was used as the weight. Relocation now minimizes the relevance-weighted Manhattan distance from each displaced feature to its new pixel (`"lsa"` finds the minimum; `"greedy"` remains an approximation). New fits that have pixel collisions can produce different layouts than before, with either solver; fits without collisions and `relocate=None` are not affected.
+- **Explicit capacity limit for active relocation.** With `relocate` active and more features than `image_dim * image_dim` pixels, `fit` and `fit_transform` now raise `ValueError` (`CAPACITY_EXCEEDED`) before any assignment solver runs. Previously `"lsa"` returned a layout that still had collisions, and `"greedy"` failed later inside its backend. The internal relevance assigner also rejects non-finite or out-of-range input and incomplete solver output.
+- **Saved states are not recomputed.** Previously fitted objects keep their stored positions when loaded and transformed, including layouts with remaining collisions; the new rules apply only when fitting again.
 
 ### Deprecated
 

@@ -142,6 +142,18 @@ class ParamImageMethod(MappingMethod):
         self._relocate = relocate_mode
         self._algorithm_opt = effective_opt
 
+        # Relocation needs one pixel per feature: fail before any feature extraction or solver.
+        if self._relocate is not None:
+            dim = self._image_dim
+            if isinstance(dim, np.integer):
+                dim = int(dim)  # a narrow NumPy integer would overflow when squared
+            if x.shape[1] > dim * dim:
+                raise ValueError(
+                    f"CAPACITY_EXCEEDED: F={x.shape[1]} features exceed "
+                    f"P={dim * dim} pixels (dim={dim}) "
+                    f"with relocate={self._relocate!r}."
+                )
+
         x_transposed = x.T
         self._features_coord=self._get_features_coords(x_transposed)
         if(self._relocate is not None or self._group_method==constants.relevance_option):

@@ -389,6 +389,425 @@ def _depr_seen(caught):
     return [(w.category, str(w.message)) for w in caught]
 
 
+# DI-FT-RELOCATE-FIX-01 (Option B): focal RELOC-R02 oracle for the three branches whose historical
+# BASE layout was wrong. The expected values are copied from the authenticated DIFT-C16 evidence; the
+# "base_*" values equal the records of the 0ad95f7f RELOC-R02 campaign. They only apply to the fixtures,
+# recipes and core profile pinned here. Every other R02 row keeps exact parity with BASE.
+_R02_OPTION_B_BRANCHES = (
+    ("di_bin_true_lsa", "di_bin_canonical_lsa"),
+    ("di_bin_true_lsa", "di_bin_legacy_true"),
+    ("ft_bindig_true_lsa", "ft_bindig_canonical_lsa"),
+)
+_R02_OPTION_B_ORACLE = {
+    "amendment": "DI-FT-RELOCATE-FIX-01 Option B",
+    "authority": "DIFT-C16_evidence.json",
+    "authority_sha256": "4e049228099169872a6f3c0deab9829f27aa5ee5e8f6fb7644d3b837a426365c",
+    "authority_run_id": "TINTO_DI_FT_RELOCATE_FIX_01_GO_20261208_01",
+    "historical_base_reference": "RELOC-R02_parity_evidence.json",
+    "historical_base_reference_sha256": "1c6cc07805656d3ead8b8acad708ad4a86fbd4d4c295ef28c2749f1e67f76a4e",
+}
+_R02_OPTION_B_FIXTURE_SHA256 = {
+    "synth_di_ft_10f_train.csv": "10d1d6f08cd5a655ebf1368d67d8ac6dc47e6229128528e1cffe0cd18c62f11f",
+    "synth_di_ft_10f_probe.csv": "5de4f8cb56e92c4edcc7106d666d0bcae40a8d0e7eeace6ab50ec4b3aaeb3a2e",
+}
+_R02_OPTION_B_PROFILE = {
+    "python": "3.14.10",
+    "system": "Darwin",
+    "machine": "arm64",
+    "numpy": "2.5.5",
+    "pandas": "2.3.3",
+    "scipy": "1.18.1",
+    "scikit-learn": "1.9.1",
+    "matplotlib": "3.11.2",
+    "pillow": "12.3.0",
+}
+_R02_LAYOUT_COLUMNS = ("row", "column", "row_start", "row_end", "col_start", "col_end")
+_R02_OPTION_B_EXPECTED = {
+    "di_bin_true_lsa": {
+        "config": {
+            "algorithm_opt": "lsa",
+            "assignment_method": "bin",
+            "class": "DeepInsight",
+            "cmap": "gray",
+            "format": "both",
+            "group_method": "avg",
+            "image_dim": 4,
+            "png_clip": False,
+            "problem": "classification",
+            "random_seed": 1,
+            "relocate": "lsa",
+            "transformer": "MinMaxScaler",
+            "zoom": 1,
+        },
+        "coordinate_columns": [
+            "feature_index",
+            "feature",
+            "row",
+            "column",
+            "row_start",
+            "row_end",
+            "col_start",
+            "col_end",
+            "channel",
+            "logical_height",
+            "logical_width",
+            "collision_group_size",
+            "anchor_semantics",
+        ],
+        "coordinate_dtypes": [
+            "int64",
+            "object",
+            "int64",
+            "int64",
+            "int64",
+            "int64",
+            "int64",
+            "int64",
+            "int64",
+            "int64",
+            "int64",
+            "int64",
+            "object",
+        ],
+        "coordinates": {
+            "anchor_semantics": [
+                "exact_pixel",
+                "exact_pixel",
+                "exact_pixel",
+                "exact_pixel",
+                "exact_pixel",
+                "exact_pixel",
+                "exact_pixel",
+                "exact_pixel",
+                "exact_pixel",
+                "exact_pixel",
+            ],
+            "channel": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            "col_end": [4, 3, 2, 3, 1, 2, 3, 2, 3, 4],
+            "col_start": [3, 2, 1, 2, 0, 1, 2, 1, 2, 3],
+            "collision_group_size": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+            "column": [3, 2, 1, 2, 0, 1, 2, 1, 2, 3],
+            "feature": ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9"],
+            "feature_index": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+            "logical_height": [4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
+            "logical_width": [4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
+            "row": [0, 0, 3, 3, 0, 0, 1, 2, 2, 1],
+            "row_end": [1, 1, 4, 4, 1, 1, 2, 3, 3, 2],
+            "row_start": [0, 0, 3, 3, 0, 0, 1, 2, 2, 1],
+        },
+        "spatial_metadata": {
+            "anchor_count_semantics": "anchor_pixels_only_not_effective_background_or_blur_support",
+            "blur_active": False,
+            "blur_mode": "none",
+            "blur_parameters": None,
+            "blur_radius_logical": None,
+            "blur_requested": False,
+            "blur_support_semantics": "none",
+            "causal_attribution_guaranteed": False,
+            "collision_rule": "avg",
+            "encoder": "DeepInsight",
+            "exported_shape": {"__type__": "tuple", "items": [4, 4]},
+            "family": "learned_feature_layout",
+            "has_anchor_collisions": False,
+            "invertibility_guaranteed": False,
+            "layout_validity_scope": "valid_for_fit_schema_order_and_compatible_config_only",
+            "logical_shape": {"__type__": "tuple", "items": [4, 4]},
+            "n_anchor_pixels": 10,
+            "n_features": 10,
+            "n_non_anchor_pixels": 6,
+            "npy_layout": "HW",
+            "png_spatial_shape": {"__type__": "tuple", "items": [4, 4]},
+            "schema_version": 1,
+            "zoom": 1,
+        },
+        "csv_sha256": {
+            "features_positions.csv": "a1574cbe00beb7183e35a69e263cda30cc0d0dcf718f4e1f819edd30f92223e8",
+            "image_exports.csv": "10dcbc959eeec4bc7cf7d06630e5fea3ee6b39eed4e28d2d0208f10101fbb572",
+            "classification.csv": "e07e594b53040eb248cc8eb15236780f750cc5b5cc2f74e86c94603169dea8fb",
+        },
+        "base_csv_sha256": {
+            "features_positions.csv": "33bacaa8ccc56b988235b689c33740ff77fe141d4c54737e51435e69182cdd2b",
+            "image_exports.csv": "10dcbc959eeec4bc7cf7d06630e5fea3ee6b39eed4e28d2d0208f10101fbb572",
+            "classification.csv": "e07e594b53040eb248cc8eb15236780f750cc5b5cc2f74e86c94603169dea8fb",
+        },
+        "samples": [
+            {
+                "npy": "npy/00/000000.npy",
+                "npy_dtype": "float64",
+                "npy_shape": [4, 4],
+                "npy_sha256": "1a6d5f957b6f6ac70ba0913bfa15fd6563352aaab0939e38228bb760d0b87756",
+                "base_npy_sha256": "d46316d0b016da8ca58da123b5ecb95767f9dde0dfc82504ffdc3a3b558c9a0d",
+                "png": "png/00/000000.png",
+                "png_dtype": "uint8",
+                "png_shape": [4, 4, 4],
+                "png_sha256": "bf5224bd9f9e8476052e60ef8bafd0b02323a9ffbd9ead4558fdb4ed86803101",
+                "base_png_sha256": "f3213bdea7252ddf2e2c673136bd31ddfd8c47e17c06ba7c6045c09af5dd8e7e",
+            },
+            {
+                "npy": "npy/01/000001.npy",
+                "npy_dtype": "float64",
+                "npy_shape": [4, 4],
+                "npy_sha256": "337aec9744f6b84b35fb5717f44be60a6a95478c540cfaee27930e4ea69cf214",
+                "base_npy_sha256": "ae062f6d7f8eacc122e1b930c14eea35ac3046fe408bf1b9fe16a61ec6f90077",
+                "png": "png/01/000001.png",
+                "png_dtype": "uint8",
+                "png_shape": [4, 4, 4],
+                "png_sha256": "f2da3374cc538e40a6701ae0f19089678414dd69e461030078786db7134cde85",
+                "base_png_sha256": "97364687621ae58a9f42b6a3c167f416b2ede004fa1384864794dd7a7b275447",
+            },
+            {
+                "npy": "npy/00/000002.npy",
+                "npy_dtype": "float64",
+                "npy_shape": [4, 4],
+                "npy_sha256": "5bc6a1c2225a55f2fdad2c892aa6062e733b328e778c7ea7d9283a199cfa46ed",
+                "base_npy_sha256": "8a4e64c5648dc67cb0dd993b08251c64ff7b950451839f146a489435e1897f98",
+                "png": "png/00/000002.png",
+                "png_dtype": "uint8",
+                "png_shape": [4, 4, 4],
+                "png_sha256": "675fe1452018ad053179e2b9adf44e0ea250dffeb09d849f253806a4b3d23a07",
+                "base_png_sha256": "246947f2a56798dea3c7f574d4103cd68d8b68e1d9735eed8b400c5960b1328a",
+            },
+            {
+                "npy": "npy/01/000003.npy",
+                "npy_dtype": "float64",
+                "npy_shape": [4, 4],
+                "npy_sha256": "ca584c1f78de3a129a2d23ffdf6ba20dbffe9c8338c008ac8fe65369f6b500e2",
+                "base_npy_sha256": "c463be8b13c8152620e733527697fa1c0a4d96bd76d2d33c643f6c5ec964daf7",
+                "png": "png/01/000003.png",
+                "png_dtype": "uint8",
+                "png_shape": [4, 4, 4],
+                "png_sha256": "fd085b2762603bf89c48c778773956455a7a9c6ea172d3ac2cad0a71aff4d1e8",
+                "base_png_sha256": "d3a66da0647ca30365a5a1fab03d017434c381eb46c5493d1bcf02dce2051225",
+            },
+        ],
+    },
+    "ft_bindig_true_lsa": {
+        "config": {
+            "algorithm_opt": "lsa",
+            "assignment_method": "bin_digitize",
+            "class": "Fotomics",
+            "cmap": "gray",
+            "format": "both",
+            "group_method": "avg",
+            "image_dim": 4,
+            "png_clip": False,
+            "problem": "classification",
+            "random_seed": 1,
+            "relocate": "lsa",
+            "transformer": "LogScaler",
+            "zoom": 1,
+        },
+        "coordinate_columns": [
+            "feature_index",
+            "feature",
+            "row",
+            "column",
+            "row_start",
+            "row_end",
+            "col_start",
+            "col_end",
+            "channel",
+            "logical_height",
+            "logical_width",
+            "collision_group_size",
+            "anchor_semantics",
+        ],
+        "coordinate_dtypes": [
+            "int64",
+            "object",
+            "int64",
+            "int64",
+            "int64",
+            "int64",
+            "int64",
+            "int64",
+            "int64",
+            "int64",
+            "int64",
+            "int64",
+            "object",
+        ],
+        "coordinates": {
+            "anchor_semantics": [
+                "exact_pixel",
+                "exact_pixel",
+                "exact_pixel",
+                "exact_pixel",
+                "exact_pixel",
+                "exact_pixel",
+                "exact_pixel",
+                "exact_pixel",
+                "exact_pixel",
+                "exact_pixel",
+            ],
+            "channel": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            "col_end": [2, 2, 2, 1, 4, 3, 1, 3, 2, 1],
+            "col_start": [1, 1, 1, 0, 3, 2, 0, 2, 1, 0],
+            "collision_group_size": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+            "column": [1, 1, 1, 0, 3, 2, 0, 2, 1, 0],
+            "feature": ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9"],
+            "feature_index": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+            "logical_height": [4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
+            "logical_width": [4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
+            "row": [3, 2, 1, 1, 0, 0, 0, 1, 0, 2],
+            "row_end": [4, 3, 2, 2, 1, 1, 1, 2, 1, 3],
+            "row_start": [3, 2, 1, 1, 0, 0, 0, 1, 0, 2],
+        },
+        "spatial_metadata": {
+            "anchor_count_semantics": "anchor_pixels_only_not_effective_background_or_blur_support",
+            "blur_active": False,
+            "blur_mode": "none",
+            "blur_parameters": None,
+            "blur_radius_logical": None,
+            "blur_requested": False,
+            "blur_support_semantics": "none",
+            "causal_attribution_guaranteed": False,
+            "collision_rule": "avg",
+            "encoder": "Fotomics",
+            "exported_shape": {"__type__": "tuple", "items": [4, 4]},
+            "family": "learned_feature_layout",
+            "has_anchor_collisions": False,
+            "invertibility_guaranteed": False,
+            "layout_validity_scope": "valid_for_fit_schema_order_and_compatible_config_only",
+            "logical_shape": {"__type__": "tuple", "items": [4, 4]},
+            "n_anchor_pixels": 10,
+            "n_features": 10,
+            "n_non_anchor_pixels": 6,
+            "npy_layout": "HW",
+            "png_spatial_shape": {"__type__": "tuple", "items": [4, 4]},
+            "schema_version": 1,
+            "zoom": 1,
+        },
+        "csv_sha256": {
+            "features_positions.csv": "824624e668133fdef4a48bab130b09fe5279310d5fdb686a1d714032503891b7",
+            "image_exports.csv": "10dcbc959eeec4bc7cf7d06630e5fea3ee6b39eed4e28d2d0208f10101fbb572",
+            "classification.csv": "e07e594b53040eb248cc8eb15236780f750cc5b5cc2f74e86c94603169dea8fb",
+        },
+        "base_csv_sha256": {
+            "features_positions.csv": "55f581fd9f8d3dbbd1800f983e90bce1e26c01cb6a0d1c529318944d736a7d5a",
+            "image_exports.csv": "10dcbc959eeec4bc7cf7d06630e5fea3ee6b39eed4e28d2d0208f10101fbb572",
+            "classification.csv": "e07e594b53040eb248cc8eb15236780f750cc5b5cc2f74e86c94603169dea8fb",
+        },
+        "samples": [
+            {
+                "npy": "npy/00/000000.npy",
+                "npy_dtype": "float64",
+                "npy_shape": [4, 4],
+                "npy_sha256": "c4eb7bb07a2fa10a539acf304ec52ff6f4220fe928dd81eda15fe302e4e90361",
+                "base_npy_sha256": "f6707049d78191fde69c0924a5bb5afa6eec30bba96c4e596e38de50f18c1749",
+                "png": "png/00/000000.png",
+                "png_dtype": "uint8",
+                "png_shape": [4, 4, 4],
+                "png_sha256": "52dd157b2296c9b9197f4a1384bd00f636d4a85c9f0d44b932e99057b57a379d",
+                "base_png_sha256": "4cf609bdbdd37e1c7763b308416caf05d65dec716de238a367ae44d603a3cf6f",
+            },
+            {
+                "npy": "npy/01/000001.npy",
+                "npy_dtype": "float64",
+                "npy_shape": [4, 4],
+                "npy_sha256": "16e44d6f9e07728316916f397e39aca990bfcf5d3153b8fd13b45fe2e97d9550",
+                "base_npy_sha256": "782e5741bf3ca566a9c7f5f9640d5bbe671ffa9569e2697f15a0e4c1bfc427e8",
+                "png": "png/01/000001.png",
+                "png_dtype": "uint8",
+                "png_shape": [4, 4, 4],
+                "png_sha256": "3e0fc1212776bbbc20225950705ded42061fac95b0f51d95ebf4a75e2e5f73f0",
+                "base_png_sha256": "9dbd7d689ee1e89e63e4e03e3a84b3623de1ae17b032be7820c9f250fe2363a2",
+            },
+            {
+                "npy": "npy/00/000002.npy",
+                "npy_dtype": "float64",
+                "npy_shape": [4, 4],
+                "npy_sha256": "0aaa13c5720602569935625018ad6a3fe2e2bbd9d66b6ee177eaea64564b2583",
+                "base_npy_sha256": "f11ba688715ac842e73f3cedb85142620723520630cc582a91514006c3d1bd2d",
+                "png": "png/00/000002.png",
+                "png_dtype": "uint8",
+                "png_shape": [4, 4, 4],
+                "png_sha256": "507ccb7c226bda57e8755c20930501b94fb580eba1ece291dc3905cfbcbae149",
+                "base_png_sha256": "24347340cf4bf0aee47e27b74225fe569dd75e7b01d3e912a0f970e7fd630ded",
+            },
+            {
+                "npy": "npy/01/000003.npy",
+                "npy_dtype": "float64",
+                "npy_shape": [4, 4],
+                "npy_sha256": "1bdb6b4ea7ff1b059c0adcb0a48f2af87a91cfb5eda79e41b3dc713e6481bc76",
+                "base_npy_sha256": "f87efb72b13c86b912c42eda85fbe1e6d37847d8056b5e85e38299bf3e30fe65",
+                "png": "png/01/000003.png",
+                "png_dtype": "uint8",
+                "png_shape": [4, 4, 4],
+                "png_sha256": "aacea75b52b297062ab532921456a048dc3a461e03c1f97a9187286c0bbbc8cb",
+                "base_png_sha256": "0670be2579efb8308d7a62d964254042a2b164bb3a085d738ff526eca44833d3",
+            },
+        ],
+    },
+}
+
+
+def _r02_profile() -> dict:
+    import platform
+    from importlib import metadata
+
+    found = {"python": platform.python_version(), "system": platform.system(), "machine": platform.machine()}
+    for dist in _R02_OPTION_B_PROFILE:
+        if dist not in found:
+            found[dist] = metadata.version(dist)
+    return found
+
+
+def _r02_option_b_check(base_name, model, base_coords, fixtures_dir: Path, bd: Path, cd: Path) -> tuple:
+    """Return (criteria checked, unmet criteria) of one affected branch; no unmet criterion means accepted."""
+    expected = _R02_OPTION_B_EXPECTED[base_name]
+    checked = []
+    failures = []
+
+    def need(criterion, want, got):
+        checked.append(criterion)
+        if want != got:
+            failures.append({"criterion": criterion, "expected": want, "observed": got})
+
+    need("fixture_sha256", _R02_OPTION_B_FIXTURE_SHA256,
+         {name: _sha256_file(fixtures_dir / name) for name in _R02_OPTION_B_FIXTURE_SHA256})
+    need("core_profile", _R02_OPTION_B_PROFILE, _r02_profile())
+    need("effective_config", expected["config"], _canonicalize_with_types({
+        "class": type(model).__name__, "relocate": model._relocate, "algorithm_opt": model._algorithm_opt,
+        "assignment_method": model._assignment_method, "group_method": model._group_method,
+        "image_dim": model._image_dim, "random_seed": model._random_seed, "problem": model.problem,
+        "zoom": model.zoom, "format": model.format, "cmap": model.cmap, "png_clip": model.png_clip,
+        "transformer": type(model.transformer).__name__,
+    }))
+
+    frame = model.coordinates_
+    values = _canonicalize_with_types(frame.to_dict(orient="list"))
+    need("coordinate_columns", expected["coordinate_columns"], list(frame.columns))
+    need("coordinate_dtypes", expected["coordinate_dtypes"], [str(t) for t in frame.dtypes])
+    need("coordinates", expected["coordinates"], values)
+    need("coordinates_not_depending_on_layout_vs_base",
+         {k: v for k, v in base_coords.items() if k not in _R02_LAYOUT_COLUMNS},
+         {k: v for k, v in values.items() if k not in _R02_LAYOUT_COLUMNS})
+    need("spatial_metadata", expected["spatial_metadata"], _canonicalize_with_types(model.spatial_metadata_))
+
+    wanted_files = sorted(list(expected["csv_sha256"]) + [s[k] for s in expected["samples"] for k in ("npy", "png")])
+    need("candidate_file_set", wanted_files, sorted(p.relative_to(cd).as_posix() for p in cd.rglob("*") if p.is_file()))
+    for name in sorted(expected["csv_sha256"]):
+        need(f"base_reference:{name}", expected["base_csv_sha256"][name], _sha256_file(bd / name))
+        need(f"candidate:{name}", expected["csv_sha256"][name], _sha256_file(cd / name))
+    for name in ("image_exports.csv", "classification.csv"):
+        need(f"bytes_equal_to_base:{name}", True, (bd / name).read_bytes() == (cd / name).read_bytes())
+
+    manifest = pd.read_csv(bd / "image_exports.csv")
+    need("sample_routes", [[s["npy"], s["png"]] for s in expected["samples"]],
+         [[str(row["npy"]), str(row["png"])] for _, row in manifest.iterrows()])
+    for sample in expected["samples"]:
+        for kind, load in (("npy", np.load), ("png", _decode_png)):
+            rel = sample[kind]
+            for side, folder, key in (("base_reference", bd, f"base_{kind}_sha256"),
+                                      ("candidate", cd, f"{kind}_sha256")):
+                array = load(folder / rel)
+                need(f"{side}:{rel}:dtype_shape", [sample[f"{kind}_dtype"], sample[f"{kind}_shape"]],
+                     [str(array.dtype), list(array.shape)])
+                need(f"{side}:{rel}:content_sha256", sample[key], _sha256_array(array))
+    return checked, failures
+
+
 class TestTintoRelocate01(unittest.TestCase):
     """Core profile synthetic test suite for TINTO-RELOCATE-01 (groups R01..R09)."""
 
@@ -605,7 +1024,9 @@ print(json.dumps({"specs": summary, "_base_provenance": _collect_base_provenance
             ("ft_bindig_true_lsa", "ft_bindig_canonical_lsa", lambda: Fotomics(image_dim=4, problem="classification", assignment_method="bin_digitize", relocate="lsa", format="both", random_seed=1), df_10_tr, df_10_pr),
         ]
 
+        option_b_evaluated = []
         for base_name, cand_name, factory, tr, pr in cand_specs:
+            option_b = (base_name, cand_name) in _R02_OPTION_B_BRANCHES
             m = factory()
             m.fit(tr)
             cd = cand_out_root / cand_name
@@ -689,8 +1110,38 @@ print(json.dumps({"specs": summary, "_base_provenance": _collect_base_provenance
                 "meta_typed_exact_equal": meta_eq,
                 "csvs": csv_ev,
                 "samples": samples_ev,
+                "policy": "option_b_expected" if option_b else "exact_parity_vs_base",
             }
             ev.append_record("equivalences", spec_rec)
+            if option_b:
+                # Differences from BASE are intentional here; only unmet expectations are discrepancies.
+                checked, failures = _r02_option_b_check(
+                    base_name, m, base_summary[base_name]["coords"], fdir, bd, cd)
+                ev.append_record("option_b_checks", {
+                    "base_name": base_name,
+                    "cand_name": cand_name,
+                    "oracle": _R02_OPTION_B_ORACLE,
+                    "expected": _R02_OPTION_B_EXPECTED[base_name],
+                    "criteria_checked": checked,
+                    "intentional_changes_vs_base": {
+                        "coordinates": not coords_eq,
+                        "csvs": sorted(n for n, rec in csv_ev.items() if not rec["bytes_equal"]),
+                        "npy_changed": sum(not rec["npy_exact_equal"] for rec in samples_ev),
+                        "png_changed": sum(not rec["png_pixels_exact_equal"] for rec in samples_ev),
+                    },
+                    "unmet_criteria": failures,
+                })
+                if failures or not meta_eq:
+                    ev.add_discrepancy({
+                        "base_name": base_name,
+                        "cand_name": cand_name,
+                        "meta_eq": meta_eq,
+                        "unmet_criteria": [f["criterion"] for f in failures],
+                    })
+                self.assertTrue(meta_eq, f"Typed spatial_metadata_ mismatch in {cand_name}")
+                self.assertEqual(failures, [], f"Option B expectations not met in {cand_name}")
+                option_b_evaluated.append((base_name, cand_name))
+                continue
             if not (coords_eq and meta_eq and csv_all_eq and samples_all_eq):
                 ev.add_discrepancy({
                     "base_name": base_name,
@@ -705,6 +1156,7 @@ print(json.dumps({"specs": summary, "_base_provenance": _collect_base_provenance
             self.assertTrue(meta_eq, f"Typed spatial_metadata_ mismatch in {cand_name}")
             self.assertTrue(csv_all_eq, f"CSV byte mismatch in {cand_name}")
             self.assertTrue(samples_all_eq, f"NPY/PNG mismatch in {cand_name}")
+        self.assertEqual(tuple(option_b_evaluated), _R02_OPTION_B_BRANCHES)
 
     # ------------------------------------------------------------------
     # R03: TINTO E2 relocate='lsa' vs OR-BF + OR-E2 + ties + global singleton move
