@@ -14,7 +14,7 @@ from sklearn.manifold import MDS
 from sklearn.metrics.pairwise import euclidean_distances
 
 # Typing imports
-from typing import Optional, Tuple, Union
+from typing import Literal, Optional, Tuple, Union
 
 from sklearn.preprocessing import MinMaxScaler
 
@@ -66,12 +66,13 @@ class REFINED(MappingMethod):
     random_seed : int, optional
         Seed for reproducibility. 
         Default is 1. Valid values: integer.
-    png_clip : bool, keyword-only, optional
-        If True, render PNG outputs on fixed nominal bounds with explicit
-        clipping instead of matplotlib per-image autoscale. Default is False.
-    png_range : tuple of (float, float), keyword-only, optional
-        Explicit nominal ``(lo, hi)`` bounds for PNG rendering when
-        ``png_clip=True`` (forbidden when ``png_clip=False``).
+    png_clip : None, 'auto' or tuple of (float, float), keyword-only, optional
+        Fixed-scale clipping of the PNG output. ``None`` (default) keeps the
+        historical rendering. ``'auto'`` uses the nominal bounds of an
+        exact ``MinMaxScaler`` (its ``feature_range``) or exact ``LogScaler``
+        ``(0.0, 1.0)``.
+        A ``(lo, hi)`` tuple sets the bounds explicitly. The NPY raster is never
+        clipped; active clipping is rejected with ``format='npy'``.
     """
     ###### default values ###############
     default_hc_iterations = 5  # Number of iterations for the hill climbing algorithm
@@ -94,8 +95,7 @@ class REFINED(MappingMethod):
         cmap=default_cmap,
         random_seed: Optional[int] = default_random_seed,
         *,
-        png_clip: bool = False,
-        png_range: Optional[Tuple[float, float]] = None,
+        png_clip: Optional[Union[Literal["auto"], Tuple[float, float]]] = None,
     ):   
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
@@ -108,7 +108,6 @@ class REFINED(MappingMethod):
             format=format,
             cmap=cmap,
             png_clip=png_clip,
-            png_range=png_range,
         )
         if n_processors < 2:
             raise ValueError(f"n_processors must be greater than 1 (got {n_processors})")

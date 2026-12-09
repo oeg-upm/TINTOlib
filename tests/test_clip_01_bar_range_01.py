@@ -206,7 +206,7 @@ class TestClip01BarRange01(unittest.TestCase):
         train_df = _load_fixture_df("synth_holdout_train_6x6.csv")
         holdout_df = _load_fixture_df("synth_holdout_shift_6x6.csv")
 
-        # 1. Public fit_transform with png_clip=True, format='both'
+        # 1. Public fit_transform with png_clip='auto', format='both'
         base_model = TINTO(
             problem="classification",
             pixels=20,
@@ -214,7 +214,7 @@ class TestClip01BarRange01(unittest.TestCase):
             algorithm="PCA",
             random_seed=1,
             format="both",
-            png_clip=True,
+            png_clip="auto",
         )
         out_ft = self.root / "t01_fit_transform"
         base_model.fit_transform(train_df, str(out_ft))
@@ -244,11 +244,7 @@ class TestClip01BarRange01(unittest.TestCase):
         def _clone_for(fmt: str, clip_val):
             m = copy.deepcopy(base_model)
             m.format = fmt
-            if clip_val is not None:
-                m.png_clip = clip_val
-            else:
-                m.png_clip = False
-            m.png_range = None
+            m.png_clip = clip_val
             return m
 
         m_default_png = TINTO(
@@ -256,15 +252,15 @@ class TestClip01BarRange01(unittest.TestCase):
         )
         # Copy fitted state onto freshly constructed default (omitted png_clip) instance
         for k, v in base_model.__dict__.items():
-            if k not in ("format", "png_clip", "png_range"):
+            if k not in ("format", "png_clip"):
                 setattr(m_default_png, k, copy.deepcopy(v))
-        self.assertIs(m_default_png.png_clip, False)
-        self.assertIsNone(m_default_png.png_range)
+        self.assertIsNone(m_default_png.png_clip)
+        self.assertNotIn("png_range", vars(m_default_png))
 
-        m_explicit_false_png = _clone_for("png", False)
-        m_both_false = _clone_for("both", False)
-        m_both_true = _clone_for("both", True)
-        m_png_true = _clone_for("png", True)
+        m_explicit_false_png = _clone_for("png", None)
+        m_both_false = _clone_for("both", None)
+        m_both_true = _clone_for("both", "auto")
+        m_png_true = _clone_for("png", "auto")
 
         out_def_png = self.root / "t01_default_png"
         out_exp_png = self.root / "t01_explicit_false_png"
@@ -336,7 +332,7 @@ class TestClip01BarRange01(unittest.TestCase):
         for idx, row in man_t.iterrows():
             npy_f_path = out_both_f / row["npy"]
             npy_t_path = out_both_t / row["npy"]
-            # Exact .npy file bytes & array equality between png_clip=False and True
+            # Exact .npy file bytes & array equality between png_clip=None and 'auto'
             self.assertEqual(npy_f_path.read_bytes(), npy_t_path.read_bytes())
             arr_f = np.load(npy_f_path)
             arr_t = np.load(npy_t_path)
@@ -381,7 +377,7 @@ class TestClip01BarRange01(unittest.TestCase):
         self.assertGreater(float(npys[3].max()), 1.0)
 
         # Autoscale elimination proof at common pixel (r0, c0):
-        # Legacy autoscale diverges; fixed-scale png_clip=True gives identical RGBA
+        # Legacy autoscale diverges; fixed-scale png_clip='auto' gives identical RGBA
         self.assertFalse(
             np.array_equal(pngs_false[0][r0, c0], pngs_false[1][r0, c0]),
             "Legacy autoscale must map 0.5 differently on [0,0.6] vs [0,1.0]",
@@ -415,9 +411,9 @@ class TestClip01BarRange01(unittest.TestCase):
             m_fit.fit(train_df)
 
             m_f = copy.deepcopy(m_fit)
-            m_f.png_clip = False
+            m_f.png_clip = None
             m_t = copy.deepcopy(m_fit)
-            m_t.png_clip = True
+            m_t.png_clip = "auto"
 
             out_f = self.root / f"t02_tinto_{option}_f"
             out_t = self.root / f"t02_tinto_{option}_t"
@@ -465,9 +461,9 @@ class TestClip01BarRange01(unittest.TestCase):
             )
 
             di_f = copy.deepcopy(di_fit)
-            di_f.png_clip = False
+            di_f.png_clip = None
             di_t = copy.deepcopy(di_fit)
-            di_t.png_clip = True
+            di_t.png_clip = "auto"
 
             # Append uniform out-of-range rows so exceedances are mathematically
             # guaranteed regardless of which features share a pixel under avg/relevance.
@@ -513,11 +509,11 @@ class TestClip01BarRange01(unittest.TestCase):
     # CLIP-01-T03
     # ------------------------------------------------------------------
     def test_clip_01_t03_refined_transform_only_no_mpi(self):
-        # Subcase A: transformer=None requires explicit png_range=(0.0, 1.0) (D2)
+        # Subcase A: transformer=None requires explicit png_clip=(0.0, 1.0) (D2)
         df_unsup = _load_fixture_df("synth_unscaled_4x4.csv")
         coords_2x2 = np.array([(0, 0), (0, 1), (1, 0), (1, 1)], dtype=int)
 
-        def _build_refined_4f(fmt, clip, rng):
+        def _build_refined_4f(fmt, clip):
             m = REFINED(
                 problem="unsupervised",
                 transformer=None,
@@ -526,7 +522,6 @@ class TestClip01BarRange01(unittest.TestCase):
                 cmap="viridis",
                 n_processors=2,
                 png_clip=clip,
-                png_range=rng,
             )
             m.gene_names_MDS = list(range(4))
             m.coords_MDS = coords_2x2
@@ -535,9 +530,9 @@ class TestClip01BarRange01(unittest.TestCase):
             m._fitted = True
             return m
 
-        m_both_f = _build_refined_4f("both", False, None)
-        m_both_t = _build_refined_4f("both", True, (0.0, 1.0))
-        m_png_t = _build_refined_4f("png", True, (0.0, 1.0))
+        m_both_f = _build_refined_4f("both", None)
+        m_both_t = _build_refined_4f("both", (0.0, 1.0))
+        m_png_t = _build_refined_4f("png", (0.0, 1.0))
 
         out_bf = self.root / "t03_ref_bf"
         out_bt = self.root / "t03_ref_bt"
@@ -585,7 +580,7 @@ class TestClip01BarRange01(unittest.TestCase):
             zoom=1,
             cmap="viridis",
             n_processors=2,
-            png_clip=True,
+            png_clip="auto",
         )
         self.assertEqual(m_auto._resolve_png_bounds(), (0.0, 1.0))
         m_auto.gene_names_MDS = list(range(6))
@@ -634,9 +629,9 @@ class TestClip01BarRange01(unittest.TestCase):
             )
 
             fot_f = copy.deepcopy(fot_fit)
-            fot_f.png_clip = False
+            fot_f.png_clip = None
             fot_t = copy.deepcopy(fot_fit)
-            fot_t.png_clip = True
+            fot_t.png_clip = "auto"
             self.assertEqual(fot_t._resolve_png_bounds(), (0.0, 1.0))
 
             out_f = self.root / f"t04_fot_{group_method}_f"
@@ -657,7 +652,7 @@ class TestClip01BarRange01(unittest.TestCase):
             self.assertGreaterEqual(float(npy1.min()), 0.0)
             self.assertLessEqual(float(npy1.max()), 1.0)
 
-            # Under png_clip=False, Row 0 autoscales max to 255; under True, stays dark gray
+            # Under png_clip=None, Row 0 autoscales max to 255; under True, stays dark gray
             png0_f = _decode_png(out_f / man.iloc[0]["png"])
             png0_t = _decode_png(out_t / man.iloc[0]["png"])
             self.assertEqual(int(png0_f[..., :3].max()), 255)
@@ -682,7 +677,7 @@ class TestClip01BarRange01(unittest.TestCase):
             transformer=MinMaxScaler(feature_range=(0.5, 2.0)),
             relocate=True,
             format="both",
-            png_clip=True,
+            png_clip="auto",
             random_seed=1,
         )
         self.assertEqual(fot_nonunit._resolve_png_bounds(), (0.5, 2.0))
@@ -710,16 +705,16 @@ class TestClip01BarRange01(unittest.TestCase):
             max_step=20,
             val_step=10,
             format="both",
-            png_clip=True,
+            png_clip="auto",
             random_seed=1,
         )
         self.assertEqual(igtd_fit._resolve_png_bounds(), (0.0, 255.0))
         igtd_fit.fit(igtd_train_df)
 
         igtd_f = copy.deepcopy(igtd_fit)
-        igtd_f.png_clip = False
+        igtd_f.png_clip = None
         igtd_t = copy.deepcopy(igtd_fit)
-        igtd_t.png_clip = True
+        igtd_t.png_clip = "auto"
 
         out_ig_f = self.root / "t04_igtd_f"
         out_ig_t = self.root / "t04_igtd_t"
@@ -756,32 +751,34 @@ class TestClip01BarRange01(unittest.TestCase):
     # CLIP-01-T05
     # ------------------------------------------------------------------
     def test_clip_01_t05_validation_custom_scaler_and_npy_guard(self):
-        # 1. D1: png_clip=True + format='npy' forbidden across all 5 MappingMethod encoders
+        # 1. D1: png_clip='auto' + format='npy' forbidden across all 5 MappingMethod encoders
         for factory in (
-            lambda: TINTO(format="npy", png_clip=True),
-            lambda: IGTD(format="npy", png_clip=True),
-            lambda: REFINED(format="npy", n_processors=2, png_clip=True),
-            lambda: DeepInsight(image_dim=4, format="npy", png_clip=True),
-            lambda: Fotomics(image_dim=4, format="npy", png_clip=True),
+            lambda: TINTO(format="npy", png_clip="auto"),
+            lambda: IGTD(format="npy", png_clip="auto"),
+            lambda: REFINED(format="npy", n_processors=2, png_clip="auto"),
+            lambda: DeepInsight(image_dim=4, format="npy", png_clip="auto"),
+            lambda: Fotomics(image_dim=4, format="npy", png_clip="auto"),
         ):
             with self.assertRaises(ValueError):
                 factory()
 
-        # 2. D3: png_clip=False + png_range != None forbidden
-        with self.assertRaises(ValueError):
-            TINTO(png_clip=False, png_range=(0.0, 1.0))
-        with self.assertRaises(ValueError):
-            IGTD(png_clip=False, png_range=(0.0, 255.0))
+        # 2. D3: the former png_range keyword is rejected by the signature
+        with self.assertRaises(TypeError):
+            TINTO(png_range=(0.0, 1.0))
+        with self.assertRaises(TypeError):
+            IGTD(png_range=(0.0, 255.0))
 
-        # 3. Strict Python bool check on png_clip
-        for bad_bool in (0, 1, "true", None, np.bool_(True), np.bool_(False)):
+        # 3. png_clip accepts only None, 'auto' or a tuple
+        for bad_type in (0, 1, True, False, np.bool_(True), np.bool_(False)):
             with self.assertRaises(TypeError):
-                TINTO(png_clip=bad_bool)
+                TINTO(png_clip=bad_type)
+        with self.assertRaises(ValueError):
+            TINTO(png_clip="true")
 
-        # 4. Invalid png_range errors (preserve RasterScale.from_bounds error types)
+        # 4. Invalid png_clip bounds errors (preserve RasterScale.from_bounds error types)
         for bad_type_range in ((True, 1.0), (0.0, False), ("0", "1"), (None, 1.0)):
             with self.assertRaises(TypeError):
-                TINTO(png_clip=True, png_range=bad_type_range)
+                TINTO(png_clip=bad_type_range)
         for bad_val_range in (
             (1.0, 1.0),
             (2.0, 1.0),
@@ -794,36 +791,35 @@ class TestClip01BarRange01(unittest.TestCase):
             "0,1",
         ):
             with self.assertRaises(ValueError):
-                TINTO(png_clip=True, png_range=bad_val_range)
+                TINTO(png_clip=bad_val_range)
 
         # 5. D2 exact type check (no isinstance inference for custom subclasses)
         for unknown_tr in (None, StandardScaler(), _CustomMinMaxSubclass(), _CustomLogSubclass()):
             with self.assertRaises(ValueError):
-                TINTO(transformer=unknown_tr, png_clip=True)
+                TINTO(transformer=unknown_tr, png_clip="auto")
             with self.assertRaises(ValueError):
-                DeepInsight(image_dim=4, transformer=unknown_tr, png_clip=True)
+                DeepInsight(image_dim=4, transformer=unknown_tr, png_clip="auto")
             with self.assertRaises(ValueError):
-                Fotomics(image_dim=4, transformer=unknown_tr, png_clip=True)
+                Fotomics(image_dim=4, transformer=unknown_tr, png_clip="auto")
             with self.assertRaises(ValueError):
-                REFINED(transformer=unknown_tr, n_processors=2, png_clip=True)
+                REFINED(transformer=unknown_tr, n_processors=2, png_clip="auto")
             # IGTD always infers (0.0, 255.0) regardless of scaler
-            ig = IGTD(transformer=unknown_tr, png_clip=True)
+            ig = IGTD(transformer=unknown_tr, png_clip="auto")
             self.assertEqual(ig._resolve_png_bounds(), (0.0, 255.0))
 
-        # 6. Explicit png_range works with unknown/custom scalers & canonicalizes to float tuple
+        # 6. Explicit png_clip bounds work with unknown/custom scalers & canonicalizes to float tuple
         m_custom = TINTO(
             problem="unsupervised",
             pixels=8,
             blur=False,
             transformer=None,
             format="both",
-            png_clip=True,
-            png_range=[-2, 3],
+            png_clip=(-2, 3),
             random_seed=1,
         )
-        self.assertEqual(m_custom.png_range, (-2.0, 3.0))
-        self.assertIsInstance(m_custom.png_range, tuple)
-        self.assertIsInstance(m_custom.png_range[0], float)
+        self.assertEqual(m_custom.png_clip, (-2.0, 3.0))
+        self.assertIsInstance(m_custom.png_clip, tuple)
+        self.assertIsInstance(m_custom.png_clip[0], float)
 
         df_unscaled = _load_fixture_df("synth_unscaled_4x4.csv")
         out_unscaled = self.root / "t05_unscaled_explicit"
@@ -843,9 +839,9 @@ class TestClip01BarRange01(unittest.TestCase):
             (lambda m: setattr(m, "format", "npy"), ValueError),
             (lambda m: setattr(m, "transformer", StandardScaler()), ValueError),
             (lambda m: setattr(m, "png_clip", 1), TypeError),
-            (lambda m: setattr(m, "png_range", (5.0, 1.0)), ValueError),
+            (lambda m: setattr(m, "png_clip", (5.0, 1.0)), ValueError),
         ):
-            bad_m = TINTO(format="png", png_clip=True)
+            bad_m = TINTO(format="png", png_clip="auto")
             mutator(bad_m)
             target_dir = self.root / f"t05_must_not_exist_{expected_exc.__name__}_{id(bad_m)}"
             with patch.object(bad_m, "_fitAlg", side_effect=AssertionError("must not fit")):
@@ -862,7 +858,7 @@ class TestClip01BarRange01(unittest.TestCase):
         self.assertFalse(mut_dir.exists())
         self.assertTrue(fitted_mut._fitted)
 
-        # 8. Signature inspection: positional params preserved, only png_clip/png_range kw-only
+        # 8. Signature inspection: positional params preserved, only png_clip kw-only
         expected_positional = {
             MappingMethod: ["self", "problem", "verbose", "transformer", "format", "zoom", "cmap"],
             ParamImageMethod: [
@@ -906,13 +902,13 @@ class TestClip01BarRange01(unittest.TestCase):
             ]
             self.assertEqual(pos, pos_names, f"Positional drift in {cls.__name__}")
             expected_kw = (
-                ["png_clip", "png_range", "relocate"]
+                ["png_clip", "relocate"]
                 if cls is TINTO
-                else ["png_clip", "png_range"]
+                else ["png_clip"]
             )
             self.assertEqual(kw, expected_kw, f"Keyword-only drift in {cls.__name__}")
-            self.assertIs(sig.parameters["png_clip"].default, False)
-            self.assertIsNone(sig.parameters["png_range"].default)
+            self.assertIsNone(sig.parameters["png_clip"].default)
+            self.assertNotIn("png_range", sig.parameters)
             if cls is TINTO:
                 self.assertIsNone(sig.parameters["relocate"].default)
 
@@ -928,8 +924,7 @@ class TestClip01BarRange01(unittest.TestCase):
             pixels=10,
             blur=False,
             format="both",
-            png_clip=True,
-            png_range=(0.0, 1.0),
+            png_clip=(0.0, 1.0),
             random_seed=1,
         )
         base_fit.fit(train_df)
@@ -1013,8 +1008,7 @@ class TestClip01BarRange01(unittest.TestCase):
             pixels=10,
             blur=False,
             format="both",
-            png_clip=True,
-            png_range=(0.0, 1.0),
+            png_clip=(0.0, 1.0),
             random_seed=1,
         )
         out_ft_fail = self.root / "t06_ft_fail"
@@ -1049,23 +1043,22 @@ class TestClip01BarRange01(unittest.TestCase):
             pixels=12,
             blur=False,
             format="both",
-            png_clip=True,
-            png_range=[0, 2],  # canonicalized to (0.0, 2.0)
+            png_clip=(0, 2),  # canonicalized to (0.0, 2.0)
             random_seed=1,
         )
-        self.assertEqual(tinto_orig.png_range, (0.0, 2.0))
+        self.assertEqual(tinto_orig.png_clip, (0.0, 2.0))
         tinto_orig.fit(train_df)
         pkl_new = self.root / "tinto_new.pkl"
         tinto_orig.saveHyperparameters(str(pkl_new))
 
         # 1. Single pickle.load call + faithful roundtrip on TINTO
-        tinto_loaded = TINTO(format="png", png_clip=False)
+        tinto_loaded = TINTO(format="png", png_clip=None)
         with patch.object(image_io.pickle, "load", wraps=pickle.load) as spy_load:
             tinto_loaded.loadHyperparameters(str(pkl_new))
             self.assertEqual(spy_load.call_count, 1)
         self.assertEqual(tinto_loaded.format, "both")
-        self.assertIs(tinto_loaded.png_clip, True)
-        self.assertEqual(tinto_loaded.png_range, (0.0, 2.0))
+        self.assertEqual(tinto_loaded.png_clip, (0.0, 2.0))
+        self.assertNotIn("png_range", vars(tinto_loaded))
         self.assertTrue(tinto_loaded._fitted)
 
         out_rt = self.root / "t07_tinto_rt"
@@ -1081,7 +1074,7 @@ class TestClip01BarRange01(unittest.TestCase):
         np.testing.assert_array_equal(_decode_png(out_rt / man_rt.iloc[2]["png"]), oracle_rt)
 
         # Valid post-load override
-        tinto_loaded.png_range = (0.0, 1.5)
+        tinto_loaded.png_clip = (0.0, 1.5)
         out_ov = self.root / "t07_tinto_override"
         with patch.object(tinto_loaded, "_fitAlg", side_effect=AssertionError("unexpected refit")):
             tinto_loaded.transform(holdout_df, str(out_ov))
@@ -1095,7 +1088,7 @@ class TestClip01BarRange01(unittest.TestCase):
         np.testing.assert_array_equal(_decode_png(out_ov / man_ov.iloc[2]["png"]), oracle_ov)
 
         # 2. Legacy synthetic pickles (missing format & flags; and legacy format='npy' without flags)
-        #    loaded into receiver initialized with format='both', png_clip=True, png_range=(0, 2)
+        #    loaded into receiver initialized with format='both', png_clip=(0, 2)
         with open(pkl_new, "rb") as f:
             base_state = pickle.load(f)
 
@@ -1106,13 +1099,13 @@ class TestClip01BarRange01(unittest.TestCase):
         with open(pkl_legacy_no_fmt, "wb") as f:
             pickle.dump(legacy_no_fmt, f)
 
-        recv1 = TINTO(format="both", png_clip=True, png_range=(0, 2))
+        recv1 = TINTO(format="both", png_clip=(0, 2))
         with patch.object(image_io.pickle, "load", wraps=pickle.load) as spy_load:
             recv1.loadHyperparameters(str(pkl_legacy_no_fmt))
             self.assertEqual(spy_load.call_count, 1)
         self.assertEqual(recv1.format, "png")
-        self.assertIs(recv1.png_clip, False)
-        self.assertIsNone(recv1.png_range)
+        self.assertIsNone(recv1.png_clip)
+        self.assertNotIn("png_range", vars(recv1))
 
         legacy_npy = dict(legacy_no_fmt)
         legacy_npy["format"] = "npy"
@@ -1120,21 +1113,21 @@ class TestClip01BarRange01(unittest.TestCase):
         with open(pkl_legacy_npy, "wb") as f:
             pickle.dump(legacy_npy, f)
 
-        recv2 = TINTO(format="both", png_clip=True, png_range=(0, 2))
+        recv2 = TINTO(format="both", png_clip=(0, 2))
         recv2.loadHyperparameters(str(pkl_legacy_npy))
         self.assertEqual(recv2.format, "npy")
-        self.assertIs(recv2.png_clip, False)
-        self.assertIsNone(recv2.png_range)
+        self.assertIsNone(recv2.png_clip)
+        self.assertNotIn("png_range", vars(recv2))
 
-        # 3. Uncanonicalized valid list png_range canonicalizes on load
+        # 3. A state with the earlier two fields and a list range canonicalizes on load
         uncanon = dict(base_state)
-        uncanon["png_range"] = [0, 3]
+        uncanon.update(png_clip=True, png_range=[0, 3])
         pkl_uncanon = self.root / "uncanon.pkl"
         with open(pkl_uncanon, "wb") as f:
             pickle.dump(uncanon, f)
         recv_u = TINTO()
         recv_u.loadHyperparameters(str(pkl_uncanon))
-        self.assertEqual(recv_u.png_range, (0.0, 3.0))
+        self.assertEqual(recv_u.png_clip, (0.0, 3.0))
 
         # 4. Corrupt / invalid pickles fail BEFORE mutating receiver
         invalid_payloads = [
@@ -1142,20 +1135,19 @@ class TestClip01BarRange01(unittest.TestCase):
             ({**base_state, "format": "bmp"}, ValueError),
             ({**base_state, "format": "npy", "png_clip": True}, ValueError),
             ({**base_state, "png_clip": False, "png_range": (0.0, 1.0)}, ValueError),
-            ({**base_state, "png_clip": "yes"}, TypeError),
+            ({**base_state, "png_clip": "yes"}, ValueError),
             ({**base_state, "png_clip": True, "png_range": None, "transformer": StandardScaler()}, ValueError),
         ]
         for idx, (payload, exc_type) in enumerate(invalid_payloads):
             bad_pkl = self.root / f"invalid_{idx}.pkl"
             with open(bad_pkl, "wb") as f:
                 pickle.dump(payload, f)
-            guarded = TINTO(format="both", png_clip=True, png_range=(0.25, 1.75))
+            guarded = TINTO(format="both", png_clip=(0.25, 1.75))
             guarded._sentinel_marker = "intact"
             with self.assertRaises(exc_type):
                 guarded.loadHyperparameters(str(bad_pkl))
             self.assertEqual(guarded.format, "both")
-            self.assertIs(guarded.png_clip, True)
-            self.assertEqual(guarded.png_range, (0.25, 1.75))
+            self.assertEqual(guarded.png_clip, (0.25, 1.75))
             self.assertFalse(guarded._fitted)
             self.assertEqual(guarded._sentinel_marker, "intact")
 
@@ -1168,20 +1160,20 @@ class TestClip01BarRange01(unittest.TestCase):
             max_step=15,
             val_step=5,
             format="both",
-            png_clip=True,
+            png_clip="auto",
             random_seed=1,
         )
         igtd_orig.fit(train_df)
         pkl_igtd = self.root / "igtd_new.pkl"
         igtd_orig.saveHyperparameters(str(pkl_igtd))
 
-        igtd_loaded = IGTD(format="png", png_clip=False)
+        igtd_loaded = IGTD(format="png", png_clip=None)
         with patch.object(image_io.pickle, "load", wraps=pickle.load) as spy_load:
             igtd_loaded.loadHyperparameters(str(pkl_igtd))
             self.assertEqual(spy_load.call_count, 1)
         self.assertEqual(igtd_loaded.format, "both")
-        self.assertIs(igtd_loaded.png_clip, True)
-        self.assertIsNone(igtd_loaded.png_range)
+        self.assertEqual(igtd_loaded.png_clip, "auto")
+        self.assertNotIn("png_range", vars(igtd_loaded))
         self.assertEqual(igtd_loaded._resolve_png_bounds(), (0.0, 255.0))
         out_ig_rt = self.root / "t07_igtd_rt"
         with patch.object(igtd_loaded, "_fitAlg", side_effect=AssertionError("unexpected refit")):

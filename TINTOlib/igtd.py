@@ -13,7 +13,7 @@ from sklearn.manifold import Isomap
 from sklearn.metrics.pairwise import pairwise_distances
 
 # Typing imports
-from typing import List, Optional, Tuple, Union
+from typing import List, Literal, Optional, Tuple, Union
 
 from sklearn.preprocessing import MinMaxScaler
 
@@ -84,13 +84,12 @@ class IGTD(MappingMethod):
     random_seed : int, optional
         Seed for reproducibility. 
         Default is 1. Valid values: integer.
-    png_clip : bool, keyword-only, optional
-        If True, render PNG outputs on fixed nominal bounds with explicit
-        clipping instead of matplotlib per-image autoscale. Default is False.
-    png_range : tuple of (float, float), keyword-only, optional
-        Explicit nominal ``(lo, hi)`` bounds for PNG rendering when
-        ``png_clip=True`` (defaults to ``(0.0, 255.0)`` for IGTD; forbidden
-        when ``png_clip=False``).
+    png_clip : None, 'auto' or tuple of (float, float), keyword-only, optional
+        Fixed-scale clipping of the PNG output. ``None`` (default) keeps the
+        historical rendering. ``'auto'`` uses the IGTD nominal
+        bounds ``(0.0, 255.0)``.
+        A ``(lo, hi)`` tuple sets the bounds explicitly. The NPY raster is never
+        clipped; active clipping is rejected with ``format='npy'``.
     """
     #Default hyperparameters
     default_scale = [6,6]                       # Characteristic pixels of the final image (row x col). [row x col] must be equal or greater than the number of features.
@@ -130,8 +129,7 @@ class IGTD(MappingMethod):
         cmap=default_cmap,
         random_seed: Optional[int] = default_random_seed,
         *,
-        png_clip: bool = False,
-        png_range: Optional[Tuple[float, float]] = None,
+        png_clip: Optional[Union[Literal["auto"], Tuple[float, float]]] = None,
     ):
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
@@ -144,7 +142,6 @@ class IGTD(MappingMethod):
             format=format,
             cmap=cmap,
             png_clip=png_clip,
-            png_range=png_range,
         )
 
         self.scale = scale

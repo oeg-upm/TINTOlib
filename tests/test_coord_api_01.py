@@ -289,7 +289,7 @@ def _build_refined_authenticated():
 
 specs = [
     ("tinto_legacy", "A1", True, lambda: TINTO(problem="classification", pixels=10, blur=False, zoom=2, format="both", random_seed=1), train_map, probe_map),
-    ("tinto_clip_blur", "A1", True, lambda: TINTO(problem="classification", pixels=10, blur=True, distance=1, steps=2, option="mean", zoom=1, format="both", png_clip=True, random_seed=1), train_map, probe_map),
+    ("tinto_clip_blur", "A1", True, lambda: TINTO(problem="classification", pixels=10, blur=True, distance=1, steps=2, option="mean", zoom=1, format="both", png_clip=(True if mode == "base" else "auto"), random_seed=1), train_map, probe_map),
     ("igtd_rect", "A1", True, lambda: IGTD(problem="unsupervised", scale=[2, 3], fea_dist_method="Euclidean", max_step=15, val_step=50, zoom=2, format="both", random_seed=1), train_map.iloc[:, :5], probe_map.iloc[:, :5]),
     ("refined_transform_only", "A1", False, _build_refined_authenticated, None, probe_map.drop(columns=["target"])),
     ("di_rev", "A1", True, lambda: DeepInsight(image_dim=2, problem="unsupervised", algorithm_rd="PCA", group_method="rev", relocate=False, zoom=2, format="both", random_seed=1), train_map.drop(columns=["target"]), probe_map.drop(columns=["target"])),
@@ -559,8 +559,8 @@ class TestCoordApi01(unittest.TestCase):
         train_df = _load_fixture_df("synth_mapping_train_6x6.csv")
         probe_df = _load_fixture_df("synth_mapping_probe_4x6.csv")
 
-        # 1. submatrix=True, blur=False, zoom=2, png_clip=True
-        m1 = TINTO(problem="classification", pixels=12, blur=False, submatrix=True, zoom=2, format="both", png_clip=True, random_seed=1)
+        # 1. submatrix=True, blur=False, zoom=2, png_clip='auto'
+        m1 = TINTO(problem="classification", pixels=12, blur=False, submatrix=True, zoom=2, format="both", png_clip="auto", random_seed=1)
         m1.fit(train_df)
         coords = m1.coordinates_
         meta = m1.spatial_metadata_

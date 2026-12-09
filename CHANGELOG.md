@@ -15,6 +15,12 @@ TINTOlib 1.4.2 is a **GitHub-only release** (tagged on GitHub without a PyPI upl
   - `FeatureWrap`: `uint8` `HW` `(size[0]*zoom, size[1]*zoom)` packed byte raster (`0..255`) validated for finiteness, bounds `[0, 255]`, and exact integrality before cast (no rounding or clipping); legacy matplotlib `gray` RGBA PNG unchanged.
   - `SuperTML`: `uint8` `HWC` `(pixels, pixels, 3)` RGB array extracted directly from the rendered PIL `RGB` image, matching decoded PNG `RGB` pixel-for-pixel. `SuperTML-EF` supports all problem types; `SuperTML-VF` requires targets `y` during `fit` (raising `ValueError` for `problem="unsupervised"` across all formats) and requires a resolvable `arial.ttf` font without silent fallback.
 - **Standalone `format="npy"` destination guard on the five newly enabled encoders:** Pre-`fit`/`mkdir` ancestor-symlink and root-confinement checks while preserving standalone `overwrite=True` semantics for regular files.
+- **Fixed-scale PNG clipping through one parameter, `png_clip`**, in `TINTO`, `IGTD`, `REFINED`, `DeepInsight` and `Fotomics` (change prepared for `1.4.2`):
+  - `png_clip=None` (default) keeps the historical PNG output, scaled image by image.
+  - `png_clip="auto"` uses the nominal bounds of the method: the `feature_range` of an exact `MinMaxScaler`, `(0, 1)` for an exact `LogScaler`, and `(0, 255)` for `IGTD`. Other transformers need explicit bounds.
+  - `png_clip=(lo, hi)` sets the bounds explicitly: a tuple of two finite real numbers with `lo < hi`.
+  - Active clipping draws the PNG on a fixed scale, so colours can differ from the default even for values inside the bounds. The `float64` NPY raster is not clipped, and active clipping is rejected with `format="npy"`.
+  - Migration from unreleased `1.4.2` development builds, which used a boolean `png_clip` plus `png_range`: `False` becomes `None`, `True` becomes `"auto"`, and `True` with `png_range=(lo, hi)` becomes `png_clip=(lo, hi)`. `png_range` is no longer accepted. States saved with the earlier fields still load with the equivalent setting.
 
 ### Changed
 

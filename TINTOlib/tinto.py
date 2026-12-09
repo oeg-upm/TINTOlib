@@ -91,12 +91,13 @@ class TINTO(MappingMethod):
     random_seed : int, optional
         Seed for reproducibility. 
         Default is 1. Valid values: integer.
-    png_clip : bool, keyword-only, optional
-        If True, render PNG outputs on fixed nominal bounds with explicit
-        clipping instead of matplotlib per-image autoscale. Default is False.
-    png_range : tuple of (float, float), keyword-only, optional
-        Explicit nominal ``(lo, hi)`` bounds for PNG rendering when
-        ``png_clip=True`` (forbidden when ``png_clip=False``).
+    png_clip : None, 'auto' or tuple of (float, float), keyword-only, optional
+        Fixed-scale clipping of the PNG output. ``None`` (default) keeps the
+        historical rendering. ``'auto'`` uses the nominal bounds of an
+        exact ``MinMaxScaler`` (its ``feature_range``) or exact ``LogScaler``
+        ``(0.0, 1.0)``.
+        A ``(lo, hi)`` tuple sets the bounds explicitly. The NPY raster is never
+        clipped; active clipping is rejected with ``format='npy'``.
     relocate : {'lsa', 'greedy'} or None, keyword-only, optional
         Canonical feature-to-pixel relocation selector. ``None`` (default) keeps
         the historical legacy TINTO path intact. ``'lsa'`` activates global
@@ -149,8 +150,7 @@ class TINTO(MappingMethod):
         cmap=default_cmap,
         random_seed=default_random_seed,
         *,
-        png_clip: bool = False,
-        png_range: Optional[Tuple[float, float]] = None,
+        png_clip: Optional[Union[Literal["auto"], Tuple[float, float]]] = None,
         relocate: Optional[Literal["lsa", "greedy"]] = None,
     ):
         canonical_relocate = validate_tinto_active_relocate_config(
@@ -178,7 +178,6 @@ class TINTO(MappingMethod):
             format=format,
             cmap=cmap,
             png_clip=png_clip,
-            png_range=png_range,
         )
 
         self.pixels = pixels
@@ -775,7 +774,12 @@ class TINTO(MappingMethod):
             out["_relocate_fit_mode"] = None
             return out
 
-        validate_tinto_active_pipeline_fields(out, context="TINTO")
+        pipeline_view = out
+        if "png_clip" in out and type(out["png_clip"]) is not bool:
+            # The key list in utils/relocate.py predates the single-parameter state, which
+            # has no 'png_range'. Present it as unset to that presence check only.
+            pipeline_view = dict(out, png_range=None)
+        validate_tinto_active_pipeline_fields(pipeline_view, context="TINTO")
         raw_fitted = out["_fitted"]
 
         validate_tinto_active_relocate_config(

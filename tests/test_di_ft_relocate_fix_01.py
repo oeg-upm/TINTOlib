@@ -55,6 +55,8 @@ from TINTOlib.fotomics import Fotomics
 from TINTOlib.mappingMethod import MappingMethod
 
 PNG_RANGE = (-4.0, 4.0)
+# Set only by base_worker: the base tree takes the earlier two PNG arguments.
+_BASE_PNG_API = False
 DI_WEIGHTS = [2.0, 1.5, 1.25, 1.0, 2.0, 1.5, 1.25, 1.0, 2.0, 2.0]
 _W34, _W45, _W80 = math.sqrt(34) + 1, math.sqrt(45) + 1, math.sqrt(80) + 1
 FT_WEIGHTS = [_W34, _W45, _W80, _W80, 1.0, _W80, _W80, _W45, _W34]
@@ -282,9 +284,15 @@ def _exports(folder):
 # ----------------------------------------------------------------------------------------
 # Encoder factories (shared by the candidate process and the base worker)
 # ----------------------------------------------------------------------------------------
+def _png_args():
+    if _BASE_PNG_API:
+        return {"png_clip": True, "png_range": PNG_RANGE}
+    return {"png_clip": PNG_RANGE}
+
+
 def _di(dim, relocate=None, **extra):
     kwargs = dict(image_dim=dim, problem="unsupervised", transformer=None, assignment_method="bin",
-                  relocate=relocate, format="both", random_seed=1, png_clip=True, png_range=PNG_RANGE)
+                  relocate=relocate, format="both", random_seed=1, **_png_args())
     kwargs.update(extra)
     return DeepInsight(**kwargs)
 
@@ -292,7 +300,7 @@ def _di(dim, relocate=None, **extra):
 def _ft(dim, relocate=None, **extra):
     kwargs = dict(image_dim=dim, problem="unsupervised", transformer=None, outliers=False,
                   assignment_method="bin", relocate=relocate, format="both", random_seed=1,
-                  png_clip=True, png_range=PNG_RANGE)
+                  **_png_args())
     kwargs.update(extra)
     return Fotomics(**kwargs)
 
@@ -370,7 +378,7 @@ def _effective_config(model):
         "class": type(model).__name__, "relocate": model._relocate, "algorithm_opt": model._algorithm_opt,
         "assignment_method": model._assignment_method, "group_method": model._group_method,
         "image_dim": model._image_dim, "random_seed": model._random_seed, "problem": model.problem,
-        "zoom": model.zoom, "format": model.format, "cmap": model.cmap, "png_clip": model.png_clip,
+        "zoom": model.zoom, "format": model.format, "cmap": model.cmap, "png_clip": False if model.png_clip is None else model.png_clip,  # None is the former False
         "transformer": type(model.transformer).__name__,
     })
 
@@ -609,6 +617,8 @@ _BASE_TASKS = {
 
 
 def base_worker(task, out_dir):
+    global _BASE_PNG_API
+    _BASE_PNG_API = True
     out = Path(out_dir)
     with _Probe() as probe:
         data = _BASE_TASKS[task](out)

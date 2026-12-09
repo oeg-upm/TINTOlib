@@ -1,5 +1,5 @@
 import warnings
-from typing import Literal, Optional, Tuple
+from typing import Literal, Optional, Tuple, Union
 import numpy as np
 from sklearn.decomposition import PCA, KernelPCA
 from sklearn.manifold import TSNE
@@ -74,12 +74,13 @@ class DeepInsight(ParamImageMethod):
     random_seed : int, optional
         Seed for reproducibility.
         Default is 1. Valid values: integer.
-    png_clip : bool, keyword-only, optional
-        If True, render PNG outputs on fixed nominal bounds with explicit
-        clipping instead of matplotlib per-image autoscale. Default is False.
-    png_range : tuple of (float, float), keyword-only, optional
-        Explicit nominal ``(lo, hi)`` bounds for PNG rendering when
-        ``png_clip=True`` (forbidden when ``png_clip=False``).
+    png_clip : None, 'auto' or tuple of (float, float), keyword-only, optional
+        Fixed-scale clipping of the PNG output. ``None`` (default) keeps the
+        historical rendering. ``'auto'`` uses the nominal bounds of an
+        exact ``MinMaxScaler`` (its ``feature_range``) or exact ``LogScaler``
+        ``(0.0, 1.0)``.
+        A ``(lo, hi)`` tuple sets the bounds explicitly. The NPY raster is never
+        clipped; active clipping is rejected with ``format='npy'``.
     """
 
 
@@ -99,8 +100,7 @@ class DeepInsight(ParamImageMethod):
             cmap=default_cmap,
             random_seed=default_random_seed,
             *,
-            png_clip: bool = False,
-            png_range: Optional[Tuple[float, float]] = None,
+            png_clip: Optional[Union[Literal["auto"], Tuple[float, float]]] = None,
     ):
         if (algorithm_rd not in [constants.pca_algorithm, constants.tsne_algorithm,constants.kpca_algorithm]):
             raise TypeError(f"Algorithm_rd parameter must be in {[constants.pca_algorithm, constants.tsne_algorithm,constants.kpca_algorithm]}")
@@ -132,7 +132,6 @@ class DeepInsight(ParamImageMethod):
             cmap,
             random_seed,
             png_clip=png_clip,
-            png_range=png_range,
         )
 
         self.__algorithm_rd = algorithm_rd

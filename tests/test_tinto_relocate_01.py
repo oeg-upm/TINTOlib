@@ -771,7 +771,7 @@ def _r02_option_b_check(base_name, model, base_coords, fixtures_dir: Path, bd: P
         "class": type(model).__name__, "relocate": model._relocate, "algorithm_opt": model._algorithm_opt,
         "assignment_method": model._assignment_method, "group_method": model._group_method,
         "image_dim": model._image_dim, "random_seed": model._random_seed, "problem": model.problem,
-        "zoom": model.zoom, "format": model.format, "cmap": model.cmap, "png_clip": model.png_clip,
+        "zoom": model.zoom, "format": model.format, "cmap": model.cmap, "png_clip": False if model.png_clip is None else model.png_clip,  # None is the former False
         "transformer": type(model.transformer).__name__,
     }))
 
@@ -1479,7 +1479,7 @@ print(json.dumps({"specs": summary, "_base_provenance": _collect_base_provenance
         df5_tr = _load_fixture("synth_tiny_5f_train.csv")
         df5_pr = _load_fixture("synth_tiny_5f_probe.csv")
 
-        # A. TINTO relocate='lsa', format='both', zoom=2, png_clip=True -> EXACT non-blur OR-COORD check (np.array_equal)
+        # A. TINTO relocate='lsa', format='both', zoom=2, png_clip=(0, 1) -> EXACT non-blur OR-COORD check (np.array_equal)
         m_both = TINTO(
             problem="classification",
             pixels=6,
@@ -1487,8 +1487,7 @@ print(json.dumps({"specs": summary, "_base_provenance": _collect_base_provenance
             submatrix=True,
             zoom=2,
             format="both",
-            png_clip=True,
-            png_range=(0.0, 1.0),
+            png_clip=(0.0, 1.0),
             random_seed=1,
             relocate="lsa",
         )
@@ -1552,10 +1551,10 @@ print(json.dumps({"specs": summary, "_base_provenance": _collect_base_provenance
         df10_tr = _load_fixture("synth_di_ft_10f_train.csv")
         df10_pr = _load_fixture("synth_di_ft_10f_probe.csv")
         di_ft_cases = (
-            ("di_lsa_avg", "avg", DeepInsight(image_dim=4, problem="classification", relocate="lsa", group_method="avg", zoom=2, format="both", png_clip=True, random_seed=1)),
-            ("ft_lsa_avg", "avg", Fotomics(image_dim=4, problem="classification", relocate="lsa", group_method="avg", zoom=2, format="both", png_clip=True, random_seed=1)),
-            ("di_none_rev", "rev", DeepInsight(image_dim=4, problem="classification", assignment_method="bin", relocate=None, group_method="rev", zoom=2, format="both", png_clip=True, random_seed=1)),
-            ("ft_none_rev", "rev", Fotomics(image_dim=4, problem="classification", assignment_method="bin_digitize", relocate=None, group_method="rev", zoom=2, format="both", png_clip=True, random_seed=1)),
+            ("di_lsa_avg", "avg", DeepInsight(image_dim=4, problem="classification", relocate="lsa", group_method="avg", zoom=2, format="both", png_clip="auto", random_seed=1)),
+            ("ft_lsa_avg", "avg", Fotomics(image_dim=4, problem="classification", relocate="lsa", group_method="avg", zoom=2, format="both", png_clip="auto", random_seed=1)),
+            ("di_none_rev", "rev", DeepInsight(image_dim=4, problem="classification", assignment_method="bin", relocate=None, group_method="rev", zoom=2, format="both", png_clip="auto", random_seed=1)),
+            ("ft_none_rev", "rev", Fotomics(image_dim=4, problem="classification", assignment_method="bin_digitize", relocate=None, group_method="rev", zoom=2, format="both", png_clip="auto", random_seed=1)),
         )
         for label, gmode, inst in di_ft_cases:
             inst.fit(df10_tr)
@@ -1852,7 +1851,8 @@ print(json.dumps({
             ("missing_format", lambda d: d.pop("format"), ValueError),
             ("missing_cmap", lambda d: d.pop("cmap"), ValueError),
             ("missing_png_clip", lambda d: d.pop("png_clip"), ValueError),
-            ("missing_png_range", lambda d: d.pop("png_range"), ValueError),
+            # a boolean-schema state (earlier two fields) without its png_range
+            ("missing_png_range", lambda d: d.__setitem__("png_clip", False), ValueError),
             ("bad_transformer_type", lambda d: d.__setitem__("transformer", 123), TypeError),
             ("bad_problem_value", lambda d: d.__setitem__("problem", "invalid_problem"), ValueError),
             ("bad_cmap_value", lambda d: d.__setitem__("cmap", "nonexistent_cmap_xyz"), ValueError),
@@ -2272,6 +2272,14 @@ _DEPR_POSITIONAL = (
     (("lsa", "lsa"), "lsa", "lsa", "keep_lsa"),
 )
 
+# The one PNG row of the negative table cannot be spelled alike in both APIs.
+_DEPR_PNG_ROW = {"relocate": True, "png_clip": (1.0, 0.0)}
+_DEPR_PNG_ROW_BASE = {"relocate": True, "png_range": [0, 1]}  # call frozen for the base tree
+_DEPR_PNG_MESSAGE = ("Invalid png_clip bounds (1.0, 0.0): Bounds must be finite with finite (b - a) > 0; "
+                     "got (1.0, 0.0)")
+_DEPR_PNG_MESSAGE_BASE = ("png_range cannot be set when png_clip=False; "
+                          "set png_clip=True to enable fixed-bounds PNG clipping.")
+
 # (kwargs, exact exception type name). "@np_true"/"@np_false" decode to numpy booleans.
 _DEPR_NEGATIVE_COMMON = (
     ({"relocate": "lsa", "algorithm_opt": "greedy"}, "ValueError"),
@@ -2291,7 +2299,7 @@ _DEPR_NEGATIVE_COMMON = (
     ({"relocate": True, "problem": "bad"}, "ValueError"),
     ({"relocate": True, "format": "jpg"}, "ValueError"),
     ({"relocate": True, "cmap": "not_a_cmap"}, "Exception"),
-    ({"relocate": True, "png_range": [0, 1]}, "ValueError"),
+    (_DEPR_PNG_ROW, "ValueError"),
     ({"relocate": False, "algorithm_opt": "lsa", "verbose": "yes"}, "TypeError"),
 )
 _DEPR_NEGATIVE_ONLY = {
@@ -2433,6 +2441,22 @@ print(json.dumps({
 
 _DEPR_ORACLE = {}
 exec(compile(_DEPR_ORACLE_SRC, "<reloc_depr_oracle>", "exec"), _DEPR_ORACLE)
+
+
+def _depr_base_spelling(case):
+    if case.get("kwargs") == dict(_DEPR_PNG_ROW, image_dim=8):
+        return {"cls": case["cls"], "kwargs": dict(_DEPR_PNG_ROW_BASE, image_dim=8)}
+    return case
+
+
+def _depr_two_field_png_state(state):
+    """Candidate constructor state in the base's two-field PNG schema; other shapes stay as they are."""
+    fields = dict(state[1])
+    if fields.get("png_clip") != ["NoneType", "None"] or "png_range" in fields:
+        return state
+    fields["png_clip"] = ["bool", "False"]
+    fields["png_range"] = ["NoneType", "None"]
+    return ["dict", fields]
 
 
 def _depr_is_migration(message):
@@ -2726,7 +2750,7 @@ class TestRelocateDeprecation01(unittest.TestCase):
 
         proc = subprocess.run(
             [sys.executable, "-I", "-B", "-c", _DEPR_ORACLE_SRC + _DEPR_BASE_MAIN],
-            input=json.dumps({"base": base_env, "cases": [c for c, _, _ in cases]}),
+            input=json.dumps({"base": base_env, "cases": [_depr_base_spelling(c) for c, _, _ in cases]}),
             capture_output=True,
             text=True,
             check=False,
@@ -2745,6 +2769,12 @@ class TestRelocateDeprecation01(unittest.TestCase):
             actual = _DEPR_ORACLE["run_case"](case, self.CLASSES)
             migration = [w for w in actual["warnings"] if _depr_is_migration(w[1])]
             actual["warnings"] = [w for w in actual["warnings"] if not _depr_is_migration(w[1])]
+            if actual["ok"]:
+                actual["state"] = _depr_two_field_png_state(actual["state"])
+            elif case.get("kwargs") == dict(_DEPR_PNG_ROW, image_dim=8):
+                self.assertEqual(expected["exc_msg"], _DEPR_PNG_MESSAGE_BASE, label)
+                self.assertEqual(actual["exc_msg"], _DEPR_PNG_MESSAGE, label)
+                actual["exc_msg"] = expected["exc_msg"]
             self.assertEqual(actual, expected, label)
             self.assertEqual(
                 migration,
