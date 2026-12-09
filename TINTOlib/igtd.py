@@ -67,9 +67,9 @@ class IGTD(MappingMethod):
             saved image relative to the original size. Defaults to ``1``. Valid
             values: integer > 0.
         format : str, optional
-                Output format: 'png' (default, matplotlib image with cmap), 'npy' (float64 raster),
-                or 'both' (paired legacy PNG in ``png/`` and float64 NPY in ``npy/`` with
-                ``image_exports.csv`` manifest).
+                Output format: 'png' (default, matplotlib image with cmap), 
+                'npy' (float64 raster), or 'both' (paired legacy PNG in ``png/``
+                and float64 NPY in ``npy/`` with ``image_exports.csv`` manifest).
         cmap: Color map to use with matplotlib. Defaults to
             ``'gray'``.
         random_seed (int, optional): Seed for reproducibility. Defaults to ``1``.
