@@ -902,8 +902,10 @@ class TestClip01BarRange01(unittest.TestCase):
             ]
             self.assertEqual(pos, pos_names, f"Positional drift in {cls.__name__}")
             expected_kw = (
-                ["png_clip", "relocate"]
+                ["png_clip", "relocate", "relocate_metric"]
                 if cls is TINTO
+                else ["png_clip", "relocate_metric"]
+                if cls in (DeepInsight, Fotomics)
                 else ["png_clip"]
             )
             self.assertEqual(kw, expected_kw, f"Keyword-only drift in {cls.__name__}")

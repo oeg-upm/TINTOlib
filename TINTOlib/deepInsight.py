@@ -81,6 +81,19 @@ class DeepInsight(ParamImageMethod):
         ``(0.0, 1.0)``.
         A ``(lo, hi)`` tuple sets the bounds explicitly. The NPY raster is never
         clipped; active clipping is rejected with ``format='npy'``.
+    relocate_metric : None, str or ('minkowski', p), keyword-only, optional
+        Geometric cost of the displacement made when ``relocate`` is active (only the
+        features that share a pixel with a more relevant one move). ``None`` (default)
+        keeps the native relevance-weighted Manhattan cost. Valid values:
+        ``"manhattan"``, ``"euclidean"``, ``"sqeuclidean"`` (squared cost, not a strict
+        metric), ``"chebyshev"`` or ``("minkowski", p)`` with a real ``1 <= p <= 64``
+        (``p=1`` and ``p=2`` become ``"manhattan"`` and ``"euclidean"``; the bound 64 is
+        an API policy and is not exactly Chebyshev). The relevance multiplies the chosen
+        distance once. The projection, the initial assignment, the selection of the
+        displaced features and their weights do not change. A metric other than
+        ``None`` with ``relocate`` inactive raises ``ValueError``. It is a fit setting,
+        not a record of the layout: ``transform`` does not use it, and changing it after
+        ``fit`` changes nothing until the next ``fit``.
     """
 
 
@@ -101,6 +114,7 @@ class DeepInsight(ParamImageMethod):
             random_seed=default_random_seed,
             *,
             png_clip: Optional[Union[Literal["auto"], Tuple[float, float]]] = None,
+            relocate_metric=None,
     ):
         if (algorithm_rd not in [constants.pca_algorithm, constants.tsne_algorithm,constants.kpca_algorithm]):
             raise TypeError(f"Algorithm_rd parameter must be in {[constants.pca_algorithm, constants.tsne_algorithm,constants.kpca_algorithm]}")
@@ -132,6 +146,7 @@ class DeepInsight(ParamImageMethod):
             cmap,
             random_seed,
             png_clip=png_clip,
+            relocate_metric=relocate_metric,
         )
 
         self.__algorithm_rd = algorithm_rd
@@ -161,6 +176,8 @@ class DeepInsight(ParamImageMethod):
             raise TypeError(
                 "PCA extract method is required to optimize or group using features relevance based on loadings"
             )
+        # Validate the metric before the assignments below: an invalid selector leaves the state untouched.
+        self._resolve_relocate_metric(relocate_mode)
         self._relocate = relocate_mode
         self._algorithm_opt = effective_opt
         super()._fitAlg(x, y)

@@ -6,20 +6,27 @@ from scipy.spatial.distance import cdist
 from scipy.optimize import linear_sum_assignment
 import pandas as pd
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils.relocate_metric import normalize_relocate_metric, relocation_cost_matrix
 
 class AssignerFactory():
     @staticmethod
-    def get_assigner(name,algorithm=None,random_state=23):
+    def get_assigner(name,algorithm=None,random_state=23,*,relocate_metric=None):
         """
 
         Args:
             name: Name of assigner to retrieve
             algorithm: Using in assigners that mapping each pixel with a unique feature. Allow use optimal algorithm or greedy algorithm
             random_state: seed to replicate process
+            relocate_metric: Displacement cost of the relevance assigner only (None keeps its native weighted Manhattan cost).
+                Any other assigner rejects a non-None value; the initial-assignment cost is never affected.
 
         Returns:
             Assigner to mapping pixel and features
         """
+        if relocate_metric is not None and name != constants.relevance_assigner:
+            raise ValueError(
+                f"relocate_metric only applies to the relevance assigner, not to {name!r}."
+            )
         if name == constants.bin_assigner:
             return BinAssigner(name)
         elif name == constants.bin_digitize_assigner:
@@ -29,7 +36,7 @@ class AssignerFactory():
         elif name == constants.pixel_centroids_assigner:
             return PixelsCentroidsAssigner(name, algorithm, random_state)
         elif name == constants.relevance_assigner:
-            return RelevanceAssigner(name, algorithm)
+            return RelevanceAssigner(name, algorithm, metric=relocate_metric)
 
 class Assigner(ABC):
     def __init__(self,name):
@@ -280,8 +287,16 @@ class PixelsCentroidsAssigner(OptimizeAssigner):
         return features_positions
 
 class RelevanceAssigner(OptimizeAssigner):
-    def __init__(self,name,algorithm):
+    def __init__(self,name,algorithm,*,metric=None):
+        """
+        Args:
+            name: assigner name
+            algorithm: 'lsa' or 'greedy'
+            metric: displacement-cost selector (see TINTOlib.utils.relocate_metric). None keeps the native
+                weighted Manhattan cost, computed exactly as before.
+        """
         super().__init__(name,False,algorithm)
+        self.__metric = normalize_relocate_metric(metric, context="RelevanceAssigner.metric")
 
     def assign(self,features_data,dim):
         """
@@ -336,6 +351,13 @@ class RelevanceAssigner(OptimizeAssigner):
             Cost table for assigning each pixel to each feature
         """
         self.__features_overlapping = self.__get_features_overlapping(features_data)
+        if self.__metric is not None:
+            # Explicit metric: the relevance is applied once, as the row weight inside the helper,
+            # which also guarantees a finite float64 C-contiguous result.
+            overlapping = self.__features_overlapping
+            return relocation_cost_matrix(
+                overlapping[:, :2], empty_pixels, self.__metric, weights=overlapping[:, 2]
+            )
         cost_table = np.zeros((self.__features_overlapping.shape[0], empty_pixels.shape[0]))
         i = 0
         # Distances use Python integers and the cost is a float64 product, so that integer

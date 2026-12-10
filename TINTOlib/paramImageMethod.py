@@ -4,6 +4,10 @@ import numpy as np
 import pandas as pd
 from TINTOlib.utils.assigner import AssignerFactory
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils.relocate_metric import (
+    normalize_relocate_metric,
+    require_active_relocate_for_metric,
+)
 from TINTOlib.utils.relocate import (
     _DEFAULT_ALGORITHM_OPT,
     normalize_param_relocate_and_opt,
@@ -75,6 +79,21 @@ class ParamImageMethod(MappingMethod):
            ``(0.0, 1.0)``.
            A ``(lo, hi)`` tuple sets the bounds explicitly. The NPY raster is never
            clipped; active clipping is rejected with ``format='npy'``.
+       relocate_metric : None, str or ('minkowski', p), keyword-only, optional
+           Geometric cost of the displacement made when ``relocate`` is active
+           (only the features that share a pixel with a more relevant one move).
+           ``None`` (default) keeps the native cost, the relevance-weighted
+           Manhattan distance. Valid values: ``"manhattan"``, ``"euclidean"``,
+           ``"sqeuclidean"`` (squared cost, not a strict metric), ``"chebyshev"``
+           or the tuple ``("minkowski", p)`` with a real ``1 <= p <= 64``
+           (``p=1`` and ``p=2`` become ``"manhattan"`` and ``"euclidean"``; the
+           bound 64 is an API policy and is not exactly Chebyshev). The
+           relevance weight multiplies the chosen distance once. Only this cost
+           changes: the projection, the initial assignment, the selection of the
+           displaced features and their weights do not. A metric other than
+           ``None`` with ``relocate`` inactive raises ``ValueError``. It is a fit
+           setting, not a record of the layout: ``transform`` does not use it and
+           changing it after ``fit`` changes nothing until the next ``fit``.
        """
     def __init__(self,
             dim,
@@ -91,6 +110,7 @@ class ParamImageMethod(MappingMethod):
             random_seed=default_random_seed,
             *,
             png_clip: Optional[Union[Literal["auto"], Tuple[float, float]]] = None,
+            relocate_metric=None,
     ):
         if (assignment_method not in assigners_allowed):
             raise ValueError(f"Algorithm_rd parameter must be in {assigners_allowed}")
@@ -114,13 +134,28 @@ class ParamImageMethod(MappingMethod):
             cmap=cmap,
             png_clip=png_clip,
         )
+        # Checked after every pre-existing configuration error and before any new state is stored.
+        canonical_metric = normalize_relocate_metric(
+            relocate_metric, context=f"{type(self).__name__}.relocate_metric"
+        )
+        require_active_relocate_for_metric(relocate_mode, canonical_metric, context=type(self).__name__)
         self._image_dim = dim
         self._algorithm_opt = effective_opt
         self._random_seed = random_seed
         self._assignment_method = assignment_method
         self._relocate = relocate_mode
+        self._relocate_metric = canonical_metric
         self._group_method=group_method
 
+
+    def _resolve_relocate_metric(self, relocate_mode):
+        """Validate the stored ``relocate_metric`` against the canonical ``relocate`` mode, without mutating."""
+        metric = normalize_relocate_metric(
+            getattr(self, "_relocate_metric", None),
+            context=f"{type(self).__name__}.relocate_metric",
+        )
+        require_active_relocate_for_metric(relocate_mode, metric, context=type(self).__name__)
+        return metric
 
     def _fitAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
         """
@@ -138,8 +173,11 @@ class ParamImageMethod(MappingMethod):
             allow_legacy_bool=True,
             context=type(self).__name__,
         )
+        # Validate the metric before this method mutates anything: an invalid selector leaves the state untouched.
+        relocate_metric = self._resolve_relocate_metric(relocate_mode)
         self._relocate = relocate_mode
         self._algorithm_opt = effective_opt
+        self._relocate_metric = relocate_metric
 
         # Relocation needs one pixel per feature: fail before any feature extraction or solver.
         if self._relocate is not None:
@@ -177,7 +215,11 @@ class ParamImageMethod(MappingMethod):
         self._features_positions = assigner.assign(self._features_coord, self._image_dim)
         if (self._relocate is not None):
             if (self._duplicated(self._features_positions)):
-                optimizer = AssignerFactory.get_assigner(constants.relevance_assigner, algorithm=self._algorithm_opt)
+                optimizer = AssignerFactory.get_assigner(
+                    constants.relevance_assigner,
+                    algorithm=self._algorithm_opt,
+                    relocate_metric=getattr(self, "_relocate_metric", None),
+                )
                 self._features_positions = optimizer.assign(np.hstack((self._features_positions,self._features_relevance)), self._image_dim)
 
     def _normalize_loaded_hyperparameters(self, variables: dict) -> dict:
@@ -192,6 +234,13 @@ class ParamImageMethod(MappingMethod):
         )
         out["_relocate"] = relocate_mode
         out["_algorithm_opt"] = effective_opt
+        # A missing key is an explicit None: the receiver's metric is never inherited.
+        loaded_metric = normalize_relocate_metric(
+            out["_relocate_metric"] if "_relocate_metric" in out else None,
+            context=f"{type(self).__name__}.relocate_metric",
+        )
+        require_active_relocate_for_metric(relocate_mode, loaded_metric, context=type(self).__name__)
+        out["_relocate_metric"] = loaded_metric
         return out
 
 

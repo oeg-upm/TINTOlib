@@ -25,6 +25,10 @@ from TINTOlib.utils.relocate import (
     validate_tinto_active_relocated_state,
     validate_unique_feature_labels,
 )
+from TINTOlib.utils.relocate_metric import (
+    normalize_relocate_metric,
+    require_active_relocate_for_metric,
+)
 
 
 ###########################################################
@@ -104,6 +108,20 @@ class TINTO(MappingMethod):
         quadratic Euclidean linear sum assignment (E2 operator, PCA with
         ``submatrix=True``). ``'greedy'`` dispatches the same global assignment
         problem to the optional ``TINTOlib[greedy]`` backend without fallback.
+    relocate_metric : None, str or ('minkowski', p), keyword-only, optional
+        Geometric cost of the displacement of a feature from its continuous PCA
+        position to a pixel in the global relocation (``relocate`` active). ``None``
+        (default) keeps the native cost: squared Euclidean, unweighted. Valid values:
+        ``"manhattan"``, ``"euclidean"``, ``"sqeuclidean"`` (the native cost, squared and
+        not a strict metric), ``"chebyshev"`` or ``("minkowski", p)`` with a real
+        ``1 <= p <= 64`` (``p=1`` and ``p=2`` become ``"manhattan"`` and ``"euclidean"``;
+        the bound 64 is an API policy and is not exactly Chebyshev). Only this cost
+        changes: the PCA projection, the grid, the global assignment of every feature and
+        the solver do not. A metric other than ``None`` with ``relocate=None`` raises
+        ``ValueError``. It is a fit setting, not a record of the layout: ``transform``
+        does not use it, and changing it after ``fit`` changes nothing until the next
+        ``fit``. Explicit metrics may produce a different layout than the default, which
+        changes the generated images; costs of different metrics are not comparable.
 
     Attributes:
     ----------
@@ -152,6 +170,7 @@ class TINTO(MappingMethod):
         *,
         png_clip: Optional[Union[Literal["auto"], Tuple[float, float]]] = None,
         relocate: Optional[Literal["lsa", "greedy"]] = None,
+        relocate_metric=None,
     ):
         canonical_relocate = validate_tinto_active_relocate_config(
             relocate=relocate,
@@ -180,6 +199,10 @@ class TINTO(MappingMethod):
             png_clip=png_clip,
         )
 
+        # Checked after every pre-existing configuration error and before any new state is stored.
+        canonical_metric = normalize_relocate_metric(relocate_metric, context="TINTO.relocate_metric")
+        require_active_relocate_for_metric(canonical_relocate, canonical_metric, context="TINTO")
+
         self.pixels = pixels
 
         self.algorithm = algorithm
@@ -197,6 +220,7 @@ class TINTO(MappingMethod):
         self.zoom = zoom
         self.random_seed = random_seed
         self.relocate = canonical_relocate
+        self.relocate_metric = canonical_metric
         self._relocate_fit_mode = None
 
         self.error_pos = False  # Indicates the overlap of characteristic pixels.
@@ -623,21 +647,32 @@ class TINTO(MappingMethod):
         return x, y
 
     def _fitAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
-        self._relocate_fit_mode = None
-        relocate_mode = validate_tinto_active_relocate_config(
-            relocate=getattr(self, "relocate", None),
-            algorithm=self.algorithm,
-            submatrix=self.submatrix,
-            blur=self.blur,
-            pixels=self.pixels,
-            distance=self.distance,
-            steps=self.steps,
-            amplification=self.amplification,
-            option=self.option,
-            train_m=self.train_m,
-            context="TINTO",
+        try:
+            relocate_mode = validate_tinto_active_relocate_config(
+                relocate=getattr(self, "relocate", None),
+                algorithm=self.algorithm,
+                submatrix=self.submatrix,
+                blur=self.blur,
+                pixels=self.pixels,
+                distance=self.distance,
+                steps=self.steps,
+                amplification=self.amplification,
+                option=self.option,
+                train_m=self.train_m,
+                context="TINTO",
+            )
+        except BaseException:
+            # A rejected relocate configuration still invalidates the fit-mode marker.
+            self._relocate_fit_mode = None
+            raise
+        # The metric is checked before any assignment here: an invalid selector leaves the state untouched.
+        relocate_metric = normalize_relocate_metric(
+            getattr(self, "relocate_metric", None), context="TINTO.relocate_metric"
         )
+        require_active_relocate_for_metric(relocate_mode, relocate_metric, context="TINTO")
+        self._relocate_fit_mode = None
         self.relocate = relocate_mode
+        self.relocate_metric = relocate_metric
 
         if not self.blur:
             self.amplification = 0
@@ -660,6 +695,7 @@ class TINTO(MappingMethod):
                 pixels=self.pixels,
                 random_seed=self.random_seed,
                 solver=relocate_mode,
+                metric=relocate_metric,
             )
             self.obtain_coord = pca_coords
             self.initial_coordinates = shifted_coords
@@ -750,6 +786,21 @@ class TINTO(MappingMethod):
                 self._clear_unfitted_relocate_state()
             raise
 
+    @staticmethod
+    def _with_loaded_relocate_metric(out: dict, mode) -> dict:
+        """Set the canonical ``relocate_metric`` of a loaded state (on the copy, before any setattr).
+
+        A missing key is an explicit ``None``: the receiver's metric is never inherited. A
+        metric other than ``None`` requires an active ``relocate`` recorded in the same state.
+        """
+        metric = normalize_relocate_metric(
+            out["relocate_metric"] if "relocate_metric" in out else None,
+            context="TINTO.relocate_metric",
+        )
+        require_active_relocate_for_metric(mode, metric, context="TINTO")
+        out["relocate_metric"] = metric
+        return out
+
     def _normalize_loaded_hyperparameters(self, variables: dict) -> dict:
         out = dict(variables)
         if "relocate" not in out:
@@ -761,7 +812,7 @@ class TINTO(MappingMethod):
                 )
             out["relocate"] = None
             out["_relocate_fit_mode"] = None
-            return out
+            return self._with_loaded_relocate_metric(out, None)
 
         mode = normalize_tinto_relocate(out["relocate"], context="TINTO.relocate")
         out["relocate"] = mode
@@ -772,7 +823,7 @@ class TINTO(MappingMethod):
                     f"_relocate_fit_mode={out['_relocate_fit_mode']!r}."
                 )
             out["_relocate_fit_mode"] = None
-            return out
+            return self._with_loaded_relocate_metric(out, None)
 
         pipeline_view = out
         if "png_clip" in out and type(out["png_clip"]) is not bool:
@@ -811,7 +862,7 @@ class TINTO(MappingMethod):
             out["initial_coordinates"] = None
             out["vertices"] = None
             out["error_pos"] = False
-            return out
+            return self._with_loaded_relocate_metric(out, mode)
 
         required_fitted = (
             "_relocate_fit_mode",
@@ -842,7 +893,7 @@ class TINTO(MappingMethod):
             features_mapping=out["_features_mapping"],
             context="TINTO",
         )
-        return out
+        return self._with_loaded_relocate_metric(out, mode)
 
     def _coord_loaded_state_complete(self, variables) -> bool:
         required_keys = (

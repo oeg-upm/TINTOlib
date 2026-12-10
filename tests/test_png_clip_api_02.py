@@ -387,7 +387,13 @@ class PNGClipAPI02Test(unittest.TestCase):
             positional = [p.name for p in parameters.values() if p.kind == p.POSITIONAL_OR_KEYWORD]
             keyword_only = [p.name for p in parameters.values() if p.kind == p.KEYWORD_ONLY]
             self.assertEqual(positional, names, cls.__name__)
-            self.assertEqual(keyword_only, ["png_clip", "relocate"] if cls is TINTO else ["png_clip"], cls.__name__)
+            if cls is TINTO:
+                expected_keyword_only = ["png_clip", "relocate", "relocate_metric"]
+            elif cls in (ParamImageMethod, DeepInsight, Fotomics):
+                expected_keyword_only = ["png_clip", "relocate_metric"]
+            else:
+                expected_keyword_only = ["png_clip"]
+            self.assertEqual(keyword_only, expected_keyword_only, cls.__name__)
             self.assertIsNone(parameters["png_clip"].default, cls.__name__)
             self.assertNotIn("png_range", parameters, cls.__name__)
             self.assertFalse([p for p in parameters.values() if p.kind == p.VAR_KEYWORD], cls.__name__)

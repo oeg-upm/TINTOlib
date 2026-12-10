@@ -22,6 +22,9 @@ Design guarantees (TINTO-RELOCATE-01 / R2):
 - Greedy solver dispatch (``asymmetric_greedy_search`` / ``numba``) is strictly
   lazy on fit only, with zero silent fallback to LSA and zero dependency during
   ``loadHyperparameters`` or ``transform``.
+- ``solve_tinto_e2_relocation(..., metric=...)`` optionally replaces ONLY the
+  displacement cost (see :mod:`TINTOlib.utils.relocate_metric`); ``metric=None``
+  keeps the historical call verbatim.
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from scipy.spatial.distance import cdist
 from sklearn.decomposition import PCA
 
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils.relocate_metric import normalize_relocate_metric, relocation_cost_matrix
 
 
 class _DefaultAlgorithmOptType:
@@ -615,6 +619,7 @@ def solve_tinto_e2_relocation(
     pixels: int,
     random_seed: int,
     solver: str,
+    metric: Any = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Execute the faithful TINTO-PCA E2 global quadratic relocation operator.
 
@@ -628,7 +633,14 @@ def solve_tinto_e2_relocation(
        shift to quadrant vertices, and compute continuous grid coords ``q`` in
        ``[0, pixels - 1]``.
     4. Materialize row-major grid ``[(r, c) for r in range(p) for c in range(p)]``
-       and squared Euclidean cost ``cdist(q, grid, metric="sqeuclidean")``.
+       and the displacement cost. With ``metric=None`` it is the historical
+       squared Euclidean ``cdist(q, grid, metric="sqeuclidean")``; with an
+       explicit ``metric`` (``"manhattan"``, ``"euclidean"``, ``"sqeuclidean"``,
+       ``"chebyshev"`` or ``("minkowski", p)``) it is
+       :func:`TINTOlib.utils.relocate_metric.relocation_cost_matrix` on the same
+       ``q`` and ``grid`` (unweighted; the explicit ``"sqeuclidean"`` is the same
+       ``cdist`` call). Only this cost changes: the PCA embedding, ``q``, the
+       grid, the global ``F x P`` problem and the solver are the same.
     5. Solve global injective assignment via ``solver`` (``"lsa"`` or lazy
        optional ``"greedy"`` without fallback), validate integer indices and
        postconditions (``U == F``), and return compact layout arrays without
@@ -656,6 +668,8 @@ def solve_tinto_e2_relocation(
         raise ValueError(
             f"CAPACITY_EXCEEDED: F={n_features} > pixels * pixels ({n_pixels})"
         )
+    # After every pre-existing input check and before any PCA or cost allocation.
+    metric_mode = normalize_relocate_metric(metric, context="TINTO.relocate_metric")
 
     X_trans = X.T
     Z = PCA(n_components=2, random_state=random_seed).fit(X_trans).transform(X_trans)
@@ -687,7 +701,10 @@ def solve_tinto_e2_relocation(
         raise ValueError("Invalid continuous grid coordinates")
 
     grid = np.array([(r, c) for r in range(p) for c in range(p)], dtype=np.float64)
-    cost = cdist(q, grid, metric="sqeuclidean")
+    if metric_mode is None:
+        cost = cdist(q, grid, metric="sqeuclidean")
+    else:
+        cost = relocation_cost_matrix(q, grid, metric_mode)
     if cost.shape != (n_features, n_pixels) or not np.isfinite(cost).all():
         raise ValueError("Relocation cost matrix is non-finite or has invalid shape")
 

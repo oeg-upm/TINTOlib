@@ -2770,7 +2770,13 @@ class TestRelocateDeprecation01(unittest.TestCase):
             migration = [w for w in actual["warnings"] if _depr_is_migration(w[1])]
             actual["warnings"] = [w for w in actual["warnings"] if not _depr_is_migration(w[1])]
             if actual["ok"]:
-                actual["state"] = _depr_two_field_png_state(actual["state"])
+                # The candidate adds exactly one canonical field that the base cannot carry; require it
+                # to be None and compare everything else exactly.
+                candidate_fields = dict(actual["state"][1])
+                self.assertEqual(
+                    candidate_fields.pop("_relocate_metric", "<absent>"), ["NoneType", "None"], label
+                )
+                actual["state"] = _depr_two_field_png_state(["dict", candidate_fields])
             elif case.get("kwargs") == dict(_DEPR_PNG_ROW, image_dim=8):
                 self.assertEqual(expected["exc_msg"], _DEPR_PNG_MESSAGE_BASE, label)
                 self.assertEqual(actual["exc_msg"], _DEPR_PNG_MESSAGE, label)

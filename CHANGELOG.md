@@ -21,6 +21,14 @@ TINTOlib 1.4.2 is a **GitHub-only release** (tagged on GitHub without a PyPI upl
   - `png_clip=(lo, hi)` sets the bounds explicitly: a tuple of two finite real numbers with `lo < hi`.
   - Active clipping draws the PNG on a fixed scale, so colours can differ from the default even for values inside the bounds. The `float64` NPY raster is not clipped, and active clipping is rejected with `format="npy"`.
   - Migration from unreleased `1.4.2` development builds, which used a boolean `png_clip` plus `png_range`: `False` becomes `None`, `True` becomes `"auto"`, and `True` with `png_range=(lo, hi)` becomes `png_clip=(lo, hi)`. `png_range` is no longer accepted. States saved with the earlier fields still load with the equivalent setting.
+- **Selectable displacement cost for relocation, `relocate_metric`**, in `TINTO`, `DeepInsight` and `Fotomics` (change prepared for `1.4.2`; keyword-only, added after the existing keyword-only parameters, no positional signature changes):
+  - Accepted values: `None` (default), `"manhattan"`, `"euclidean"`, `"sqeuclidean"`, `"chebyshev"` or the tuple `("minkowski", p)` with a real `1 <= p <= 64` (`p=1` and `p=2` are the same as `"manhattan"` and `"euclidean"`; the upper bound is an API policy and `p=64` is not exactly Chebyshev). Names are exact (no case folding or aliases).
+  - It changes only the cost of moving a feature to its destination pixel when `relocate` is active. The projection/embedding, the initial assignment, which features move, their relevance weights, capacity rules and rendering are unchanged.
+  - `None` keeps the previous behavior: `TINTO` uses the unweighted squared Euclidean cost over all features and pixels; `DeepInsight` and `Fotomics` use the relevance-weighted Manhattan cost for the features that share a pixel. Passing the equivalent explicit value (`"sqeuclidean"` for `TINTO`, `"manhattan"` for `DeepInsight`/`Fotomics`) is intended to give the same cost.
+  - Other metrics can produce a different layout, and therefore different images, than the default. `"sqeuclidean"` is a squared cost, not a strict metric, and its optimum can differ from the one for `"euclidean"`. Costs of different metrics are not comparable. In `DeepInsight`/`Fotomics` the relevance weight multiplies the chosen distance once and is never rescaled.
+  - A metric other than `None` with `relocate=None` raises `ValueError`. `DeepInsight`/`Fotomics` only evaluate the cost when pixel collisions occur.
+  - The metric is a fit setting, not a record of the layout. `transform` and `loadHyperparameters` never recompute the layout; changing the metric after `fit` has no effect until the next `fit`, and a state saved after such an edit keeps the earlier layout. States saved before this parameter load with `relocate_metric=None`.
+  - With `relocate="greedy"` the optional backend, its configuration and its limits are unchanged, and no new optimality or determinism guarantee is given.
 
 ### Changed
 
