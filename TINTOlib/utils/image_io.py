@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import pickle
 import shutil
 import stat
 import struct
@@ -60,6 +61,111 @@ def _flag(value, name):
     if not isinstance(value, (bool, np.bool_)):
         raise TypeError(f"{name} must be a boolean (got {type(value).__name__})")
     return bool(value)
+
+
+def _strict_bool(value, name):
+    """Validate that ``value`` is strictly a Python ``bool`` (rejects int, np.bool_, None, str)."""
+    if type(value) is not bool:
+        raise TypeError(f"{name} must be a Python bool (got {type(value).__name__})")
+    return value
+
+
+def _load_hyperparameters_dict(filename, owner_name):
+    """Read a trusted hyperparameters pickle file once and verify it is a dictionary."""
+    with open(filename, "rb") as f:
+        variables = pickle.load(f)
+    if not isinstance(variables, dict):
+        raise TypeError(
+            f"Invalid hyperparameters file for {owner_name}: expected a dictionary."
+        )
+    return variables
+
+
+def _clip_bar_fractions(sample):
+    """Validate finiteness and return a non-mutating copy clipped to [0, 1].
+
+    Preserves the input array's numeric dtype (including ``float32``) so in-range
+    finite fractions keep exact legacy multiplication/floor arithmetic at
+    ``k / max_bar_height`` thresholds.
+    """
+    arr = np.array(sample, copy=True)
+    if (
+        arr.dtype.fields is not None
+        or arr.dtype.subdtype is not None
+        or arr.dtype.kind not in ("u", "i", "f")
+    ):
+        raise TypeError(
+            f"Bar fractions must be real numeric values (got dtype {arr.dtype!r})"
+        )
+    if arr.dtype.kind == "f":
+        if not np.isfinite(arr).all():
+            raise ValueError(
+                "Non-finite values (NaN or Inf) detected in bar fractions before clipping"
+            )
+        lo = arr.dtype.type(0.0)
+        hi = arr.dtype.type(1.0)
+    else:
+        lo = arr.dtype.type(0)
+        hi = arr.dtype.type(1)
+    return np.clip(arr, lo, hi)
+
+
+def _compute_clipped_bar_heights(sample, max_bar_height):
+    """Validate finiteness and compute safe ``int64`` bar heights in ``[0, H]`` (``0`` if ``H <= 0``).
+
+    Used exclusively by the opt-in ``clip_bars=True`` branch of ``BarGraph`` and
+    ``Combination``. Always validates real numeric dtype and finiteness via
+    ``_clip_bar_fractions`` (even when ``max_bar_height <= 0``) without mutating
+    ``sample``.
+
+    Precision and bound guarantees:
+    - ``max_bar_height <= 0`` -> all-zero ``int64`` array.
+    - Integer dtypes (including narrow ``int8``/``uint8``): clipped fractions are
+      strictly in ``{0, 1}`` and multiplied in ``int64`` to avoid narrow-integer
+      overflow when ``H`` exceeds the input dtype maximum.
+    - Floating dtypes: preserves input dtype arithmetic ``bar_input * H`` when
+      ``H <= finfo(dtype).max`` so in-range thresholds such as
+      ``float32(0.7) * 10 == float32(7.0) -> 7`` remain identical to legacy;
+      falls back to ``float64`` multiplication only when ``H > finfo(dtype).max``
+      (where ``dtype(H)`` itself overflows). Final heights are clamped to safe
+      ``int64`` bounds ``[0, H]`` with exact endpoints ``x <= 0 -> 0`` and
+      ``x >= 1 -> H`` (preventing reduced-precision rounding such as
+      ``float16(2051) == 2052`` from overflowing padding or ``float16(2049) == 2048``
+      from falling short of ``H``).
+    """
+    if isinstance(max_bar_height, (bool, np.bool_)) or not isinstance(
+        max_bar_height, (int, np.integer)
+    ):
+        raise TypeError(
+            f"max_bar_height must be an integer (got {type(max_bar_height).__name__})"
+        )
+    h_int = int(max_bar_height)
+    bar_input = _clip_bar_fractions(sample)
+    if h_int <= 0:
+        return np.zeros(bar_input.shape, dtype=np.int64)
+    if bar_input.dtype.kind in ("u", "i"):
+        return bar_input.astype(np.int64) * np.int64(h_int)
+
+    lo = bar_input.dtype.type(0.0)
+    hi = bar_input.dtype.type(1.0)
+    fmax = float(np.finfo(bar_input.dtype).max)
+    if h_int <= fmax:
+        with np.errstate(over="ignore", invalid="ignore"):
+            scaled = bar_input * h_int
+        if np.isfinite(scaled).all():
+            heights = np.floor(scaled).astype(np.int64)
+        else:
+            heights = np.floor(bar_input.astype(np.float64) * float(h_int)).astype(
+                np.int64
+            )
+    else:
+        heights = np.floor(bar_input.astype(np.float64) * float(h_int)).astype(
+            np.int64
+        )
+    heights = np.clip(heights, np.int64(0), np.int64(h_int))
+    heights = np.where(bar_input <= lo, np.int64(0), heights)
+    heights = np.where(bar_input >= hi, np.int64(h_int), heights)
+    return heights.astype(np.int64, copy=False)
 
 
 def _int(value, name, minimum=0):
@@ -490,23 +596,62 @@ def _validate_native_dual(image_matrix, zoom):
     return a
 
 
-def _write_native_pair(image_matrix, png_path, npy_path=None, *, cmap):
-    """Write a paired legacy PNG and float64 NPY from one MappingMethod raster.
+def _validate_clipped_png_raster(image_matrix, png_bounds):
+    """Validate a 2D HW finite scalar raster and return (float64_raw, clipped_copy, lo, hi)."""
+    lo, hi = RasterScale.from_bounds(png_bounds).bounds
+    a = _array(image_matrix)
+    _layout(a.shape, "HW")
+    a_f64 = _finite_cast(a, np.float64)
+    clipped = np.clip(a_f64, lo, hi)
+    return a_f64, clipped, lo, hi
 
-    MappingMethod applies its own zoom exactly once before calling this helper.
-    PNG preserves matplotlib's legacy cmap and per-image autoscale; NPY preserves
-    the exact float64 scalar raster.
+
+def _write_native_png(image_matrix, png_path, *, cmap, png_bounds=None):
+    """Write a MappingMethod native PNG with optional fixed-bounds clipping.
+
+    When ``png_bounds is None``, delegates directly to matplotlib's legacy
+    ``plt.imsave`` without adding validations or casts. When ``png_bounds`` is
+    provided, validates 2D HW layout, dtype, element limits, and finiteness
+    before clipping a non-mutating float64 copy to ``(lo, hi)`` and saving with
+    fixed ``vmin=lo, vmax=hi``.
     """
     import matplotlib.pyplot as plt
 
-    a = _array(image_matrix)
-    _layout(a.shape, "HW")
+    png_path = _path(png_path, ".png")
+    if png_bounds is None:
+        plt.imsave(png_path, image_matrix, cmap=cmap, format="png")
+        return
+    _a_f64, clipped, lo, hi = _validate_clipped_png_raster(image_matrix, png_bounds)
+    plt.imsave(png_path, clipped, cmap=cmap, format="png", vmin=lo, vmax=hi)
+
+
+def _write_native_pair(image_matrix, png_path, npy_path=None, *, cmap, png_bounds=None):
+    """Write a paired native PNG and float64 NPY from one MappingMethod raster.
+
+    MappingMethod applies its own zoom exactly once before calling this helper.
+    When ``png_bounds is None`` (default), PNG preserves matplotlib's legacy
+    cmap and per-image autoscale; when ``png_bounds`` is given, PNG is rendered
+    from a non-mutating copy clipped to ``(lo, hi)`` with fixed ``vmin=lo, vmax=hi``.
+    In both modes, NPY always preserves the exact unclipped float64 scalar raster.
+    """
+    import matplotlib.pyplot as plt
+
     png_path = _path(png_path, ".png")
     npy_path = png_path.with_suffix(".npy") if npy_path is None else _path(npy_path, ".npy")
-    npy = np.ascontiguousarray(_finite_cast(a, np.float64))
+    if png_bounds is None:
+        a = _array(image_matrix)
+        _layout(a.shape, "HW")
+        npy = np.ascontiguousarray(_finite_cast(a, np.float64))
+        png_writer = lambda p: plt.imsave(p, a, cmap=cmap, format="png")
+    else:
+        a_f64, clipped, lo, hi = _validate_clipped_png_raster(image_matrix, png_bounds)
+        npy = np.ascontiguousarray(a_f64)
+        png_writer = lambda p: plt.imsave(
+            p, clipped, cmap=cmap, format="png", vmin=lo, vmax=hi
+        )
     _atomic_group(
         [
-            (png_path, lambda p: plt.imsave(p, a, cmap=cmap, format="png")),
+            (png_path, png_writer),
             (npy_path, _npy_writer(npy)),
         ],
         overwrite=False,
@@ -595,6 +740,127 @@ def _write_clusters_pair(uint8_matrix, npy_matrix, png_path, npy_path=None, *, e
         [
             (png_path, _write_pil_png),
             (npy_path, _npy_writer(npy)),
+        ],
+        overwrite=False,
+    )
+
+
+def _validate_encoder_raster(
+    raster,
+    *,
+    expected_layout,
+    expected_dtype,
+    value_bounds=None,
+    integer_exact=False,
+    name="encoder",
+):
+    """Validate an encoder's native raster before NPY/dual serialization.
+
+    Preserves the caller's input object without mutation, enforces shape/layout,
+    element limits, finiteness, optional value bounds, and optional exact
+    integrality (without rounding or clipping).
+    """
+    arr = np.asarray(raster)
+    if arr.size == 0:
+        raise ValueError(f"Empty {name} raster is not supported")
+    if (
+        arr.dtype.fields is not None
+        or arr.dtype.subdtype is not None
+        or arr.dtype.kind not in ("u", "i", "f")
+    ):
+        raise ValueError(f"Unsupported dtype {arr.dtype!r} in {name} raster")
+    if expected_layout == "HW":
+        if arr.ndim != 2:
+            raise ValueError(
+                f"{name} raster must be a 2D HW array (got shape {arr.shape})"
+            )
+    elif expected_layout == "HWC3":
+        if arr.ndim != 3 or arr.shape[-1] != 3:
+            raise ValueError(
+                f"{name} raster must be a 3D HWC array with 3 channels (got shape {arr.shape})"
+            )
+    else:
+        raise ValueError(f"Unsupported expected_layout: {expected_layout!r}")
+
+    _size(arr.shape)
+    if not np.isfinite(arr).all():
+        raise ValueError(f"Non-finite values (NaN or Inf) detected in {name} raster")
+
+    if value_bounds is not None:
+        lo, hi = value_bounds
+        if np.any(arr < lo) or np.any(arr > hi):
+            raise ValueError(
+                f"{name} raster values lie outside expected bounds [{lo}, {hi}]"
+            )
+
+    if integer_exact and arr.dtype.kind == "f":
+        if not np.array_equal(arr, np.trunc(arr)):
+            raise ValueError(f"Non-integer values detected in {name} raster")
+
+    target = _dtype(expected_dtype)
+    if target == np.dtype(np.uint8):
+        if integer_exact:
+            return np.ascontiguousarray(arr, dtype=np.uint8)
+        if arr.dtype != np.uint8:
+            raise ValueError(f"Expected uint8 {name} raster, got {arr.dtype}")
+        return np.ascontiguousarray(arr, dtype=np.uint8)
+    return np.ascontiguousarray(_finite_cast(arr, target))
+
+
+def _write_encoder_npy(
+    npy_array,
+    npy_path,
+    *,
+    expected_layout,
+    expected_dtype,
+    value_bounds=None,
+    integer_exact=False,
+    name="encoder",
+    overwrite=True,
+):
+    """Validate and atomically write a standalone native NPY raster for an encoder."""
+    npy = _validate_encoder_raster(
+        npy_array,
+        expected_layout=expected_layout,
+        expected_dtype=expected_dtype,
+        value_bounds=value_bounds,
+        integer_exact=integer_exact,
+        name=name,
+    )
+    dst = _path(npy_path, ".npy")
+    _validate_non_symlink_ancestors(dst, target_kind="file", allow_system_root_links=True)
+    _atomic_group([(dst, _npy_writer(npy))], overwrite=overwrite)
+
+
+def _write_encoder_pair(
+    npy_array,
+    png_writer,
+    png_path,
+    npy_path,
+    *,
+    expected_layout,
+    expected_dtype,
+    value_bounds=None,
+    integer_exact=False,
+    name="encoder",
+):
+    """Validate and atomically write a paired legacy PNG and native NPY raster."""
+    npy = _validate_encoder_raster(
+        npy_array,
+        expected_layout=expected_layout,
+        expected_dtype=expected_dtype,
+        value_bounds=value_bounds,
+        integer_exact=integer_exact,
+        name=name,
+    )
+    png_dst = _path(png_path, ".png")
+    npy_dst = _path(npy_path, ".npy")
+    _validate_non_symlink_ancestors(png_dst, target_kind="file", allow_system_root_links=True)
+    _validate_non_symlink_ancestors(npy_dst, target_kind="file", allow_system_root_links=True)
+    _atomic_group(
+        [
+            (png_dst, png_writer),
+            (npy_dst, _npy_writer(npy)),
         ],
         overwrite=False,
     )

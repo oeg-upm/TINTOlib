@@ -1,5 +1,6 @@
 # Standard library imports
 import os
+from pathlib import Path
 
 # Third-party library imports
 import numpy as np
@@ -13,6 +14,7 @@ from sklearn.preprocessing import MinMaxScaler
 
 # Local application/library imports
 from TINTOlib.abstractImageMethod import AbstractImageMethod
+import TINTOlib.utils.constants as constants
 
 ###########################################################
 ################    Distance Matrix    ####################
@@ -40,8 +42,15 @@ class DistanceMatrix(AbstractImageMethod):
     zoom : int, optional
         Multiplication factor determining the size of the saved image relative to the original size. 
         Default is 1. Valid values: integer > 0.
+    format : str, keyword-only, optional
+        Output format: 'png' (default, legacy Pillow L uint8 via truncation), 'npy'
+        (pre-quantization float64 HW raster), or 'both' (paired legacy PNG in ``png/``
+        and float64 NPY in ``npy/`` from a single rasterization, with ``image_exports.csv``).
+        Non-finite rasters (e.g., constant zero-range observations) raise ``ValueError``
+        in ``'npy'`` and ``'both'`` modes without imputing values.
     """
     default_zoom = 1  # Rescale factor for saving the image              
+    default_format = constants.png_format  # Output format ('png', 'npy', 'both')
 
     def __init__(
         self,
@@ -49,23 +58,211 @@ class DistanceMatrix(AbstractImageMethod):
         transformer=_DEFAULT_TRANSFORMER,
         verbose = None,
         zoom: int = default_zoom,
+        *,
+        format: str = default_format,
     ):
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer)
+        super().__init__(problem=problem, verbose=verbose, transformer=transformer, format=format)
 
         self.zoom = zoom
+        self._coord_feature_names = None
+        self._coord_state_available = False
+
+    def loadHyperparameters(self, filename='objs.pkl'):
+        """Load saved hyperparameters from a trusted pickle file (single deserialization)."""
+        from TINTOlib.utils.image_io import _load_hyperparameters_dict
+
+        variables = _load_hyperparameters_dict(filename, type(self).__name__)
+
+        if "format" in variables:
+            loaded_format = variables["format"]
+            self._validate_format(loaded_format)
+        else:
+            loaded_format = constants.png_format
+
+        for key, val in variables.items():
+            setattr(self, key, val)
+        self.format = loaded_format
+        from TINTOlib.utils.coordinates import (
+            check_persisted_coord_flag,
+            safe_copy_coord_payload,
+        )
+
+        persisted_flag = check_persisted_coord_flag(variables, "_coord_state_available")
+        loaded_names = (
+            safe_copy_coord_payload(variables["_coord_feature_names"])
+            if "_coord_feature_names" in variables
+            else None
+        )
+        self._coord_feature_names = loaded_names
+        if persisted_flag is False:
+            self._coord_state_available = False
+        else:
+            raw_fitted = variables.get("_fitted", False)
+            loaded_fitted = isinstance(raw_fitted, (bool, np.bool_)) and bool(raw_fitted)
+            loaded_geom_ok = "zoom" in variables
+            self._coord_state_available = bool(
+                loaded_fitted and loaded_geom_ok and loaded_names is not None
+            )
+
+        if self.verbose:
+            print(f"Hyperparameters successfully loaded from {filename}.")
+
+    def _supports_npy_export(self) -> bool:
+        return True
+
+    def _supports_dual_export(self) -> bool:
+        return True
+
+    def _strict_npy_destination_guard(self) -> bool:
+        return True
+
+    def _img_to_files(self, image_matrix, png_file, npy_file):
+        from TINTOlib.utils.image_io import _write_encoder_pair
+
+        def _write_pil_png(p):
+            img = Image.fromarray(np.uint8(np.squeeze(image_matrix) * 255))
+            img.save(p, format="PNG")
+
+        _write_encoder_pair(
+            image_matrix,
+            _write_pil_png,
+            png_file,
+            npy_file,
+            expected_layout="HW",
+            expected_dtype=np.float64,
+            name="DistanceMatrix",
+        )
 
     def _img_to_file(self, image_matrix, file):
+        if self.format == constants.both_format:
+            npy_file = str(Path(file).with_suffix("." + constants.npy_format))
+            self._img_to_files(image_matrix, file, npy_file)
+            return
+        if self.format == constants.npy_format:
+            from TINTOlib.utils.image_io import _write_encoder_npy
+
+            _write_encoder_npy(
+                image_matrix,
+                file,
+                expected_layout="HW",
+                expected_dtype=np.float64,
+                name="DistanceMatrix",
+                overwrite=True,
+            )
+            return
         img = Image.fromarray(np.uint8(np.squeeze(image_matrix) * 255))
         img.save(file)
 
     def _fitAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
         """
-        Fit method for stateless transformers. Does nothing and returns self.
+        Fit method for stateless transformers. Records compact feature schema metadata and returns self.
         """
+        self._coord_feature_names = tuple(x.columns)
+        self._coord_state_available = True
         return self
+
+    def _build_feature_regions_payload(self):
+        from TINTOlib.utils.coordinates import (
+            build_feature_regions_df,
+            build_region_spatial_metadata,
+            is_flag_strict_true,
+            strict_int,
+            validate_feature_names,
+        )
+
+        raw_fitted = getattr(self, "_fitted", False)
+        if not (isinstance(raw_fitted, (bool, np.bool_)) and bool(raw_fitted)):
+            raise RuntimeError(constants.untrained_model_message)
+        if not is_flag_strict_true(self, "_coord_state_available") or self._coord_feature_names is None:
+            raise RuntimeError(
+                "DistanceMatrix spatial region metadata is unavailable or invalidated (e.g., legacy or "
+                "incomplete loaded state); refit the encoder to query get_feature_regions()."
+            )
+        features = validate_feature_names(self._coord_feature_names, owner="DistanceMatrix")
+        zoom = strict_int(self.zoom, "zoom", minimum=1)
+        d = len(features)
+        support_sem = "exact_deterministic_sample_normalized_pairwise"
+        records = []
+        for k, feat in enumerate(features):
+            records.append(
+                {
+                    "feature_index": k,
+                    "feature": feat,
+                    "channel_index": 0,
+                    "channel_name": "L",
+                    "role": "pair_row_axis",
+                    "correspondence_type": "axis_of_ordered_pairs",
+                    "support_semantics": support_sem,
+                    "exclusive_ownership": False,
+                    "logical_row_start": k,
+                    "logical_row_end": k + 1,
+                    "logical_col_start": 0,
+                    "logical_col_end": d,
+                    "row_start": k * zoom,
+                    "row_end": (k + 1) * zoom,
+                    "col_start": 0,
+                    "col_end": d * zoom,
+                }
+            )
+            records.append(
+                {
+                    "feature_index": k,
+                    "feature": feat,
+                    "channel_index": 0,
+                    "channel_name": "L",
+                    "role": "pair_col_axis",
+                    "correspondence_type": "axis_of_ordered_pairs",
+                    "support_semantics": support_sem,
+                    "exclusive_ownership": False,
+                    "logical_row_start": 0,
+                    "logical_row_end": d,
+                    "logical_col_start": k,
+                    "logical_col_end": k + 1,
+                    "row_start": 0,
+                    "row_end": d * zoom,
+                    "col_start": k * zoom,
+                    "col_end": (k + 1) * zoom,
+                }
+            )
+        df = build_feature_regions_df(records)
+        meta = build_region_spatial_metadata(
+            encoder_name="DistanceMatrix",
+            logical_shape=(d, d),
+            exported_shape=(d * zoom, d * zoom),
+            layout="HW",
+            zoom=zoom,
+            n_features=d,
+            n_region_rows=len(records),
+            channels=[
+                {
+                    "channel_index": 0,
+                    "channel_name": "L",
+                    "role_summary": "ordered_pair_row_and_col_axes",
+                    "support_semantics": support_sem,
+                }
+            ],
+            encoder_details={
+                "antisymmetric_signed_diff": True,
+                "pair_formula": "x_i - x_j",
+                "sample_normalized": True,
+                "compact_axis_representation": "2d_rows_not_d_squared",
+            },
+        )
+        return df, meta
+
+    def get_feature_regions(self) -> pd.DataFrame:
+        """Return compact O(d) DataFrame of DistanceMatrix ordered-pair row and column axes."""
+        df, _ = self._build_feature_regions_payload()
+        return df
+
+    @property
+    def spatial_metadata_(self) -> dict:
+        """Read-only defensive dict describing DistanceMatrix axis geometry."""
+        _, meta = self._build_feature_regions_payload()
+        return meta
     
     def _transformAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
         X = x.values

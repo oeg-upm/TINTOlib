@@ -1,5 +1,84 @@
 # Changelog
 
+## 1.4.2 - 2026-12-07
+
+TINTOlib 1.4.2 is a **GitHub-only release** (tagged on GitHub without a PyPI upload; `pip install TINTOlib` on PyPI remains at `1.4.1`). It extends native NumPy (`.npy`) and separated dual PNG/NPY (`format="both"`) exports to the five previously PNG-only encoders while preserving all historical defaults, positional signatures, PNG outputs, and encoding algorithms across all twelve built-in encoders (except the `DeepInsight`/`Fotomics` relocation correction listed under *Fixed*).
+
+> **Documentation notice:** By maintainer decision, updates to `README.md`, ReadTheDocs, and general documentation are deferred until the next cumulative PyPI release. Packaged `README.md` still reflects `1.4.1` (including the earlier note listing the five encoders as PNG-only), and `docs/image_io.md` / `examples/export_io_r2_example.py` retain candidate labels from `NPY-ALL-01`. Use this `CHANGELOG.md` entry and the GitHub `v1.4.2` Release notes as the authoritative delta reference for `1.4.2`.
+
+### Added
+
+- **COORD-API-02 read-only fitted-layout queries** for TINTO, IGTD, REFINED, DeepInsight, and Fotomics. The new views are `feature_names_` and `layout_statistics_`, with typed feature and pixel lookups via `get_feature_coordinates` and `get_pixel_features`. `get_image_mapping` relates caller-supplied float64 scalar or decoded uint8 RGB/RGBA arrays to fitted anchors. It keeps observed raster values, supplied raw/effective values, and learned encoder relevance separate, with explicit coordinate space, region/channel selection, and a required row budget. It does not infer a raster's origin, undo clipping/quantization, or project attributions.
+- **DeepInsight/Fotomics `feature_relevance_`** exposes weights only when their fitted provenance is available. New states carry one private provenance marker; older states still load under the existing rules, with relevance unavailable for this view unless certified. Existing COORD schemas and rendering are unchanged.
+
+- **Native `.npy` and separated dual export (`format="both"`) across the five remaining encoders** (bringing all twelve built-in encoders to native `png` / `npy` / `both` support; default remains `format="png"`, keyword-only `format` appended at the end of `__init__`, no `npy_dtype` added, and no `features_positions.csv` emitted):
+  - `BarGraph`: `uint8` `HW` `(0, 255)` array `(S*zoom, S*zoom)` extracted directly from the resized in-memory Pillow `L` image (`NEAREST`), matching decoded PNG `L` pixel-for-pixel.
+  - `DistanceMatrix`: pre-quantization `float64` `HW` `(d*zoom, d*zoom)` raster. Legacy `format="png"` keeps exact `np.uint8(np.squeeze(image_matrix) * 255)` behavior; non-finite rasters (e.g., constant zero-range or overflow observations) raise `ValueError` in `format="npy"` and `format="both"` without imputing values (rolling back `both` exports cleanly).
+  - `Combination`: pre-quantization `float64` `HWC` `(d*zoom, d*zoom, 3)` raster with channels `(R=DistanceMatrix, G=BarGraph 0/1, B=row-normalized values)`. Applies the same non-finite policy as `DistanceMatrix` (legacy PNG unchanged; `ValueError` in `npy`/`both` with rollback in `both`).
+  - `FeatureWrap`: `uint8` `HW` `(size[0]*zoom, size[1]*zoom)` packed byte raster (`0..255`) validated for finiteness, bounds `[0, 255]`, and exact integrality before cast (no rounding or clipping); legacy matplotlib `gray` RGBA PNG unchanged.
+  - `SuperTML`: `uint8` `HWC` `(pixels, pixels, 3)` RGB array extracted directly from the rendered PIL `RGB` image, matching decoded PNG `RGB` pixel-for-pixel. `SuperTML-EF` supports all problem types; `SuperTML-VF` requires targets `y` during `fit` (raising `ValueError` for `problem="unsupervised"` across all formats) and requires a resolvable `arial.ttf` font without silent fallback.
+- **Standalone `format="npy"` destination guard on the five newly enabled encoders:** Pre-`fit`/`mkdir` ancestor-symlink and root-confinement checks while preserving standalone `overwrite=True` semantics for regular files.
+- **Fixed-scale PNG clipping through one parameter, `png_clip`**, in `TINTO`, `IGTD`, `REFINED`, `DeepInsight` and `Fotomics` (change prepared for `1.4.2`):
+  - `png_clip=None` (default) keeps the historical PNG output, scaled image by image.
+  - `png_clip="auto"` uses the nominal bounds of the method: the `feature_range` of an exact `MinMaxScaler`, `(0, 1)` for an exact `LogScaler`, and `(0, 255)` for `IGTD`. Other transformers need explicit bounds.
+  - `png_clip=(lo, hi)` sets the bounds explicitly: a tuple of two finite real numbers with `lo < hi`.
+  - Active clipping draws the PNG on a fixed scale, so colours can differ from the default even for values inside the bounds. The `float64` NPY raster is not clipped, and active clipping is rejected with `format="npy"`.
+  - Migration from unreleased `1.4.2` development builds, which used a boolean `png_clip` plus `png_range`: `False` becomes `None`, `True` becomes `"auto"`, and `True` with `png_range=(lo, hi)` becomes `png_clip=(lo, hi)`. `png_range` is no longer accepted. States saved with the earlier fields still load with the equivalent setting.
+- **Selectable displacement cost for relocation, `relocate_metric`**, in `TINTO`, `DeepInsight` and `Fotomics` (change prepared for `1.4.2`; keyword-only, added after the existing keyword-only parameters, no positional signature changes):
+  - Accepted values: `None` (default), `"manhattan"`, `"euclidean"`, `"sqeuclidean"`, `"chebyshev"` or the tuple `("minkowski", p)` with a real `1 <= p <= 64` (`p=1` and `p=2` are the same as `"manhattan"` and `"euclidean"`; the upper bound is an API policy and `p=64` is not exactly Chebyshev). Names are exact (no case folding or aliases).
+  - It changes only the cost of moving a feature to its destination pixel when `relocate` is active. The projection/embedding, the initial assignment, which features move, their relevance weights, capacity rules and rendering are unchanged.
+  - `None` keeps the previous behavior: `TINTO` uses the unweighted squared Euclidean cost over all features and pixels; `DeepInsight` and `Fotomics` use the relevance-weighted Manhattan cost for the features that share a pixel. Passing the equivalent explicit value (`"sqeuclidean"` for `TINTO`, `"manhattan"` for `DeepInsight`/`Fotomics`) is intended to give the same cost.
+  - Other metrics can produce a different layout, and therefore different images, than the default. `"sqeuclidean"` is a squared cost, not a strict metric, and its optimum can differ from the one for `"euclidean"`. Costs of different metrics are not comparable. In `DeepInsight`/`Fotomics` the relevance weight multiplies the chosen distance once and is never rescaled.
+  - A metric other than `None` with `relocate=None` raises `ValueError`. `DeepInsight`/`Fotomics` only evaluate the cost when pixel collisions occur.
+  - The metric is a fit setting, not a record of the layout. `transform` and `loadHyperparameters` never recompute the layout; changing the metric after `fit` has no effect until the next `fit`, and a state saved after such an edit keeps the earlier layout. States saved before this parameter load with `relocate_metric=None`.
+  - With `relocate="greedy"` the optional backend, its configuration and its limits are unchanged, and no new optimality or determinism guarantee is given.
+
+### Changed
+
+- **Behavior change (`format="both"` destination hardening across all twelve encoders, including the seven from `1.4.1`):** Dual export now validates the full ancestor directory chain before `fit` and directory creation, rejecting non-empty or non-directory targets, lexical `..` path traversal, and symlink ancestors (preserving only macOS system links `/tmp`, `/var`, and `/etc` as non-final ancestors), confining sample files, `<problem>.csv`, `image_exports.csv`, and `features_positions.csv` under the canonical output root, and surfacing rollback failures (`RuntimeError`) instead of hiding them. Callers using symlinked parent paths or `..` segments in `format="both"` must pass a canonical/resolved new or empty directory path.
+
+### Fixed
+
+- **Relocation cost in `DeepInsight` and `Fotomics` (`relocate` active)** (change prepared for `1.4.2`). The cost matrix read its columns in the wrong order, so the feature index was used as the weight. Relocation now minimizes the relevance-weighted Manhattan distance from each displaced feature to its new pixel (`"lsa"` finds the minimum; `"greedy"` remains an approximation). New fits that have pixel collisions can produce different layouts than before, with either solver; fits without collisions and `relocate=None` are not affected.
+- **Explicit capacity limit for active relocation.** With `relocate` active and more features than `image_dim * image_dim` pixels, `fit` and `fit_transform` now raise `ValueError` (`CAPACITY_EXCEEDED`) before any assignment solver runs. Previously `"lsa"` returned a layout that still had collisions, and `"greedy"` failed later inside its backend. The internal relevance assigner also rejects non-finite or out-of-range input and incomplete solver output.
+- **Saved states are not recomputed.** Previously fitted objects keep their stored positions when loaded and transformed, including layouts with remaining collisions; the new rules apply only when fitting again.
+
+### Deprecated
+
+- **Boolean `relocate` and the `algorithm_opt` parameter in `DeepInsight` and `Fotomics`** (change prepared for `1.4.2`). The canonical API is `relocate=None`, `"lsa"` or `"greedy"`. Legacy arguments keep working with the same effective configuration and the same errors, and a valid legacy call to either constructor now emits one `FutureWarning` (subject to Python's standard warning filters). No removal version or date has been set. `fit`, `transform`, `saveHyperparameters` and `loadHyperparameters`, including loading older saved states, emit no migration warning. `TINTO` is unaffected.
+
+#### Migration notes
+
+The same replacements apply to `Fotomics`:
+
+| Before | After |
+| --- | --- |
+| `DeepInsight(image_dim=8, relocate=True)` | `DeepInsight(image_dim=8, relocate="lsa")` |
+| `DeepInsight(image_dim=8, relocate=True, algorithm_opt="greedy")` | `DeepInsight(image_dim=8, relocate="greedy")` |
+| `DeepInsight(image_dim=8, relocate=False)` | `DeepInsight(image_dim=8)` |
+| `DeepInsight(image_dim=8, relocate=False, algorithm_opt="lsa")` | `DeepInsight(image_dim=8)` |
+| `DeepInsight(image_dim=8, relocate="greedy", algorithm_opt="greedy")` | `DeepInsight(image_dim=8, relocate="greedy")` |
+
+**Exception: `algorithm_opt="greedy"` with `relocate=None` or `False`.** This selects the optimizer of the initial assignment (for example with `assignment_method="pixel_centroids_assigner"`) without enabling relocation. The behavior is retained for compatibility and has no universally equivalent canonical replacement. Do not switch to `relocate="greedy"` just to remove the warning: that enables additional relocation and can change the resulting layout.
+
+### Known Limitations & Scope Notes
+
+- **Preserved historical behaviors (not altered in `1.4.2`, tracked in maintenance backlog):**
+  - `BarGraph` and channel G of `Combination` can wrap negative bar heights via Python negative slicing when `transform`/holdout values fall below `TRAIN` minima under default `MinMaxScaler(clip=False)`.
+  - `FeatureWrap` retains its pre-existing internal preprocessor refit inside `transform` (batch-dependent) and base numeric-only input validation.
+  - `SuperTML-VF` retains its pre-existing unseeded global `np.random.shuffle` prior to `RandomForest` fitting and silent omission of unplaced text boxes when canvas space is exhausted.
+  - Legacy `format="png"` on degenerate constant `DistanceMatrix`/`Combination` rows preserves historical platform-dependent `NaN -> uint8` casting (`RuntimeWarning`).
+- **I/O, persistence, and compatibility boundaries:**
+  - Files published via `TINTOlib.utils.image_io._atomic_group` (`format="both"`, atomic `npy`, and `image_io` writers) inherit mode `0600` (including on overwrite), and non-destructive publication (`overwrite=False` / `format="both"`) requires filesystem hard-link support (`os.link`).
+  - `load_images` enforces the `16,777,216`-element cap across the full stacked batch (approx. 111 `224x224x3` RGB `SuperTML` images).
+  - Standalone `format="npy"` guarantees differ across encoder families (five newly enabled encoders: ancestor guard + atomic write; `BIE`/`Clusters`: atomic write without ancestor guard; `MappingMethod`: historical direct `np.save`). Rollback in `format="both"` removes created files and the leaf output directory but may leave newly created empty intermediate parent directories.
+  - Third-party `AbstractImageMethod` subclasses (or `MappingMethod` subclasses overriding `_img_to_file`) require `_supports_npy_export() -> True` for `format="npy"` since `1.4.1`. Downgrading `1.4.1`/`1.4.2` pickles saved with `format="npy"` or `"both"` into `1.4.0` is unsupported.
+- **Validation profile scope:** Runtime evidence for `1.4.2` (`156/156` synthetic cases + `18` selected unit methods, with `19` unchanged unit methods transferred by impact analysis; `REFINED` transform-only without a new MPI run) was collected exclusively on CPython `3.14.10` / macOS `arm64` (`NumPy 2.5.5`, `Pillow 12.3.0`, without `torch`). Cross-platform, older Python/NumPy, and predictive-performance claims are out of scope.
+
+### Installation
+
+Version `1.4.2` is distributed exclusively via GitHub Release `v1.4.2` (not uploaded to PyPI). Once published, install from the attached GitHub Release wheel or tag; `pip install TINTOlib` from PyPI continues to install `1.4.1`.
+
 ## 1.4.1 - 2026-12-06
 
 TINTOlib 1.4.1 adds native numerical NumPy (`.npy`) and separated dual PNG/NPY (`format="both"`) exports across seven encoders, along with explicit single-image/batch conversion, scalar scaling, and array-loading utilities in `TINTOlib.utils.image_io`, while preserving backward compatibility for historical single-format PNG outputs and existing algorithm parameters.

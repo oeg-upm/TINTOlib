@@ -1,9 +1,17 @@
 from abc import abstractmethod
-from typing import Union
+from typing import Literal, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 from TINTOlib.utils.assigner import AssignerFactory
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils.relocate_metric import (
+    normalize_relocate_metric,
+    require_active_relocate_for_metric,
+)
+from TINTOlib.utils.relocate import (
+    _DEFAULT_ALGORITHM_OPT,
+    normalize_param_relocate_and_opt,
+)
 from TINTOlib.mappingMethod import MappingMethod
 from sklearn.preprocessing import MinMaxScaler
 
@@ -39,10 +47,16 @@ class ParamImageMethod(MappingMethod):
            Default is False. Valid values: [True, False].
        assignment_method : str, optional
            Using to apply different techniques to mapping features with pixels. Default is 'bin'.
-       relocate: bool, optional
-           Relocate features so that each pixel can represent a single feature. Use the relevance of features and pixels shift to build a cost function
+       relocate : {'lsa', 'greedy'} or None, optional
+           Canonical feature-to-pixel relocation selector. ``None`` (default)
+           disables additional relocation (using internal ``'lsa'`` when the
+           initial assigner optimizes). Legacy boolean values are accepted
+           exclusively via the transitional compatibility layer.
        algorithm_opt : str, optional
-           Optimization algorithm that could be apply in pixels assignment stage.
+           Transitional legacy parameter preserved for backward compatibility
+           with historical calls (including independent initial-assignment
+           optimization when ``relocate`` is ``None``/``False``). Not part of
+           the new canonical API.
        group_method : str, optional
            Using to apply different techniques to calculate pixels values that share multiples features. Default is 'avg'.
        zoom : int, optional
@@ -58,6 +72,28 @@ class ParamImageMethod(MappingMethod):
        random_seed : int, optional
            Seed for reproducibility.
            Default is 1. Valid values: integer.
+       png_clip : None, 'auto' or tuple of (float, float), keyword-only, optional
+           Fixed-scale clipping of the PNG output. ``None`` (default) keeps the
+           historical rendering. ``'auto'`` uses the nominal bounds of an
+           exact ``MinMaxScaler`` (its ``feature_range``) or exact ``LogScaler``
+           ``(0.0, 1.0)``.
+           A ``(lo, hi)`` tuple sets the bounds explicitly. The NPY raster is never
+           clipped; active clipping is rejected with ``format='npy'``.
+       relocate_metric : None, str or ('minkowski', p), keyword-only, optional
+           Geometric cost of the displacement made when ``relocate`` is active
+           (only the features that share a pixel with a more relevant one move).
+           ``None`` (default) keeps the native cost, the relevance-weighted
+           Manhattan distance. Valid values: ``"manhattan"``, ``"euclidean"``,
+           ``"sqeuclidean"`` (squared cost, not a strict metric), ``"chebyshev"``
+           or the tuple ``("minkowski", p)`` with a real ``1 <= p <= 64``
+           (``p=1`` and ``p=2`` become ``"manhattan"`` and ``"euclidean"``; the
+           bound 64 is an API policy and is not exactly Chebyshev). The
+           relevance weight multiplies the chosen distance once. Only this cost
+           changes: the projection, the initial assignment, the selection of the
+           displaced features and their weights do not. A metric other than
+           ``None`` with ``relocate`` inactive raises ``ValueError``. It is a fit
+           setting, not a record of the layout: ``transform`` does not use it and
+           changing it after ``fit`` changes nothing until the next ``fit``.
        """
     def __init__(self,
             dim,
@@ -65,31 +101,61 @@ class ParamImageMethod(MappingMethod):
             transformer=None,
             verbose=None,
             assignment_method=constants.bin_assigner,
-            relocate=False,
-            algorithm_opt=constants.linear_sum_assigner,
+            relocate: Optional[Literal["lsa", "greedy"]] = None,
+            algorithm_opt=_DEFAULT_ALGORITHM_OPT,
             group_method=constants.avg_option,
             zoom=default_zoom,
             format=constants.png_format,
             cmap=default_cmap,
-            random_seed=default_random_seed
+            random_seed=default_random_seed,
+            *,
+            png_clip: Optional[Union[Literal["auto"], Tuple[float, float]]] = None,
+            relocate_metric=None,
     ):
         if (assignment_method not in assigners_allowed):
             raise ValueError(f"Algorithm_rd parameter must be in {assigners_allowed}")
 
-        if (algorithm_opt not in opt_algorithms_allowed):
-            raise ValueError(f"Algorithm_rd parameter must be in {opt_algorithms_allowed}")
+        relocate_mode, effective_opt = normalize_param_relocate_and_opt(
+            relocate,
+            algorithm_opt,
+            allow_legacy_bool=True,
+            context=type(self).__name__,
+        )
 
         if (group_method not in group_methods_allowed):
             raise ValueError(f"Group method must be in {group_methods_allowed}")
 
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer,format=format, zoom=zoom, cmap=cmap)
+        super().__init__(
+            problem=problem,
+            verbose=verbose,
+            transformer=transformer,
+            format=format,
+            zoom=zoom,
+            cmap=cmap,
+            png_clip=png_clip,
+        )
+        # Checked after every pre-existing configuration error and before any new state is stored.
+        canonical_metric = normalize_relocate_metric(
+            relocate_metric, context=f"{type(self).__name__}.relocate_metric"
+        )
+        require_active_relocate_for_metric(relocate_mode, canonical_metric, context=type(self).__name__)
         self._image_dim = dim
-        self._algorithm_opt = algorithm_opt
+        self._algorithm_opt = effective_opt
         self._random_seed = random_seed
         self._assignment_method = assignment_method
-        self._relocate = relocate
+        self._relocate = relocate_mode
+        self._relocate_metric = canonical_metric
         self._group_method=group_method
 
+
+    def _resolve_relocate_metric(self, relocate_mode):
+        """Validate the stored ``relocate_metric`` against the canonical ``relocate`` mode, without mutating."""
+        metric = normalize_relocate_metric(
+            getattr(self, "_relocate_metric", None),
+            context=f"{type(self).__name__}.relocate_metric",
+        )
+        require_active_relocate_for_metric(relocate_mode, metric, context=type(self).__name__)
+        return metric
 
     def _fitAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
         """
@@ -101,23 +167,117 @@ class ParamImageMethod(MappingMethod):
                Returns:
 
                """
+        relocate_mode, effective_opt = normalize_param_relocate_and_opt(
+            self._relocate,
+            self._algorithm_opt,
+            allow_legacy_bool=True,
+            context=type(self).__name__,
+        )
+        # Validate the metric before this method mutates anything: an invalid selector leaves the state untouched.
+        relocate_metric = self._resolve_relocate_metric(relocate_mode)
+        self._relocate = relocate_mode
+        self._algorithm_opt = effective_opt
+        self._relocate_metric = relocate_metric
+
+        # Relocation needs one pixel per feature: fail before any feature extraction or solver.
+        if self._relocate is not None:
+            dim = self._image_dim
+            if isinstance(dim, np.integer):
+                dim = int(dim)  # a narrow NumPy integer would overflow when squared
+            if x.shape[1] > dim * dim:
+                raise ValueError(
+                    f"CAPACITY_EXCEEDED: F={x.shape[1]} features exceed "
+                    f"P={dim * dim} pixels (dim={dim}) "
+                    f"with relocate={self._relocate!r}."
+                )
+
+        from TINTOlib.utils._coord_queries import relevance_provenance
+
+        self._coord02_relevance_provenance = None
         x_transposed = x.T
         self._features_coord=self._get_features_coords(x_transposed)
-        if(self._relocate or self._group_method==constants.relevance_option):
+        computed_relevance = self._relocate is not None or self._group_method == constants.relevance_option
+        if computed_relevance:
             self._features_relevance = self._compute_relevance(x,self._features_coord)
 
         # Mapping features coordinates with image
         self._mapping_features(x)
         self._build_features_mapping(x.columns,self._features_positions)
+        if computed_relevance:
+            self._coord02_relevance_provenance = relevance_provenance(self._relocate, self._group_method)
 
     def _mapping_features(self,x):
+        relocate_mode, effective_opt = normalize_param_relocate_and_opt(
+            self._relocate,
+            self._algorithm_opt,
+            allow_legacy_bool=True,
+            context=type(self).__name__,
+        )
+        self._relocate = relocate_mode
+        self._algorithm_opt = effective_opt
+
         assigner = AssignerFactory.get_assigner(self._assignment_method,
                                                 algorithm=self._algorithm_opt)
         self._features_positions = assigner.assign(self._features_coord, self._image_dim)
-        if (self._relocate):
+        if (self._relocate is not None):
             if (self._duplicated(self._features_positions)):
-                optimizer = AssignerFactory.get_assigner(constants.relevance_assigner, algorithm=self._algorithm_opt)
+                optimizer = AssignerFactory.get_assigner(
+                    constants.relevance_assigner,
+                    algorithm=self._algorithm_opt,
+                    relocate_metric=getattr(self, "_relocate_metric", None),
+                )
                 self._features_positions = optimizer.assign(np.hstack((self._features_positions,self._features_relevance)), self._image_dim)
+
+    def _normalize_loaded_hyperparameters(self, variables: dict) -> dict:
+        out = dict(variables)
+        raw_relocate = out.get("_relocate", None)
+        raw_opt = out["_algorithm_opt"] if "_algorithm_opt" in out else _DEFAULT_ALGORITHM_OPT
+        relocate_mode, effective_opt = normalize_param_relocate_and_opt(
+            raw_relocate,
+            raw_opt,
+            allow_legacy_bool=True,
+            context=type(self).__name__,
+        )
+        out["_relocate"] = relocate_mode
+        out["_algorithm_opt"] = effective_opt
+        # A missing key is an explicit None: the receiver's metric is never inherited.
+        loaded_metric = normalize_relocate_metric(
+            out["_relocate_metric"] if "_relocate_metric" in out else None,
+            context=f"{type(self).__name__}.relocate_metric",
+        )
+        require_active_relocate_for_metric(relocate_mode, loaded_metric, context=type(self).__name__)
+        out["_relocate_metric"] = loaded_metric
+        from TINTOlib.utils._coord_queries import loaded_relevance_provenance
+
+        out["_coord02_relevance_provenance"] = loaded_relevance_provenance(variables)
+        return out
+
+    def loadHyperparameters(self, filename='objs.pkl'):
+        """Load a trusted state and invalidate the relevance view if the overlay fails."""
+        try:
+            return super().loadHyperparameters(filename)
+        except BaseException:
+            self._coord02_relevance_provenance = None
+            raise
+
+    def _coord02_relevance_for(self, coordinates):
+        from TINTOlib.utils._coord_queries import provenance_matches, relevance_values
+
+        marker = getattr(self, "_coord02_relevance_provenance", None)
+        if not provenance_matches(marker, self._relocate, self._group_method):
+            return None, "unavailable"
+        return relevance_values(getattr(self, "_features_relevance", None), len(coordinates)), "available"
+
+    @property
+    def feature_relevance_(self) -> Optional[pd.DataFrame]:
+        """Defensive weights from a certified fit, or None for an available layout without them."""
+        coordinates, _ = self._coord02_query_payload()
+        values, _ = self._coord02_relevance_for(coordinates)
+        if values is None:
+            return None
+        result = coordinates[["feature_index", "feature"]].copy()
+        result["encoder_relevance"] = values
+        return result
 
 
     def _duplicated(self, features_positions):
@@ -222,3 +382,70 @@ class ParamImageMethod(MappingMethod):
     @abstractmethod
     def _compute_relevance(self, x=None,features_coord=None):
         raise NotImplementedError("Subclasses must implement _compute_relevance.")
+
+    def _coord_loaded_state_complete(self, variables) -> bool:
+        if not (
+            "_image_dim" in variables
+            and "_features_positions" in variables
+            and variables["_features_positions"] is not None
+            and "_group_method" in variables
+        ):
+            return False
+        gm = variables["_group_method"]
+        if gm not in (constants.avg_option, constants.relevance_option):
+            return False
+        if gm == constants.relevance_option:
+            return (
+                "_features_relevance" in variables
+                and variables["_features_relevance"] is not None
+            )
+        return True
+
+    def _get_logical_grid_shape(self) -> Tuple[int, int]:
+        from TINTOlib.utils.coordinates import strict_int
+
+        dim = strict_int(self._image_dim, "_image_dim", minimum=1)
+        return (dim, dim)
+
+    def _validate_coord_mapping_state(self) -> None:
+        from TINTOlib.utils.coordinates import coerce_exact_int_vector
+
+        if self._group_method not in (constants.avg_option, constants.relevance_option):
+            raise RuntimeError(
+                f"{type(self).__name__} has invalid _group_method {self._group_method!r}."
+            )
+        pos = getattr(self, "_features_positions", None)
+        if pos is None:
+            raise RuntimeError(f"{type(self).__name__} fitted state is missing _features_positions.")
+        pos_arr = np.asarray(pos)
+        d = len(self._features_mapping)
+        if pos_arr.ndim != 2 or pos_arr.shape != (d, 2):
+            raise RuntimeError(
+                f"{type(self).__name__} _features_positions shape {pos_arr.shape} does not match ({d}, 2)."
+            )
+        if self._group_method == constants.relevance_option:
+            rev = getattr(self, "_features_relevance", None)
+            if rev is None:
+                raise RuntimeError(
+                    f"{type(self).__name__} with group_method='rev' is missing _features_relevance."
+                )
+            rev_arr = np.asarray(rev)
+            if rev_arr.ndim != 2 or rev_arr.shape != (d, 1) or not np.isfinite(rev_arr).all():
+                raise RuntimeError(
+                    f"{type(self).__name__} _features_relevance shape/values invalid for d={d}."
+                )
+        exp_r = coerce_exact_int_vector(pos_arr[:, 0], f"{type(self).__name__}.pos_row")
+        exp_c = coerce_exact_int_vector(pos_arr[:, 1], f"{type(self).__name__}.pos_col")
+        map_r = coerce_exact_int_vector(self._features_mapping["row"].to_numpy(copy=True), f"{type(self).__name__}.map_row")
+        map_c = coerce_exact_int_vector(self._features_mapping["column"].to_numpy(copy=True), f"{type(self).__name__}.map_column")
+        if not (np.array_equal(exp_r, map_r) and np.array_equal(exp_c, map_c)):
+            raise RuntimeError(
+                f"{type(self).__name__} _features_mapping does not match _features_positions."
+            )
+
+    def _get_collision_rule(self) -> str:
+        if self._group_method == constants.relevance_option:
+            return "rev"
+        if self._group_method == constants.avg_option:
+            return "avg"
+        raise RuntimeError(f"Unsupported _group_method: {self._group_method!r}")

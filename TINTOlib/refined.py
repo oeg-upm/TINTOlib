@@ -14,7 +14,7 @@ from sklearn.manifold import MDS
 from sklearn.metrics.pairwise import euclidean_distances
 
 # Typing imports
-from typing import Optional, Union
+from typing import Literal, Optional, Tuple, Union
 
 from sklearn.preprocessing import MinMaxScaler
 
@@ -66,6 +66,13 @@ class REFINED(MappingMethod):
     random_seed : int, optional
         Seed for reproducibility. 
         Default is 1. Valid values: integer.
+    png_clip : None, 'auto' or tuple of (float, float), keyword-only, optional
+        Fixed-scale clipping of the PNG output. ``None`` (default) keeps the
+        historical rendering. ``'auto'`` uses the nominal bounds of an
+        exact ``MinMaxScaler`` (its ``feature_range``) or exact ``LogScaler``
+        ``(0.0, 1.0)``.
+        A ``(lo, hi)`` tuple sets the bounds explicitly. The NPY raster is never
+        clipped; active clipping is rejected with ``format='npy'``.
     """
     ###### default values ###############
     default_hc_iterations = 5  # Number of iterations for the hill climbing algorithm
@@ -87,11 +94,21 @@ class REFINED(MappingMethod):
         format=default_format,
         cmap=default_cmap,
         random_seed: Optional[int] = default_random_seed,
+        *,
+        png_clip: Optional[Union[Literal["auto"], Tuple[float, float]]] = None,
     ):   
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer, zoom=zoom,format=format, cmap=cmap)
+        super().__init__(
+            problem=problem,
+            verbose=verbose,
+            transformer=transformer,
+            zoom=zoom,
+            format=format,
+            cmap=cmap,
+            png_clip=png_clip,
+        )
         if n_processors < 2:
             raise ValueError(f"n_processors must be greater than 1 (got {n_processors})")
         
@@ -193,3 +210,60 @@ class REFINED(MappingMethod):
         nn = math.ceil(np.sqrt(len(feature_names_list)))  # Image dimension
         self.__saveImages(self.gene_names_MDS, self.coords_MDS, self.map_in_int_MDS, X, Y, nn)
         self._features_mapping_to_csv()
+
+    def _coord_loaded_state_complete(self, variables) -> bool:
+        return (
+            "coords_MDS" in variables
+            and variables["coords_MDS"] is not None
+            and "map_in_int_MDS" in variables
+            and variables["map_in_int_MDS"] is not None
+            and "gene_names_MDS" in variables
+            and variables["gene_names_MDS"] is not None
+        )
+
+    def _get_logical_grid_shape(self) -> Tuple[int, int]:
+        from TINTOlib.utils.coordinates import strict_int
+
+        grid = getattr(self, "map_in_int_MDS", None)
+        if grid is None:
+            raise RuntimeError("REFINED fitted state is missing map_in_int_MDS.")
+        arr = np.asarray(grid)
+        if arr.ndim != 2 or arr.shape[0] != arr.shape[1]:
+            raise RuntimeError(f"REFINED map_in_int_MDS must be a square 2D array (got shape {arr.shape}).")
+        nn = strict_int(arr.shape[0], "map_in_int_MDS.shape[0]", minimum=1)
+        return (nn, nn)
+
+    def _validate_coord_mapping_state(self) -> None:
+        from TINTOlib.utils.coordinates import coerce_exact_int_vector
+
+        nn, _ = self._get_logical_grid_shape()
+        d = len(self._features_mapping)
+        expected_nn = math.ceil(math.sqrt(d))
+        if nn != expected_nn:
+            raise RuntimeError(
+                f"REFINED map_in_int_MDS dimension ({nn}) does not match ceil(sqrt({d}))={expected_nn}."
+            )
+        gene_names = getattr(self, "gene_names_MDS", None)
+        if gene_names is None or len(gene_names) != d or len(set(gene_names)) != d:
+            raise RuntimeError(
+                "REFINED gene_names_MDS is missing, wrong length, or contains duplicate positional keys."
+            )
+        coords = getattr(self, "coords_MDS", None)
+        if coords is None:
+            raise RuntimeError("REFINED fitted state is missing coords_MDS.")
+        coords_arr = np.asarray(coords)
+        if coords_arr.ndim != 2 or coords_arr.shape != (d, 2):
+            raise RuntimeError(f"REFINED coords_MDS shape {coords_arr.shape} does not match ({d}, 2).")
+        exp_r = coerce_exact_int_vector(coords_arr[:, 0], "REFINED.coords_MDS_row", allow_exact_float=False)
+        exp_c = coerce_exact_int_vector(coords_arr[:, 1], "REFINED.coords_MDS_col", allow_exact_float=False)
+        if np.any(exp_r < 0) or np.any(exp_r >= nn) or np.any(exp_c < 0) or np.any(exp_c >= nn):
+            raise RuntimeError(f"REFINED coords_MDS contains out-of-bounds coordinates for ({nn}, {nn}).")
+        if len(set(zip(exp_r.tolist(), exp_c.tolist()))) != d:
+            raise RuntimeError("REFINED coords_MDS contains duplicate pixel coordinates.")
+        map_r = coerce_exact_int_vector(self._features_mapping["row"].to_numpy(copy=True), "REFINED.map_row")
+        map_c = coerce_exact_int_vector(self._features_mapping["column"].to_numpy(copy=True), "REFINED.map_column")
+        if not (np.array_equal(exp_r, map_r) and np.array_equal(exp_c, map_c)):
+            raise RuntimeError("REFINED _features_mapping does not match coords_MDS.")
+
+    def _get_collision_rule(self) -> str:
+        return "none"
