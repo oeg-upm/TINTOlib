@@ -191,14 +191,20 @@ class ParamImageMethod(MappingMethod):
                     f"with relocate={self._relocate!r}."
                 )
 
+        from TINTOlib.utils._coord_queries import relevance_provenance
+
+        self._coord02_relevance_provenance = None
         x_transposed = x.T
         self._features_coord=self._get_features_coords(x_transposed)
-        if(self._relocate is not None or self._group_method==constants.relevance_option):
+        computed_relevance = self._relocate is not None or self._group_method == constants.relevance_option
+        if computed_relevance:
             self._features_relevance = self._compute_relevance(x,self._features_coord)
 
         # Mapping features coordinates with image
         self._mapping_features(x)
         self._build_features_mapping(x.columns,self._features_positions)
+        if computed_relevance:
+            self._coord02_relevance_provenance = relevance_provenance(self._relocate, self._group_method)
 
     def _mapping_features(self,x):
         relocate_mode, effective_opt = normalize_param_relocate_and_opt(
@@ -241,7 +247,37 @@ class ParamImageMethod(MappingMethod):
         )
         require_active_relocate_for_metric(relocate_mode, loaded_metric, context=type(self).__name__)
         out["_relocate_metric"] = loaded_metric
+        from TINTOlib.utils._coord_queries import loaded_relevance_provenance
+
+        out["_coord02_relevance_provenance"] = loaded_relevance_provenance(variables)
         return out
+
+    def loadHyperparameters(self, filename='objs.pkl'):
+        """Load a trusted state and invalidate the relevance view if the overlay fails."""
+        try:
+            return super().loadHyperparameters(filename)
+        except BaseException:
+            self._coord02_relevance_provenance = None
+            raise
+
+    def _coord02_relevance_for(self, coordinates):
+        from TINTOlib.utils._coord_queries import provenance_matches, relevance_values
+
+        marker = getattr(self, "_coord02_relevance_provenance", None)
+        if not provenance_matches(marker, self._relocate, self._group_method):
+            return None, "unavailable"
+        return relevance_values(getattr(self, "_features_relevance", None), len(coordinates)), "available"
+
+    @property
+    def feature_relevance_(self) -> Optional[pd.DataFrame]:
+        """Defensive weights from a certified fit, or None for an available layout without them."""
+        coordinates, _ = self._coord02_query_payload()
+        values, _ = self._coord02_relevance_for(coordinates)
+        if values is None:
+            return None
+        result = coordinates[["feature_index", "feature"]].copy()
+        result["encoder_relevance"] = values
+        return result
 
 
     def _duplicated(self, features_positions):

@@ -8,6 +8,9 @@ TINTOlib 1.4.2 is a **GitHub-only release** (tagged on GitHub without a PyPI upl
 
 ### Added
 
+- **COORD-API-02 read-only fitted-layout queries** for TINTO, IGTD, REFINED, DeepInsight, and Fotomics. The new views are `feature_names_` and `layout_statistics_`, with typed feature and pixel lookups via `get_feature_coordinates` and `get_pixel_features`. `get_image_mapping` relates caller-supplied float64 scalar or decoded uint8 RGB/RGBA arrays to fitted anchors. It keeps observed raster values, supplied raw/effective values, and learned encoder relevance separate, with explicit coordinate space, region/channel selection, and a required row budget. It does not infer a raster's origin, undo clipping/quantization, or project attributions.
+- **DeepInsight/Fotomics `feature_relevance_`** exposes weights only when their fitted provenance is available. New states carry one private provenance marker; older states still load under the existing rules, with relevance unavailable for this view unless certified. Existing COORD schemas and rendering are unchanged.
+
 - **Native `.npy` and separated dual export (`format="both"`) across the five remaining encoders** (bringing all twelve built-in encoders to native `png` / `npy` / `both` support; default remains `format="png"`, keyword-only `format` appended at the end of `__init__`, no `npy_dtype` added, and no `features_positions.csv` emitted):
   - `BarGraph`: `uint8` `HW` `(0, 255)` array `(S*zoom, S*zoom)` extracted directly from the resized in-memory Pillow `L` image (`NEAREST`), matching decoded PNG `L` pixel-for-pixel.
   - `DistanceMatrix`: pre-quantization `float64` `HW` `(d*zoom, d*zoom)` raster. Legacy `format="png"` keeps exact `np.uint8(np.squeeze(image_matrix) * 255)` behavior; non-finite rasters (e.g., constant zero-range or overflow observations) raise `ValueError` in `format="npy"` and `format="both"` without imputing values (rolling back `both` exports cleanly).

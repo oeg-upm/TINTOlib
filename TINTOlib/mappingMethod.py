@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from typing import Literal, Optional, Tuple, Union
+from typing import Dict, Literal, Optional, Tuple, Union
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -293,7 +293,7 @@ class MappingMethod(AbstractImageMethod):
         """Validate subclass-specific layout integrity before building coordinates_."""
         return None
 
-    def _build_coordinates_payload(self):
+    def _build_coordinates_payload(self, *, preflight=None):
         from TINTOlib.utils.coordinates import (
             build_mapping_coordinates_and_metadata,
             is_flag_strict_true,
@@ -309,8 +309,12 @@ class MappingMethod(AbstractImageMethod):
                 "(e.g., incomplete/vetoed loaded state); refit the encoder before querying coordinates_."
             )
         validate_features_mapping_structure(self._features_mapping, owner=type(self).__name__)
+        if preflight is not None:
+            logical_h, logical_w = self._get_logical_grid_shape()
+            preflight(logical_h, logical_w, self.zoom, len(self._features_mapping))
         self._validate_coord_mapping_state()
-        logical_h, logical_w = self._get_logical_grid_shape()
+        if preflight is None:
+            logical_h, logical_w = self._get_logical_grid_shape()
         blur_meta = self._get_blur_metadata()
         return build_mapping_coordinates_and_metadata(
             encoder_name=type(self).__name__,
@@ -333,6 +337,67 @@ class MappingMethod(AbstractImageMethod):
         """Read-only defensive dict describing logical/exported grid geometry and layout semantics."""
         _, meta = self._build_coordinates_payload()
         return meta
+
+    def _coord02_query_payload(self):
+        from TINTOlib.utils._coord_queries import validate_grid
+
+        return self._build_coordinates_payload(preflight=validate_grid)
+
+    @property
+    def feature_names_(self) -> Tuple[object, ...]:
+        """Defensive feature labels in effective fitted order."""
+        coordinates, _ = self._coord02_query_payload()
+        return tuple(coordinates["feature"])
+
+    @property
+    def layout_statistics_(self) -> Dict[str, Union[int, float]]:
+        """Counts and occupancy of logical anchors, independent of raster values."""
+        from TINTOlib.utils._coord_queries import layout_statistics
+
+        coordinates, layout = self._coord02_query_payload()
+        return layout_statistics(coordinates, layout)
+
+    def get_feature_coordinates(
+        self, feature: object, *, by: Literal["label", "index"] = "label"
+    ) -> pd.DataFrame:
+        """Return one COORD row by its typed label or fitted positional index."""
+        from TINTOlib.utils._coord_queries import feature_positions, feature_selector
+
+        key = feature_selector(feature, by)
+        coordinates, _ = self._coord02_query_payload()
+        return feature_positions(coordinates, feature, by, key)
+
+    def get_pixel_features(
+        self, row: int, column: int, *, space: Literal["logical", "exported"] = "logical"
+    ) -> pd.DataFrame:
+        """Return all anchors at a pixel, in fitted order."""
+        from TINTOlib.utils._coord_queries import pixel_features, pixel_selector
+
+        row, column = pixel_selector(row, column, space)
+        coordinates, layout = self._coord02_query_payload()
+        return pixel_features(coordinates, layout, row, column, space)
+
+    def _coord02_relevance_for(self, coordinates):
+        return None, "not_applicable"
+
+    def get_image_mapping(
+        self,
+        image: np.ndarray,
+        *,
+        representation: Literal["native_scalar", "decoded_png8"],
+        space: Literal["logical", "exported"],
+        max_rows: int,
+        region: Optional[Tuple[int, int, int, int]] = None,
+        channel: Optional[int] = None,
+        sample: Optional[pd.Series] = None,
+        effective_sample: Optional[pd.Series] = None,
+    ) -> Dict[str, object]:
+        """Relate a caller-supplied raster to fitted anchors without rendering or inference."""
+        from TINTOlib.utils._coord_queries import ImageQuery
+
+        query = ImageQuery(image, representation, space, max_rows, region, channel, sample, effective_sample)
+        coordinates, layout = self._build_coordinates_payload(preflight=query.check_layout)
+        return query.result(coordinates, layout, self._coord02_relevance_for)
 
     def _features_mapping_to_csv(self):
         """
