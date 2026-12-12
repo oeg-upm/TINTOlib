@@ -8,6 +8,7 @@ TINTOlib 1.4.2 is a **GitHub-only release** (tagged on GitHub without a PyPI upl
 
 ### Added
 
+- **Post hoc spatial attribution projection** via `project_attributions` on TINTO, IGTD, REFINED, DeepInsight and Fotomics with accredited unblurred anchor layouts. It sums caller-aligned signed scalar heatmaps in logical or exported coordinates, reports positive and negative mass separately and retains shared-anchor mass as residual by default. Uniform sharing is optional. This spatial association carries no guarantee of causal attribution.
 - **COORD-API-02 read-only fitted-layout queries** for TINTO, IGTD, REFINED, DeepInsight, and Fotomics. The new views are `feature_names_` and `layout_statistics_`, with typed feature and pixel lookups via `get_feature_coordinates` and `get_pixel_features`. `get_image_mapping` relates caller-supplied float64 scalar or decoded uint8 RGB/RGBA arrays to fitted anchors. It keeps observed raster values, supplied raw/effective values, and learned encoder relevance separate, with explicit coordinate space, region/channel selection, and a required row budget. It does not infer a raster's origin, undo clipping/quantization, or project attributions.
 - **DeepInsight/Fotomics `feature_relevance_`** exposes weights only when their fitted provenance is available. New states carry one private provenance marker; older states still load under the existing rules, with relevance unavailable for this view unless certified. Existing COORD schemas and rendering are unchanged.
 

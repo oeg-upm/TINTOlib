@@ -293,7 +293,7 @@ class MappingMethod(AbstractImageMethod):
         """Validate subclass-specific layout integrity before building coordinates_."""
         return None
 
-    def _build_coordinates_payload(self, *, preflight=None):
+    def _build_coordinates_payload(self, *, preflight=None, projection_guard=None):
         from TINTOlib.utils.coordinates import (
             build_mapping_coordinates_and_metadata,
             is_flag_strict_true,
@@ -308,7 +308,11 @@ class MappingMethod(AbstractImageMethod):
                 f"Spatial layout metadata is incomplete, invalidated, or unavailable for {type(self).__name__} "
                 "(e.g., incomplete/vetoed loaded state); refit the encoder before querying coordinates_."
             )
+        if projection_guard is not None:
+            projection_guard.mapping_header(getattr(self, "_features_mapping", None))
         validate_features_mapping_structure(self._features_mapping, owner=type(self).__name__)
+        if projection_guard is not None:
+            projection_guard.state_headers(self, len(self._features_mapping))
         if preflight is not None:
             logical_h, logical_w = self._get_logical_grid_shape()
             preflight(logical_h, logical_w, self.zoom, len(self._features_mapping))
@@ -398,6 +402,29 @@ class MappingMethod(AbstractImageMethod):
         query = ImageQuery(image, representation, space, max_rows, region, channel, sample, effective_sample)
         coordinates, layout = self._build_coordinates_payload(preflight=query.check_layout)
         return query.result(coordinates, layout, self._coord02_relevance_for)
+
+    def project_attributions(
+        self,
+        heatmap: np.ndarray,
+        *,
+        space: Literal["logical", "exported"],
+        max_items: int,
+        collision: Literal["residual", "uniform"] = "residual",
+    ) -> Dict[str, object]:
+        """Project a caller-aligned signed HW attribution map onto fitted anchors.
+
+        Use logical or exported coordinates and an explicit budget of pixels
+        plus features. Shared anchors go to the residual unless uniform sharing
+        is requested. The result reports signed and absolute mass separately.
+        """
+        from TINTOlib.utils._attribution_projection import AttributionProjection
+
+        projection = AttributionProjection(heatmap, space, max_items, collision)
+        projection.check_encoder(self)
+        coordinates, layout = self._build_coordinates_payload(
+            preflight=projection.check_grid, projection_guard=projection
+        )
+        return projection.result(coordinates, layout)
 
     def _features_mapping_to_csv(self):
         """
