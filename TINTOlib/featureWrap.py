@@ -1,5 +1,6 @@
 # Standard library imports
 import os
+from pathlib import Path
 import shutil
 
 # Third-party library imports
@@ -13,6 +14,7 @@ from typing import List, Union
 
 # Local application/library imports
 from TINTOlib.abstractImageMethod import AbstractImageMethod
+import TINTOlib.utils.constants as constants
 
 ###########################################################
 ################    FeatureWrap    ########################
@@ -48,6 +50,11 @@ class FeatureWrap(AbstractImageMethod):
     zoom : int, optional
         Multiplication factor determining the size of the saved image relative to the original size. 
         Default is 1. Valid values: integer > 0.
+    format : str, keyword-only, optional
+        Output format: 'png' (default, legacy matplotlib gray RGBA PNG with vmin=0, vmax=255),
+        'npy' (uint8 HW packed byte raster 0..255 extracted before matplotlib colormapping),
+        or 'both' (paired legacy PNG in ``png/`` and uint8 HW NPY in ``npy/`` from a single
+        rasterization, with ``image_exports.csv``).
 
     Attributes:
     ----------
@@ -60,6 +67,7 @@ class FeatureWrap(AbstractImageMethod):
     default_bins = 10  # Number of bins for grouping numeric data
 
     default_zoom = 1  # Rescale factor for saving the image        
+    default_format = constants.png_format  # Output format ('png', 'npy', 'both')
 
     def __init__(
         self,
@@ -68,12 +76,14 @@ class FeatureWrap(AbstractImageMethod):
         verbose = None,
         size: tuple = default_size,
         bins: int = default_bins,
-        zoom: int = default_zoom
+        zoom: int = default_zoom,
+        *,
+        format: str = default_format,
     ):
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer)
+        super().__init__(problem=problem, verbose=verbose, transformer=transformer, format=format)
 
         # Validation for `size`
         try:
@@ -106,6 +116,15 @@ class FeatureWrap(AbstractImageMethod):
 
         self.zoom = zoom
 
+    def _supports_npy_export(self) -> bool:
+        return True
+
+    def _supports_dual_export(self) -> bool:
+        return True
+
+    def _strict_npy_destination_guard(self) -> bool:
+        return True
+
     def __save_images(self, matrices, y, num_elems):
         for (i,matrix) in enumerate(matrices):
             # Scale the matrix
@@ -113,7 +132,42 @@ class FeatureWrap(AbstractImageMethod):
             target = None if y is None else y[i]
             self._save_image(matrix,target,i)
 
+    def _img_to_files(self, image, png_file, npy_file):
+        from TINTOlib.utils.image_io import _write_encoder_pair
+
+        _write_encoder_pair(
+            image,
+            lambda p: matplotlib.image.imsave(
+                p, image, cmap='gray', format='png', dpi=self.zoom, vmin=0, vmax=255
+            ),
+            png_file,
+            npy_file,
+            expected_layout="HW",
+            expected_dtype=np.uint8,
+            value_bounds=(0, 255),
+            integer_exact=True,
+            name="FeatureWrap",
+        )
+
     def _img_to_file(self,image,file):
+        if self.format == constants.both_format:
+            npy_file = str(Path(file).with_suffix("." + constants.npy_format))
+            self._img_to_files(image, file, npy_file)
+            return
+        if self.format == constants.npy_format:
+            from TINTOlib.utils.image_io import _write_encoder_npy
+
+            _write_encoder_npy(
+                image,
+                file,
+                expected_layout="HW",
+                expected_dtype=np.uint8,
+                value_bounds=(0, 255),
+                integer_exact=True,
+                name="FeatureWrap",
+                overwrite=True,
+            )
+            return
         matplotlib.image.imsave(file, image, cmap='gray', format='png', dpi=self.zoom, vmin=0, vmax=255)
 
     def __binary_vector_to_matrix(self, binary_vector):

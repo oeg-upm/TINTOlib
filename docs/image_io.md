@@ -1,8 +1,10 @@
-# Numerical Image Export and PNG/NPY Conversion (TINTOlib 1.4.1)
+# Numerical Image Export and PNG/NPY Conversion (TINTOlib 1.4.2 Candidate)
 
-This document describes the numerical export, dual PNG/NPY generation, bidirectional conversion, and explicit scaling/loading utilities in `TINTOlib` 1.4.1.
+> **Candidate status notice:** This documentation draft corresponds to local candidate `NPY-ALL-01` (target TINTOlib 1.4.2) prepared for static audit prior to runtime validation and release. The currently published PyPI/GitHub release remains `1.4.1` (7 native NPY/dual encoders).
 
-> **Scope note:** This API handles raster serialization, pixel/numeric format conversion, and explicit scaling. It does **not** alter encoder algorithms (mapping, relocation, blur, clustering, RBF, outliers, internal scalers, variable ordering, or geometry), does **not** implement rectangular geometry (`IMG-RECT-01`), and does **not** implement tabular feature inversion (`IMG2TAB-01`).
+This document describes the numerical export, dual PNG/NPY generation, bidirectional conversion, and explicit scaling/loading utilities across all twelve built-in encoders in the `TINTOlib` 1.4.2 candidate (`NPY-ALL-01`).
+
+> **Scope note:** This API handles raster serialization, pixel/numeric format conversion, and explicit scaling. It does **not** alter encoder algorithms (mapping, relocation, blur, clustering, RBF, outliers, internal scalers, variable ordering, fonts, Random Forest, or geometry), does **not** implement rectangular geometry (`IMG-RECT-01`), and does **not** implement tabular feature inversion (`IMG2TAB-01`).
 
 ---
 
@@ -17,11 +19,11 @@ This document describes the numerical export, dual PNG/NPY generation, bidirecti
 | `Fotomics` | `ParamImageMethod` | Legacy matplotlib `gray` | `float64`, `HW` | Yes (`png/` + `npy/`) | Yes | Preserves `LogScaler` and outlier logic |
 | `BIE` / `cBIE` | `AbstractImageMethod` | Legacy matplotlib `gray` (`vmin=0, vmax=1`) | `uint8`, `HW`, `{0, 255}` | Yes (`png/` + `npy/`) | No | Keyword-only `format`; `precision` (32/64 bits) distinct from `uint8` dtype |
 | `Clusters` | `AbstractImageMethod` | Legacy Pillow `L` or `RGB` `uint8` | `uint8` (default) or opt-in `float64`, `HW`/`HWC` | Yes (`png/` + `npy/`) | No | Keyword-only `format`, `npy_dtype`; PNG always unchanged |
-| `BarGraph` | `AbstractImageMethod` | Legacy Pillow `L` `uint8` | Not native (convert PNG via `image_io`) | No (rejects assigned `both`/`npy` with `ValueError`) | No | Unchanged legacy PNG exporter (historical constructor) |
-| `DistanceMatrix` | `AbstractImageMethod` | Legacy Pillow `L` `uint8` | Not native (convert PNG via `image_io`) | No (rejects assigned `both`/`npy` with `ValueError`) | No | Unchanged legacy PNG exporter (historical constructor) |
-| `Combination` | `AbstractImageMethod` | Legacy Pillow `RGB` `uint8` | Not native (convert PNG via `image_io`) | No (rejects assigned `both`/`npy` with `ValueError`) | No | Unchanged legacy PNG exporter (historical constructor) |
-| `FeatureWrap` | `AbstractImageMethod` | Legacy matplotlib `gray` | Not native (convert PNG via `image_io`) | No (rejects assigned `both`/`npy` with `ValueError`) | No | Unchanged legacy PNG exporter (historical constructor) |
-| `SuperTML` | `AbstractImageMethod` | Legacy Pillow `RGB` `uint8` | Not native (convert PNG via `image_io`) | No (rejects assigned `both`/`npy` with `ValueError`) | No | Unchanged legacy PNG exporter (historical constructor) |
+| `BarGraph` | `AbstractImageMethod` | Legacy Pillow `L` `uint8` (`NEAREST` zoom) | `uint8`, `HW`, `{0, 255}` | Yes (`png/` + `npy/`) | No | Keyword-only `format`; NPY extracted from resized PIL raster (no PNG encode/decode) |
+| `DistanceMatrix` | `AbstractImageMethod` | Legacy Pillow `L` `uint8` (truncation `uint8(D*255)`) | `float64`, `HW` (`(d*zoom, d*zoom)`) | Yes (`png/` + `npy/`) | No | Keyword-only `format`; pre-quantization `[0, 1]` on non-degenerate rows; constant/non-finite rows raise `ValueError` in `npy`/`both` |
+| `Combination` | `AbstractImageMethod` | Legacy Pillow `RGB` `uint8` (truncation `uint8(img*255)`) | `float64`, `HWC` (`(d*zoom, d*zoom, 3)`) | Yes (`png/` + `npy/`) | No | Keyword-only `format`; channels `(DistanceMatrix, Bars, RowValues)`; constant/non-finite rows raise `ValueError` in `npy`/`both` |
+| `FeatureWrap` | `AbstractImageMethod` | Legacy matplotlib `gray` `RGBA` (`vmin=0, vmax=255`) | `uint8`, `HW` (`(size[0]*zoom, size[1]*zoom)`) | Yes (`png/` + `npy/`) | No | Keyword-only `format`; packed byte raster `0..255` pre-colormap; pre-existing internal refit inside `transform` preserved |
+| `SuperTML` | `AbstractImageMethod` | Legacy Pillow `RGB` `uint8` (`arial.ttf`) | `uint8`, `HWC` (`(pixels, pixels, 3)`) | Yes (`png/` + `npy/`) | No | Keyword-only `format`; EF supports all problems; VF requires `y` in `fit` (`ValueError` for `unsupervised` in all formats); requires resolvable `arial.ttf` |
 
 ---
 
@@ -29,7 +31,7 @@ This document describes the numerical export, dual PNG/NPY generation, bidirecti
 
 Historical single-format `format="png"` and `format="npy"` outputs keep their exact legacy paths and CSV schemas.
 
-When `format="both"` is passed to any of the seven supported encoders, `fit_transform` or `transform` performs a single `fit` and a single rasterization per sample, writing separated `png/` and `npy/` directory trees inside a **new or empty** output folder:
+When `format="both"` is passed to any of the twelve supported built-in encoders, `fit_transform` or `transform` performs a single `fit` and a single rasterization per sample, writing separated `png/` and `npy/` directory trees inside a **new or empty** output folder:
 
 ```text
 output/
@@ -50,11 +52,24 @@ output/
 
 For `problem="regression"` and `problem="unsupervised"`, the class subdirectories (`00/`, `01/`, ...) are replaced by `images/` under both `png/images/` and `npy/images/`, and the root table is `regression.csv` or `unsupervised.csv`.
 
-Safety guarantees in `format="both"`:
-- Refuses non-empty or symlink destination directories before `fit`.
-- Stages and publishes each `(png, npy)` pair atomically via `_atomic_group` (`overwrite=False`).
+Safety guarantees in `format="both"` (and standalone NPY guard for the 5 extended encoders):
+- Refuses non-empty directories, non-directory targets, parent traversal (`..`), and symlink destination paths or ancestors before `fit` and before directory creation (preserving only authenticated macOS root links `/tmp`, `/var`, `/etc -> /private/...` as non-final ancestors).
+- Confines generated sample and CSV/manifest paths under the canonical output root before writing.
+- Stages and publishes each `(png, npy)` pair atomically via `_atomic_group` (`overwrite=False`), always using `np.save(..., allow_pickle=False)` via file handles.
 - Validates exact 1-to-1 sample count, unique paths, and stem/subfolder correspondence before publishing CSVs.
-- Rolls back files created during a failed dual-export run if an exception occurs mid-export.
+- Rolls back files created during a failed dual-export run without following symlinks or deleting foreign files, surfacing any rollback error instead of hiding it.
+- Note: these checks cover ordinary single-process errors on local filesystems and do not promise power-loss transactions, global multi-file atomicity, or protection against concurrent external filesystem races.
+- Standalone `format="png"` keeps historical behavior unchanged. For the 5 extended encoders in standalone `format="npy"`, ancestor/confinement checks run before `fit`/`mkdir` while preserving standalone `overwrite=True` semantics for re-exporting regular files.
+
+### Five extended encoders (`BarGraph`, `DistanceMatrix`, `Combination`, `FeatureWrap`, `SuperTML`)
+
+All five accept keyword-only `format="png"` at the end of `__init__` without altering any historical positional arguments, do not introduce `npy_dtype`, and do not emit `features_positions.csv`:
+
+- **`BarGraph`**: NPY is `uint8` `HW` `(S*zoom, S*zoom)` with exact binary values `{0, 255}`, extracted directly from the resized in-memory Pillow `L` image (`NEAREST`). Matches decoded PNG `L` pixel-for-pixel. Historical `image_size >= 2` domain and existing constructor checks are preserved unchanged.
+- **`DistanceMatrix`**: NPY is pre-quantization `float64` `HW` `(d*zoom, d*zoom)` (range `[0, 1]` on non-degenerate observations). Legacy PNG keeps exact `np.uint8(np.squeeze(image_matrix) * 255)` truncation. Constant zero-range rows (or overflow producing NaN/Inf) preserve legacy PNG behavior and raise explicit `ValueError` in `npy`/`both` without imputing values (with full rollback in `both`).
+- **`Combination`**: NPY is pre-quantization `float64` `HWC` `(d*zoom, d*zoom, 3)` with channels `(R=DistanceMatrix, G=BarGraph 0/1, B=row-normalized values)`. Legacy PNG keeps exact `np.uint8(np.squeeze(image_matrix) * 255)` truncation. Constant zero-range or non-finite rows raise explicit `ValueError` in `npy`/`both` (with full rollback in `both`).
+- **`FeatureWrap`**: NPY is `uint8` `HW` `(size[0]*zoom, size[1]*zoom)` storing the exact packed byte values `0..255` validated for finiteness, bounds `[0, 255]`, and integrality before cast (no rounding/clipping). Legacy PNG uses `matplotlib.image.imsave(..., cmap="gray", format="png", dpi=zoom, vmin=0, vmax=255)` (`RGBA`, not pixel-identical to scalar `HW` NPY). Pre-existing limitations preserved: internal preprocessors in `__preprocess_samples` call `fit_transform` inside `transform` (batch-dependent), and base `_load_data` rejects non-numeric columns.
+- **`SuperTML`**: NPY is `uint8` `HWC` `(pixels, pixels, 3)` extracted directly from the rendered PIL `RGB` image (no PNG round-trip), matching decoded PNG `RGB` pixel-for-pixel. `SuperTML-EF` (`feature_importance=False`) supports all problem types; `SuperTML-VF` (`feature_importance=True`) requires targets `y` in `fit` and raises `ValueError` for `problem="unsupervised"` in all formats. Requires a resolvable `arial.ttf` font (no silent fallback).
 
 ### `BIE` / `cBIE` specifics
 

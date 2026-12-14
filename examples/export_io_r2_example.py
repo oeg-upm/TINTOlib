@@ -1,10 +1,13 @@
-"""Synthetic example for TINTOlib 1.4.1 numerical export, dual output, and PNG/NPY I/O.
+"""Synthetic example for TINTOlib 1.4.2 candidate numerical export, dual output, and PNG/NPY I/O.
 
 Separates:
-1. API demonstrations for dual ``format="both"`` export (TINTO, cBIE, Clusters)
+1. Part A: API demonstrations for dual ``format="both"`` export (TINTO, cBIE, Clusters)
    and recursive batch PNG -> NPY directory conversion.
-2. An independent TRAIN / TEST pipeline example where both the encoder and
+2. Part B: An independent TRAIN / TEST pipeline example where both the encoder and
    ``RasterScale`` are fitted strictly on TRAIN before transforming TEST.
+3. Part C (1.4.2 candidate): Native ``format="both"`` / ``format="npy"`` examples for
+   BarGraph, DistanceMatrix, Combination, FeatureWrap, and SuperTML-EF (with explicit
+   ``load_image(..., output_layout="CHW")``).
 """
 
 from __future__ import annotations
@@ -15,8 +18,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from TINTOlib.barGraph import BarGraph
 from TINTOlib.bie import BIE
 from TINTOlib.clusters import Clusters
+from TINTOlib.combination import Combination
+from TINTOlib.distanceMatrix import DistanceMatrix
+from TINTOlib.featureWrap import FeatureWrap
+from TINTOlib.supertml import SuperTML
 from TINTOlib.tinto import TINTO
 from TINTOlib.utils.image_io import (
     RasterScale,
@@ -106,6 +114,30 @@ def main() -> None:
             dtype=np.float64,
         )
         print("Test diagnostics:", diag)
+
+        # --- Part C (1.4.2 candidate): Extended native NPY / dual export (5 encoders) ---
+        BarGraph(problem="classification", pixel_width=2, gap=1, zoom=2, format="both").fit_transform(
+            df, str(root / "bargraph_both")
+        )
+        DistanceMatrix(problem="regression", zoom=2, format="both").fit_transform(
+            df, str(root / "dm_both")
+        )
+        Combination(problem="unsupervised", zoom=2, format="both").fit_transform(
+            df.iloc[:, :-1], str(root / "combination_both")
+        )
+        FeatureWrap(problem="classification", size=(4, 5), bins=4, zoom=2, format="both").fit_transform(
+            df, str(root / "featurewrap_both")
+        )
+        # SuperTML requires a resolvable arial.ttf font in the runtime environment.
+        SuperTML(
+            problem="unsupervised", feature_importance=False, pixels=64, font_size=8, format="both"
+        ).fit_transform(df.iloc[:, :-1], str(root / "supertml_ef_both"))
+        comb_chw = load_image(
+            root / "combination_both" / "npy" / "images" / "000000.npy",
+            layout="HWC",
+            output_layout="CHW",
+        )
+        print("Combination CHW shape/dtype:", comb_chw.shape, comb_chw.dtype)
 
 
 if __name__ == "__main__":
