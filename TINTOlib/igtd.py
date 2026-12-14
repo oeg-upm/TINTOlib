@@ -1,14 +1,13 @@
+"""IGTD tabular-to-image mapping by aligning feature and pixel distance ranks."""
+
 # Standard library imports
-import os
-import shutil
 import time
 
 # Third-party library imports
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from scipy.spatial.distance import pdist, squareform
-from scipy.stats import rankdata, spearmanr, rankdata, wasserstein_distance
+from scipy.stats import rankdata, spearmanr, wasserstein_distance
 from sklearn.manifold import Isomap
 from sklearn.metrics.pairwise import pairwise_distances
 
@@ -265,13 +264,25 @@ class IGTD(MappingMethod):
             a num_r * num_c by num_r * num_c matrix giving the ranking of pair-wise distance.
         '''
 
-        # generate the coordinates of elements in a matrix
-        for r in range(num_r):
-            if r == 0:
-                coordinate = np.transpose(np.vstack((np.zeros(num_c), range(num_c))))
-            else:
-                coordinate = np.vstack((coordinate, np.transpose(np.vstack((np.ones(num_c) * r, range(num_c))))))
-        coordinate = coordinate[:num, :]
+        # Generate the occupied prefix directly for ordinary integer dimensions.
+        if (
+            type(num_r) is int
+            and type(num_c) is int
+            and type(num) is int
+            and num_r > 0
+            and 0 < num_c <= 2**53
+            and 0 <= num <= min(num_r * num_c, 2**53)
+        ):
+            sites = np.arange(num, dtype=np.int64)
+            coordinate = np.column_stack((sites // num_c, sites % num_c)).astype(np.float64)
+        else:
+            # Preserve the legacy path for other input types or dimensions.
+            for r in range(num_r):
+                if r == 0:
+                    coordinate = np.transpose(np.vstack((np.zeros(num_c), range(num_c))))
+                else:
+                    coordinate = np.vstack((coordinate, np.transpose(np.vstack((np.ones(num_c) * r, range(num_c))))))
+            coordinate = coordinate[:num, :]
 
         # calculate the closeness of the elements
         cord_dist = np.zeros((num, num))
@@ -295,180 +306,15 @@ class IGTD(MappingMethod):
         return (coordinate[:, 0], coordinate[:, 1]), ranking
 
     def __IGTD_absolute_error(self, source, target):
-        '''
-        This function switches the order of rows (columns) in the source ranking matrix to make it similar to the target
-        ranking matrix. In each step, the algorithm randomly picks a row that has not been switched with others for
-        the longest time and checks all possible switch of this row, and selects the switch that reduces the
-        dissimilarity most. Dissimilarity (i.e. the error) is the summation of absolute difference of
-        lower triangular elements between the rearranged source ranking matrix and the target ranking matrix.
-
-        Input
-        -----
-        source:
-            a symmetric ranking matrix with zero diagonal elements.
-        target:
-            a symmetric ranking matrix with zero diagonal elements with the same size as 'source'.
-
-        Return
-        ------
-        index_record:
-            indices to rearrange the rows(columns) in source obtained the optimization process
-        err_record:
-            error obtained in the optimization process
-        run_time:
-            the time at which each step is completed in the optimization process
-        '''
-
-        r = np.random.RandomState(seed=self.random_seed)
-
-        source = source.copy()
-        num = source.shape[0]
-        tril_id = np.tril_indices(num, k=-1)
-        index = np.array(range(num))
-        index_record = np.empty((self.max_step + 1, num))
-        index_record.fill(np.nan)
-        index_record[0, :] = index.copy()
-
-        # calculate the error associated with each row
-        err_v = np.empty(num)
-        err_v.fill(np.nan)
-        for i in range(num):
-            err_v[i] = np.sum(np.abs(source[i, 0:i] - target[i, 0:i])) + \
-                       np.sum(np.abs(source[(i + 1):, i] - target[(i + 1):, i]))
-
-        step_record = -np.ones(num)
-        err_record = [np.sum(abs(source[tril_id] - target[tril_id]))]
-        pre_err = err_record[0]
-        t1 = time.time()
-        run_time = [0]
-
-        for s in range(self.max_step):
-            delta = np.ones(num) * np.inf
-
-            # randomly pick a row that has not been considered for the longest time
-            idr = np.where(step_record == np.min(step_record))[0]
-            ii = idr[r.permutation(len(idr))[0]]
-
-            for jj in range(num):
-                if jj == ii:
-                    continue
-
-                if ii < jj:
-                    i = ii
-                    j = jj
-                else:
-                    i = jj
-                    j = ii
-
-                err_ori = err_v[i] + err_v[j] - np.abs(source[j, i] - target[j, i])
-
-                err_i = np.sum(np.abs(source[j, :i] - target[i, :i])) + \
-                        np.sum(np.abs(source[(i + 1):j, j] - target[(i + 1):j, i])) + \
-                        np.sum(np.abs(source[(j + 1):, j] - target[(j + 1):, i])) + np.abs(source[i, j] - target[j, i])
-                err_j = np.sum(np.abs(source[i, :i] - target[j, :i])) + \
-                        np.sum(np.abs(source[i, (i + 1):j] - target[j, (i + 1):j])) + \
-                        np.sum(np.abs(source[(j + 1):, i] - target[(j + 1):, j])) + np.abs(source[i, j] - target[j, i])
-                err_test = err_i + err_j - np.abs(source[i, j] - target[j, i])
-
-                delta[jj] = err_test - err_ori
-
-            delta_norm = delta / pre_err
-            id = np.where(delta_norm <= self.switch_t)[0]
-            if len(id) > 0:
-                jj = np.argmin(delta)
-
-                # Update the error associated with each row
-                if ii < jj:
-                    i = ii
-                    j = jj
-                else:
-                    i = jj
-                    j = ii
-                for k in range(num):
-                    if k < i:
-                        err_v[k] = err_v[k] - np.abs(source[i, k] - target[i, k]) - np.abs(source[j, k] - target[j, k]) + \
-                                   np.abs(source[j, k] - target[i, k]) + np.abs(source[i, k] - target[j, k])
-                    elif k == i:
-                        err_v[k] = np.sum(np.abs(source[j, :i] - target[i, :i])) + \
-                                   np.sum(np.abs(source[(i + 1):j, j] - target[(i + 1):j, i])) + \
-                                   np.sum(np.abs(source[(j + 1):, j] - target[(j + 1):, i])) + np.abs(
-                            source[i, j] - target[j, i])
-                    elif k < j:
-                        err_v[k] = err_v[k] - np.abs(source[k, i] - target[k, i]) - np.abs(source[j, k] - target[j, k]) + \
-                                   np.abs(source[k, j] - target[k, i]) + np.abs(source[i, k] - target[j, k])
-                    elif k == j:
-                        err_v[k] = np.sum(np.abs(source[i, :i] - target[j, :i])) + \
-                                   np.sum(np.abs(source[i, (i + 1):j] - target[j, (i + 1):j])) + \
-                                   np.sum(np.abs(source[(j + 1):, i] - target[(j + 1):, j])) + np.abs(
-                            source[i, j] - target[j, i])
-                    else:
-                        err_v[k] = err_v[k] - np.abs(source[k, i] - target[k, i]) - np.abs(source[k, j] - target[k, j]) + \
-                                   np.abs(source[k, j] - target[k, i]) + np.abs(source[k, i] - target[k, j])
-
-                # switch rows i and j
-                ii_v = source[ii, :].copy()
-                jj_v = source[jj, :].copy()
-                source[ii, :] = jj_v
-                source[jj, :] = ii_v
-                ii_v = source[:, ii].copy()
-                jj_v = source[:, jj].copy()
-                source[:, ii] = jj_v
-                source[:, jj] = ii_v
-                err = delta[jj] + pre_err
-
-                # update rearrange index
-                t = index[ii]
-                index[ii] = index[jj]
-                index[jj] = t
-
-                # update step record
-                step_record[ii] = s
-                step_record[jj] = s
-            else:
-                # error is not changed due to no switch
-                err = pre_err
-
-                # update step record
-                step_record[ii] = s
-
-            err_record.append(err)
-            index_record[s + 1, :] = index.copy()
-            run_time.append(time.time() - t1)
-
-            if s > self.val_step:
-                if np.sum((err_record[-self.val_step - 1] - np.array(err_record[(-self.val_step):])) / err_record[
-                    -self.val_step - 1] >= self.min_gain) == 0:
-                    break
-
-            pre_err = err
-        index_record = index_record[:len(err_record), :].astype(int)
-        return index_record, err_record, run_time
+        """Return the permutation, absolute error and elapsed-time histories."""
+        return self.__switch_optimization(source, target, np.abs, abs)
 
     def __IGTD_square_error(self, source, target):
-        '''
-        This function switches the order of rows (columns) in the source ranking matrix to make it similar to the target
-        ranking matrix. In each step, the algorithm randomly picks a row that has not been switched with others for
-        the longest time and checks all possible switch of this row, and selects the switch that reduces the
-        dissimilarity most. Dissimilarity (i.e. the error) is the summation of squared difference of
-        lower triangular elements between the rearranged source ranking matrix and the target ranking matrix.
+        """Return the permutation, squared error and elapsed-time histories."""
+        return self.__switch_optimization(source, target, np.square, np.square)
 
-        Input
-        -----
-        source:
-            a symmetric ranking matrix with zero diagonal elements.
-        target:
-            a symmetric ranking matrix with zero diagonal elements. 'source' and 'target' should have the same size.
-
-        Return
-        ------
-        index_record:
-            ordering index to rearrange the rows (columns) in 'source' in the optimization process
-        err_record:
-            the error history in the optimization process
-        run_time:
-            the time at which each step is finished in the optimization process
-        '''
-
+    def __switch_optimization(self, source, target, loss, initial_loss):
+        """Search swaps for the selected loss while keeping the legacy trajectory."""
         r = np.random.RandomState(seed=self.random_seed)
 
         source = source.copy()
@@ -483,11 +329,11 @@ class IGTD(MappingMethod):
         err_v = np.empty(num)
         err_v.fill(np.nan)
         for i in range(num):
-            err_v[i] = np.sum(np.square(source[i, 0:i] - target[i, 0:i])) + \
-                       np.sum(np.square(source[(i + 1):, i] - target[(i + 1):, i]))
+            err_v[i] = np.sum(loss(source[i, 0:i] - target[i, 0:i])) + \
+                       np.sum(loss(source[(i + 1):, i] - target[(i + 1):, i]))
 
         step_record = -np.ones(num)
-        err_record = [np.sum(np.square(source[tril_id] - target[tril_id]))]
+        err_record = [np.sum(initial_loss(source[tril_id] - target[tril_id]))]
         pre_err = err_record[0]
         t1 = time.time()
         run_time = [0]
@@ -510,17 +356,15 @@ class IGTD(MappingMethod):
                     i = jj
                     j = ii
 
-                err_ori = err_v[i] + err_v[j] - np.square(source[j, i] - target[j, i])
+                err_ori = err_v[i] + err_v[j] - loss(source[j, i] - target[j, i])
 
-                err_i = np.sum(np.square(source[j, :i] - target[i, :i])) + \
-                        np.sum(np.square(source[(i + 1):j, j] - target[(i + 1):j, i])) + \
-                        np.sum(np.square(source[(j + 1):, j] - target[(j + 1):, i])) + np.square(
-                    source[i, j] - target[j, i])
-                err_j = np.sum(np.square(source[i, :i] - target[j, :i])) + \
-                        np.sum(np.square(source[i, (i + 1):j] - target[j, (i + 1):j])) + \
-                        np.sum(np.square(source[(j + 1):, i] - target[(j + 1):, j])) + np.square(
-                    source[i, j] - target[j, i])
-                err_test = err_i + err_j - np.square(source[i, j] - target[j, i])
+                err_i = np.sum(loss(source[j, :i] - target[i, :i])) + \
+                        np.sum(loss(source[(i + 1):j, j] - target[(i + 1):j, i])) + \
+                        np.sum(loss(source[(j + 1):, j] - target[(j + 1):, i])) + loss(source[i, j] - target[j, i])
+                err_j = np.sum(loss(source[i, :i] - target[j, :i])) + \
+                        np.sum(loss(source[i, (i + 1):j] - target[j, (i + 1):j])) + \
+                        np.sum(loss(source[(j + 1):, i] - target[(j + 1):, j])) + loss(source[i, j] - target[j, i])
+                err_test = err_i + err_j - loss(source[i, j] - target[j, i])
 
                 delta[jj] = err_test - err_ori
 
@@ -536,29 +380,7 @@ class IGTD(MappingMethod):
                 else:
                     i = jj
                     j = ii
-                for k in range(num):
-                    if k < i:
-                        err_v[k] = err_v[k] - np.square(source[i, k] - target[i, k]) - np.square(
-                            source[j, k] - target[j, k]) + \
-                                   np.square(source[j, k] - target[i, k]) + np.square(source[i, k] - target[j, k])
-                    elif k == i:
-                        err_v[k] = np.sum(np.square(source[j, :i] - target[i, :i])) + \
-                                   np.sum(np.square(source[(i + 1):j, j] - target[(i + 1):j, i])) + \
-                                   np.sum(np.square(source[(j + 1):, j] - target[(j + 1):, i])) + np.square(
-                            source[i, j] - target[j, i])
-                    elif k < j:
-                        err_v[k] = err_v[k] - np.square(source[k, i] - target[k, i]) - np.square(
-                            source[j, k] - target[j, k]) + \
-                                   np.square(source[k, j] - target[k, i]) + np.square(source[i, k] - target[j, k])
-                    elif k == j:
-                        err_v[k] = np.sum(np.square(source[i, :i] - target[j, :i])) + \
-                                   np.sum(np.square(source[i, (i + 1):j] - target[j, (i + 1):j])) + \
-                                   np.sum(np.square(source[(j + 1):, i] - target[(j + 1):, j])) + np.square(
-                            source[i, j] - target[j, i])
-                    else:
-                        err_v[k] = err_v[k] - np.square(source[k, i] - target[k, i]) - np.square(
-                            source[k, j] - target[k, j]) + \
-                                   np.square(source[k, j] - target[k, i]) + np.square(source[k, i] - target[k, j])
+                self.__update_incident_errors(source, target, err_v, i, j, loss)
 
                 # switch rows i and j
                 ii_v = source[ii, :].copy()
@@ -596,10 +418,56 @@ class IGTD(MappingMethod):
                     break
 
             pre_err = err
-
         index_record = index_record[:len(err_record), :].astype(int)
-
         return index_record, err_record, run_time
+
+    @staticmethod
+    def __update_incident_errors(source, target, error_by_row, i, j, loss):
+        """Update the five incident row regions using the pre-swap values."""
+        if i > 0:
+            before = slice(None, i)
+            error_by_row[before] = (
+                error_by_row[before]
+                - loss(source[i, before] - target[i, before])
+                - loss(source[j, before] - target[j, before])
+                + loss(source[j, before] - target[i, before])
+                + loss(source[i, before] - target[j, before])
+            )
+
+        between = slice(i + 1, j)
+        after = slice(j + 1, None)
+        pair_error = loss(source[i, j] - target[j, i])
+        error_by_row[i] = (
+            np.sum(loss(source[j, :i] - target[i, :i]))
+            + np.sum(loss(source[between, j] - target[between, i]))
+            + np.sum(loss(source[after, j] - target[after, i]))
+            + pair_error
+        )
+
+        if i + 1 < j:
+            error_by_row[between] = (
+                error_by_row[between]
+                - loss(source[between, i] - target[between, i])
+                - loss(source[j, between] - target[j, between])
+                + loss(source[between, j] - target[between, i])
+                + loss(source[i, between] - target[j, between])
+            )
+
+        error_by_row[j] = (
+            np.sum(loss(source[i, :i] - target[j, :i]))
+            + np.sum(loss(source[i, between] - target[j, between]))
+            + np.sum(loss(source[after, i] - target[after, j]))
+            + pair_error
+        )
+
+        if j + 1 < len(error_by_row):
+            error_by_row[after] = (
+                error_by_row[after]
+                - loss(source[after, i] - target[after, i])
+                - loss(source[after, j] - target[after, j])
+                + loss(source[after, j] - target[after, i])
+                + loss(source[after, i] - target[after, j])
+            )
 
     def __training(self, source, target):
         '''
