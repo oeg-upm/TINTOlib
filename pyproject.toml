@@ -4,17 +4,25 @@ build-backend = "hatchling.build"
 
 [project]
 name = "TINTOlib"
-version = "1.4.2"
+version = "1.4.2.post1"
 authors = [
-    { name="BorjaRei", email="borjareinoso@gmail.com" },
-    { name= "manwestc", email="jcastillo@fi.upm.es"},
-    { name= "DavidGonzalezFernandez", email="david.g.f.2@gmail.com"},
-    { name= "JiayunLiu", email="jiayun.liu@upm.es"},
-    { name="JavierLopez", email="javilecrin19@gmail.com"},
-    { name="Salvador Martínez-Moreno" }
+    { name="Manuel Castillo-Cara" },
+    { name="Raúl García-Castro" },
+    { name="David González Fernández" },
+    { name="Jiayun Liu" },
+    { name="Javier López" },
+    { name="Salvador Martínez-Moreno" },
+    { name="BorjaRei" },
 ]
-description = "Converting tabular data into images"
-readme = "README.md"
+maintainers = [
+    { name="Manuel Castillo-Cara", email="jcastillo@fi.upm.es" },
+]
+keywords = [
+    "tabular-to-image", "tabular data", "synthetic images", "deep learning",
+    "convolutional neural networks", "vision transformers", "hybrid neural networks",
+]
+description = "Turn tabular data into synthetic images for CNNs, Vision Transformers and hybrid neural networks"
+readme = "README_PYPI.md"
 license = { file="LICENSE" }
 requires-python = ">=3.9"
 dependencies = [
@@ -29,6 +37,11 @@ dependencies = [
     "tqdm>=4.65,<5",
 ]
 classifiers = [
+    "Intended Audience :: Developers",
+    "Intended Audience :: Education",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Image Processing",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
@@ -66,6 +79,11 @@ all = [
 "Benchmarks" = "https://oeg-upm.github.io/TINTOlib/"
 "Repository" = "https://github.com/oeg-upm/TINTOlib"
 "Issues" = "https://github.com/oeg-upm/TINTOlib/issues"
+"Changelog" = "https://github.com/oeg-upm/TINTOlib/blob/main/CHANGELOG.md"
+"Blog & Tutorials" = "https://www.manuelcastillo.eu/blog/"
+"Free course" = "https://github.com/oeg-upm/TINTOlib-Crash_Course"
+"Article (SoftwareX)" = "https://doi.org/10.1016/j.softx.2025.102444"
+"Benchmark article (Information Fusion)" = "https://doi.org/10.1016/j.inffus.2025.104088"
 
 [tool.hatch.build.targets.wheel]
 packages = ["TINTOlib"]
