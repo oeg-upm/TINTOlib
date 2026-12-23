@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.4.2.post1
+
+New project description and metadata on PyPI. The code and dependencies are the same as in 1.4.2.
+
 ## 1.4.2
 
 This cumulative version extends native PNG, NPY and separated dual export to all twelve built-in encoders.
