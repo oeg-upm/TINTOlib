@@ -83,7 +83,7 @@ all = [
 "Blog & Tutorials" = "https://www.manuelcastillo.eu/blog/"
 "Free course" = "https://github.com/oeg-upm/TINTOlib-Crash_Course"
 "Article (SoftwareX)" = "https://doi.org/10.1016/j.softx.2025.102444"
-"Benchmark article (Information Fusion)" = "https://doi.org/10.1016/j.inffus.2025.104088"
+"Article (Information Fusion)" = "https://doi.org/10.1016/j.inffus.2025.104088"
 
 [tool.hatch.build.targets.wheel]
 packages = ["TINTOlib"]
