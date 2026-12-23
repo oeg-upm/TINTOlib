@@ -1,9 +1,15 @@
+import warnings
+from typing import Literal, Optional, Tuple, Union
 import numpy as np
 from TINTOlib.abstractImageMethod import AbstractImageMethod
 from TINTOlib.utils.LogScaler import LogScaler
 from TINTOlib.utils.geometry import get_minimum_rectangle
 from TINTOlib.paramImageMethod import ParamImageMethod
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils.relocate import (
+    _DEFAULT_ALGORITHM_OPT,
+    _param_relocate_migration_message,
+)
 
 ###########################################################
 ################    Fotomics    ##############################
@@ -47,10 +53,18 @@ class Fotomics(ParamImageMethod):
         Using to apply different techniques to treat outlier. Default is zero
     assignment_method : str, optional
         Using to apply different techniques to mapping features with pixels. Default is 'bin'.
-    relocate: bool, optional
-        Relocate features so that each pixel can represent a single feature. Use the relevance of features and pixels shift to build a cost function
+    relocate : {'lsa', 'greedy'} or None, optional
+        Canonical feature-to-pixel relocation selector. ``None`` (default)
+        disables additional relocation (using internal ``'lsa'`` when the
+        initial assigner optimizes). Boolean values are deprecated since 1.4.2:
+        still accepted for temporary compatibility, with a ``FutureWarning``.
     algorithm_opt : str, optional
-        Optimization algorithm that could be apply in pixels assignment stage.
+        Deprecated since 1.4.2 (passing it emits a ``FutureWarning``); preserved
+        for historical calls and not part of the canonical API.
+        ``algorithm_opt='greedy'`` with ``relocate=None/False`` keeps the
+        independent initial-assignment optimizer, which has no universally
+        equivalent canonical replacement: ``relocate='greedy'`` additionally
+        enables relocation.
     group_method : str, optional
         Using to apply different techniques to calculate pixels values that share multiples features. Default is 'avg'.
     zoom : int, optional
@@ -66,6 +80,26 @@ class Fotomics(ParamImageMethod):
     random_seed : int, optional
         Seed for reproducibility.
         Default is 1. Valid values: integer.
+    png_clip : None, 'auto' or tuple of (float, float), keyword-only, optional
+        Fixed-scale clipping of the PNG output. ``None`` (default) keeps the
+        historical rendering. ``'auto'`` uses the nominal bounds of an
+        exact ``MinMaxScaler`` (its ``feature_range``) or exact ``LogScaler``
+        ``(0.0, 1.0)``.
+        A ``(lo, hi)`` tuple sets the bounds explicitly. The NPY raster is never
+        clipped; active clipping is rejected with ``format='npy'``.
+    relocate_metric : None, str or ('minkowski', p), keyword-only, optional
+        Geometric cost of the displacement made when ``relocate`` is active (only the
+        features that share a pixel with a more relevant one move). ``None`` (default)
+        keeps the native relevance-weighted Manhattan cost. Valid values:
+        ``"manhattan"``, ``"euclidean"``, ``"sqeuclidean"`` (squared cost, not a strict
+        metric), ``"chebyshev"`` or ``("minkowski", p)`` with a real ``1 <= p <= 64``
+        (``p=1`` and ``p=2`` become ``"manhattan"`` and ``"euclidean"``; the bound 64 is
+        an API policy and is not exactly Chebyshev). The relevance multiplies the chosen
+        distance once. The projection, the initial assignment, the selection of the
+        displaced features and their weights do not change. A metric other than
+        ``None`` with ``relocate`` inactive raises ``ValueError``. It is a fit setting,
+        not a record of the layout: ``transform`` does not use it, and changing it after
+        ``fit`` changes nothing until the next ``fit``.
     """
 
     def __init__(self,
@@ -78,19 +112,37 @@ class Fotomics(ParamImageMethod):
             max_percentile=90,
             outliers_treatment=constants.zero_option,
             assignment_method=constants.bin_digitize_assigner,
-            relocate=False,
-            algorithm_opt=constants.linear_sum_assigner,
+            relocate: Optional[Literal["lsa", "greedy"]] = None,
+            algorithm_opt=_DEFAULT_ALGORITHM_OPT,
             group_method=constants.avg_option,
             zoom=default_zoom,
             format=constants.png_format,
             cmap=default_cmap,
-            random_seed=default_random_seed
+            random_seed=default_random_seed,
+            *,
+            png_clip: Optional[Union[Literal["auto"], Tuple[float, float]]] = None,
+            relocate_metric=None,
             ):
 
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = LogScaler()
                 
-        super().__init__(image_dim,problem,transformer,verbose,assignment_method,relocate,algorithm_opt,group_method,zoom,format,cmap,random_seed)
+        super().__init__(
+            image_dim,
+            problem,
+            transformer,
+            verbose,
+            assignment_method,
+            relocate,
+            algorithm_opt,
+            group_method,
+            zoom,
+            format,
+            cmap,
+            random_seed,
+            png_clip=png_clip,
+            relocate_metric=relocate_metric,
+        )
         self.__min_percentile = min_percentile
         self.__max_percentile = max_percentile
         self.__outliers = outliers
@@ -99,6 +151,13 @@ class Fotomics(ParamImageMethod):
             raise ValueError(f"Type of outliers treatment must be in {outliers_treatment_allowed}")
         else:
             self.__outliers_treatment = outliers_treatment
+
+        # Last step, so that invalid calls fail without a migration warning.
+        message = _param_relocate_migration_message(
+            "Fotomics", relocate, algorithm_opt, self._relocate, self._algorithm_opt
+        )
+        if message is not None:
+            warnings.warn(message, FutureWarning, stacklevel=2)
 
     def __fourier_transform(self,X):
         """

@@ -6,20 +6,31 @@ from scipy.spatial.distance import cdist
 from scipy.optimize import linear_sum_assignment
 import pandas as pd
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils._greedy_assignment import (
+    _PARAM_CENTROIDS, _PARAM_RELEVANCE, _greedy_minimize,
+)
+from TINTOlib.utils.relocate import _validate_canonical_feature_order
+from TINTOlib.utils.relocate_metric import normalize_relocate_metric, relocation_cost_matrix
 
 class AssignerFactory():
     @staticmethod
-    def get_assigner(name,algorithm=None,random_state=23):
+    def get_assigner(name,algorithm=None,random_state=23,*,relocate_metric=None):
         """
 
         Args:
             name: Name of assigner to retrieve
             algorithm: Using in assigners that mapping each pixel with a unique feature. Allow use optimal algorithm or greedy algorithm
             random_state: seed to replicate process
+            relocate_metric: Displacement cost of the relevance assigner only (None keeps its native weighted Manhattan cost).
+                Any other assigner rejects a non-None value; the initial-assignment cost is never affected.
 
         Returns:
             Assigner to mapping pixel and features
         """
+        if relocate_metric is not None and name != constants.relevance_assigner:
+            raise ValueError(
+                f"relocate_metric only applies to the relevance assigner, not to {name!r}."
+            )
         if name == constants.bin_assigner:
             return BinAssigner(name)
         elif name == constants.bin_digitize_assigner:
@@ -29,7 +40,7 @@ class AssignerFactory():
         elif name == constants.pixel_centroids_assigner:
             return PixelsCentroidsAssigner(name, algorithm, random_state)
         elif name == constants.relevance_assigner:
-            return RelevanceAssigner(name, algorithm)
+            return RelevanceAssigner(name, algorithm, metric=relocate_metric)
 
 class Assigner(ABC):
     def __init__(self,name):
@@ -179,6 +190,10 @@ class OptimizeAssigner(Assigner):
     def _get_features_positions(self,features_data,empty_pixels,row_idxs,pixels_idxs):
         raise NotImplementedError("Subclasses must implement get_features_positions.")
 
+    def _bind_greedy_seed(self, seed, *, allow_legacy_seed=False):
+        # The assigners created during fit are ephemeral and are not serialized.
+        self.__greedy_seed = seed, allow_legacy_seed
+
     def __optimize(self, cost_table):
         """
         Get a cost table for optimize using lsa or greedy algorithm
@@ -191,15 +206,11 @@ class OptimizeAssigner(Assigner):
         if self.__algorithm == 'lsa':
             return linear_sum_assignment(cost_table)
         elif self.__algorithm == 'greedy':
-            try:
-                from asymmetric_greedy_search import AsymmetricGreedySearch
-            except ImportError as exc:
-                raise ImportError(
-                    "The greedy assignment algorithm requires optional dependencies. "
-                    "Install them with: pip install 'TINTOlib[greedy]'"
-                ) from exc
-            ags = AsymmetricGreedySearch(backend='numba')
-            return ags.optimize(cost_table, minimize=True, shuffle=True)
+            seed, allow_legacy_seed = getattr(self, "_OptimizeAssigner__greedy_seed", (1, False))
+            role = _PARAM_RELEVANCE if isinstance(self, RelevanceAssigner) else _PARAM_CENTROIDS
+            return _greedy_minimize(
+                cost_table, random_seed=seed, role=role, allow_legacy_seed=allow_legacy_seed
+            )
 
 
 
@@ -280,8 +291,82 @@ class PixelsCentroidsAssigner(OptimizeAssigner):
         return features_positions
 
 class RelevanceAssigner(OptimizeAssigner):
-    def __init__(self,name,algorithm):
+    def __init__(self,name,algorithm,*,metric=None):
+        """
+        Args:
+            name: assigner name
+            algorithm: 'lsa' or 'greedy'
+            metric: displacement-cost selector (see TINTOlib.utils.relocate_metric). None keeps the native
+                weighted Manhattan cost, computed exactly as before.
+        """
         super().__init__(name,False,algorithm)
+        self.__metric = normalize_relocate_metric(metric, context="RelevanceAssigner.metric")
+        self.__feature_order = None
+
+    def _bind_feature_order(self, order):
+        """Bind an ephemeral canonical feature order (bijection on ``0..F-1``) for one fit."""
+        if order is None:
+            self.__feature_order = None
+            return
+        if isinstance(order, (bool, np.bool_, str, bytes)):
+            raise ValueError("RelevanceAssigner._feature_order must be a 1D integer permutation.")
+        try:
+            arr = np.asarray(order)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("RelevanceAssigner._feature_order must be a 1D integer permutation.") from exc
+        if arr.ndim != 1:
+            raise ValueError(
+                f"RelevanceAssigner._feature_order must be a 1D integer permutation (got ndim={arr.ndim})."
+            )
+        self.__feature_order = _validate_canonical_feature_order(
+            arr, int(arr.shape[0]), context="RelevanceAssigner._feature_order"
+        )
+
+    def assign(self,features_data,dim):
+        """
+        Relocate the features that share a pixel to empty pixels.
+        Args:
+            features_data: Numeric array (n_features, 3) with row, column and relevance of each feature
+            dim:image dim
+
+        Returns:
+        Array with image features positions
+
+        Raises:
+            ValueError: invalid input, or more features than pixels (CAPACITY_EXCEEDED)
+            RuntimeError: the optimization algorithm returned an incomplete or invalid assignment,
+                or chose a pixel that the dtype of features_data cannot hold
+        """
+        self.__validate_input(features_data,dim)
+        positions = features_data[:, :2]
+        if len(np.unique(positions.astype(np.int64), axis=0)) == positions.shape[0]:
+            return positions
+        self.__dim = int(dim)
+        return super().assign(features_data,self.__dim)
+
+    def __validate_input(self,features_data,dim):
+        if isinstance(dim, bool) or not isinstance(dim, (int, np.integer)) or dim < 1:
+            raise ValueError(f"RelevanceAssigner requires a positive integer dim, got {dim!r}.")
+        if (not isinstance(features_data, np.ndarray) or features_data.ndim != 2
+                or features_data.shape[1] != 3 or features_data.dtype.kind not in 'iuf'):
+            raise ValueError("RelevanceAssigner requires a numeric array of shape (n_features, 3).")
+        if not np.isfinite(features_data).all():
+            raise ValueError("RelevanceAssigner requires finite positions and relevance values.")
+        if not self.__are_pixels(features_data[:, :2], dim):
+            raise ValueError(f"RelevanceAssigner requires integer pixel positions in [0, {dim}).")
+        n_features, n_pixels = features_data.shape[0], int(dim) * int(dim)
+        if n_features > n_pixels:
+            raise ValueError(
+                f"CAPACITY_EXCEEDED: F={n_features} features exceed P={n_pixels} pixels (dim={dim})."
+            )
+        bound_order = getattr(self, "_RelevanceAssigner__feature_order", None)
+        if bound_order is not None:
+            _validate_canonical_feature_order(
+                bound_order, n_features, context="RelevanceAssigner._feature_order"
+            )
+
+    def __are_pixels(self,positions,dim):
+        return bool(((positions == np.floor(positions)) & (positions >= 0) & (positions < dim)).all())
 
     def _compute_cost_table(self,features_data,empty_pixels):
         """
@@ -295,33 +380,83 @@ class RelevanceAssigner(OptimizeAssigner):
             Cost table for assigning each pixel to each feature
         """
         self.__features_overlapping = self.__get_features_overlapping(features_data)
+        if self.__metric is not None:
+            # Explicit metric: the relevance is applied once, as the row weight inside the helper,
+            # which also guarantees a finite float64 C-contiguous result.
+            overlapping = self.__features_overlapping
+            return relocation_cost_matrix(
+                overlapping[:, :2], empty_pixels, self.__metric, weights=overlapping[:, 2]
+            )
         cost_table = np.zeros((self.__features_overlapping.shape[0], empty_pixels.shape[0]))
         i = 0
-        for index, row_o, col_o, rev in self.__features_overlapping:
-            for row_d, col_d in empty_pixels:
+        # Distances use Python integers and the cost is a float64 product, so that integer
+        # input cannot wrap around in its own dtype.
+        pixels = empty_pixels.tolist()
+        for row_o, col_o, rev, _ in self.__features_overlapping:
+            row_o, col_o, rev = int(row_o), int(col_o), float(rev)
+            for row_d, col_d in pixels:
                 cost_table[int(i / (empty_pixels.shape[0])), i % (empty_pixels.shape[0])] = (abs(row_d - row_o) + abs(col_d - col_o)) * rev
                 i = i + 1
+        if not np.isfinite(cost_table).all():
+            raise ValueError("RelevanceAssigner produced a non-finite cost table.")
         return cost_table
 
     def __get_features_overlapping(self,features_data):
         """
         Compute the features that need to be relocated using the features original positions and the relevance of each feature. If a pixel is shared by several features,
          the mapping is maintained with the most relevant feature and the others must be relocated.
+        When an ephemeral canonical feature order is bound (active encoder path), exact relevance
+        ties keep the feature with smallest canonical rank and displaced rows are emitted in
+        canonical rank order while preserving original feature indices. Direct unbound calls
+        retain the legacy input-index ordering.
         Args:
             features_data: Array with features original positions
 
         Returns:
         Array with the index of features that need to be relocated and its relevance
         """
-        df_rev = pd.DataFrame(features_data, columns=['row', 'col', 'rev'])
-        df_rev['count'] = df_rev.groupby(['row', 'col'], as_index=False).transform('count')
-        df_rev = df_rev[df_rev['count'] > 1]
-        maxidxs = df_rev.groupby(['row', 'col'])['rev'].idxmax()
-        df_rev.drop(maxidxs, inplace=True)
-        df_rev.drop(columns=['count'], inplace=True)
-        df_rev['index'] = df_rev.index
-        features_overlapping = df_rev.to_numpy()
-        return features_overlapping
+        bound_order = getattr(self, "_RelevanceAssigner__feature_order", None)
+        if bound_order is None:
+            df_rev = pd.DataFrame(features_data, columns=['row', 'col', 'rev'])
+            df_rev['count'] = df_rev.groupby(['row', 'col'], as_index=False).transform('count')
+            df_rev = df_rev[df_rev['count'] > 1]
+            maxidxs = df_rev.groupby(['row', 'col'])['rev'].idxmax()
+            df_rev.drop(maxidxs, inplace=True)
+            df_rev.drop(columns=['count'], inplace=True)
+            df_rev['index'] = df_rev.index
+            features_overlapping = df_rev.to_numpy()
+            return features_overlapping
+
+        order = _validate_canonical_feature_order(
+            bound_order, features_data.shape[0], context="RelevanceAssigner._feature_order"
+        )
+        ordered_indices = order.tolist()
+        groups = {}
+        for orig_idx in ordered_indices:
+            pixel = (int(features_data[orig_idx, 0]), int(features_data[orig_idx, 1]))
+            groups.setdefault(pixel, []).append(orig_idx)
+
+        keepers = set()
+        for members in groups.values():
+            if len(members) > 1:
+                best_idx = members[0]
+                best_rev = features_data[best_idx, 2]
+                for idx in members[1:]:
+                    rev = features_data[idx, 2]
+                    if rev > best_rev:
+                        best_idx = idx
+                        best_rev = rev
+                keepers.add(best_idx)
+
+        losers = [
+            orig_idx
+            for orig_idx in ordered_indices
+            if len(groups[(int(features_data[orig_idx, 0]), int(features_data[orig_idx, 1]))]) > 1
+            and orig_idx not in keepers
+        ]
+        loser_idx = np.asarray(losers, dtype=np.int64)
+        loser_rows = features_data[loser_idx]
+        return np.column_stack((loser_rows, loser_idx))
 
     def _get_empty_pixels(self, features_data,dim):
         """
@@ -351,7 +486,38 @@ class RelevanceAssigner(OptimizeAssigner):
         Returns:
         Array with image features positions
         """
+        n_relocate = self.__features_overlapping.shape[0]
+        row_idxs = self.__check_solver_indices(row_idxs, n_relocate, n_relocate, "feature")
+        pixels_idxs = self.__check_solver_indices(pixels_idxs, n_relocate, empty_pixels.shape[0], "pixel")
         idxs=self.__features_overlapping[row_idxs,3].astype(int)
         features_data=features_data[:,:2]
-        features_data[idxs] = empty_pixels[pixels_idxs]
+        # A narrow dtype could wrap or round a destination: compare the stored values exactly.
+        requested = empty_pixels[pixels_idxs]
+        with np.errstate(over="ignore", invalid="ignore"):
+            stored = requested.astype(features_data.dtype)
+        if stored.tolist() != requested.tolist():
+            raise RuntimeError(
+                f"The relocation destinations cannot be represented exactly in dtype {features_data.dtype}."
+            )
+        # Verify the complete layout before writing, so a failure leaves the input untouched.
+        proposal = features_data.copy()
+        proposal[idxs] = stored
+        if (not self.__are_pixels(proposal, self.__dim)
+                or len(np.unique(proposal.astype(np.int64), axis=0)) != proposal.shape[0]):
+            raise RuntimeError("Relocation did not give every feature its own pixel.")
+        features_data[idxs] = proposal[idxs]
         return features_data
+
+    def __check_solver_indices(self,values,size,bound,kind):
+        message = (
+            f"The assignment algorithm returned invalid {kind} indices: expected {size} "
+            f"distinct integers in [0, {bound})."
+        )
+        try:  # only the conversion: errors raised by the backend itself are not caught here
+            values = np.asarray(values)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(message) from exc
+        if (values.ndim != 1 or values.dtype.kind not in 'iu' or values.size != size
+                or values.min() < 0 or values.max() >= bound or np.unique(values).size != size):
+            raise RuntimeError(message)
+        return values

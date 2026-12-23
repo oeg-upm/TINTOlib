@@ -123,7 +123,7 @@ jobs:
           cff_versions = re.findall(r'(?m)^version:\s*[\x22\x27]?([^\s\x22\x27]+)', cff)
           require(cff_versions == [version], 'CITATION_VERSION')
           changelog = Path('CHANGELOG.md').read_text(encoding='utf-8')
-          require(re.search(r'(?m)^##\s+' + re.escape(version) + r'\s+-\s+', changelog)
+          require(re.search(r'(?m)^##[ \t]+' + re.escape(version) + r'(?:[ \t]+-[ \t]+\S.*)?\r?$', changelog)
                   is not None, 'CHANGELOG_VERSION_HEADER')
           print('TINTO_STATIC_DOCUMENT_VERSION_CONSISTENCY_PASS', version)
           print('TINTO_STATIC_ONLY_PASS_NO_IMPORT_NO_FIT_NO_TEST_NO_BUILD_NO_MPI')

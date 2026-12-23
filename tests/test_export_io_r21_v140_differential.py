@@ -82,8 +82,9 @@ def make_df(problem, n_samples=12, n_features=6, seed=20261206):
     return df
 
 
-if mode == "legacy_exports":
+if mode in ("legacy_exports", "legacy_exports_candidate"):
     summary = {"origin": str(origin), "cases": []}
+    is_candidate = mode == "legacy_exports_candidate"
 
     # 1. Mapping encoders (TINTO, IGTD, DeepInsight, Fotomics): png & npy
     mapping_cases = [
@@ -98,9 +99,22 @@ if mode == "legacy_exports":
             for fmt in ("png", "npy"):
                 case_id = f"{name}_{problem}_{fmt}"
                 d = out_root / case_id
-                m = factory(problem=problem, format=fmt, zoom=2)
+                extra_kw = {}
+                if is_candidate and name == "IGTD" and fmt == "png":
+                    # Explicit png_clip=None isolates historical matplotlib visual autoscale on TRAIN;
+                    # v1.4.0 worker is never passed png_clip.
+                    extra_kw["png_clip"] = None
+                m = factory(problem=problem, format=fmt, zoom=2, **extra_kw)
                 m.fit_transform(df, str(d))
                 summary["cases"].append(case_id)
+
+    if is_candidate:
+        # Separate candidate-only check: omitted png_clip on IGTD defaults to 'auto' for PNG.
+        df_ig_default = make_df("classification")
+        m_ig_def = IGTD(problem="classification", scale=[2, 3], max_step=20, val_step=5, format="png", zoom=2)
+        assert m_ig_def.png_clip == "auto", f"Expected IGTD default png_clip='auto', got {m_ig_def.png_clip!r}"
+        m_ig_def.fit_transform(df_ig_default, str(out_root / "IGTD_candidate_default_png_auto"))
+        summary["igtd_default_png_clip"] = m_ig_def.png_clip
 
     # 2. REFINED transform-only (no MPI): png & npy
     df_ref = make_df("unsupervised", n_samples=6, n_features=6)
@@ -221,12 +235,40 @@ elif mode == "load_v140_pickles_in_r21":
             df_cls,
         ),
     ]
+    igtd_legacy_report = {}
     for tag, m, df in specs:
         m.loadHyperparameters(str(pkl_dir / f"{tag}.pkl"))
+        if tag == "igtd":
+            # Authentic v1.4.0 IGTD pickles lack TRAIN intensity bounds: must reject transform
+            # descriptively with zero images produced, then recover cleanly after refit on a fresh fixture.
+            assert m.intensity_bounds_ is None, "Legacy v1.4.0 IGTD pickle must report intensity_bounds_=None"
+            assert m.fitted_state_["intensity_bounds_status"] == "unavailable"
+            blocked_dir = out_root / "blocked_legacy_igtd"
+            try:
+                m.transform(df.iloc[:4], str(blocked_dir))
+            except RuntimeError as exc:
+                igtd_legacy_report["error_type"] = type(exc).__name__
+                igtd_legacy_report["error_message"] = str(exc)
+            else:
+                raise AssertionError("Expected RuntimeError transforming legacy v1.4.0 IGTD pickle without bounds")
+            assert not blocked_dir.exists(), "Blocked legacy IGTD transform must not create output files"
+
+            fresh_df = make_df("classification", n_samples=12, n_features=6, seed=20261222)
+            m.fit(fresh_df)
+            assert m.intensity_bounds_ is not None
+            m.format = "both"
+            m.png_clip = "auto"
+            m.transform(fresh_df.iloc[:4], str(out_root / "refitted_both_igtd"))
+            igtd_legacy_report["refitted_bounds"] = list(m.intensity_bounds_)
+            continue
+
         m.transform(df.iloc[:4], str(out_root / f"loaded_png_{tag}"))
         # After loading an authentic v1.4.0 pickle, opt-in dual export must also work cleanly.
         m.format = "both"
         m.transform(df.iloc[:4], str(out_root / f"loaded_both_{tag}"))
+    (out_root / "igtd_legacy_report.json").write_text(
+        json.dumps(igtd_legacy_report, sort_keys=True), encoding="utf-8"
+    )
 """
 
 
@@ -303,13 +345,15 @@ class DifferentialLegacyParityAgainstV140Tests(unittest.TestCase):
         out_base = self.root / "out_v140"
         out_cand = self.root / "out_r21"
         self._run_worker(self.base_dir, "legacy_exports", out_base)
-        self._run_worker(self.cand_dir, "legacy_exports", out_cand)
+        self._run_worker(self.cand_dir, "legacy_exports_candidate", out_cand)
 
         sum_base = json.loads((out_base / "summary.json").read_text(encoding="utf-8"))
         sum_cand = json.loads((out_cand / "summary.json").read_text(encoding="utf-8"))
         self.assertNotEqual(sum_base["origin"], sum_cand["origin"])
         self.assertEqual(sum_base["cases"], sum_cand["cases"])
         self.assertEqual(sum_base["bie_orders"], sum_cand["bie_orders"])
+        self.assertEqual(sum_cand["igtd_default_png_clip"], "auto")
+        self.assertTrue((out_cand / "IGTD_candidate_default_png_auto" / "classification.csv").is_file())
 
         for case_id in sum_base["cases"]:
             with self.subTest(case=case_id):
@@ -323,7 +367,7 @@ class DifferentialLegacyParityAgainstV140Tests(unittest.TestCase):
             self.cand_dir, "load_v140_pickles_in_r21", r21_loaded, extra_args=(str(pkl_root),)
         )
 
-        for tag in ("tinto", "igtd", "cbie", "bie_classic", "clusters_gray", "clusters_rgb"):
+        for tag in ("tinto", "cbie", "bie_classic", "clusters_gray", "clusters_rgb"):
             with self.subTest(model=tag):
                 self._assert_tree_equal(
                     pkl_root / f"ref_png_{tag}",
@@ -335,6 +379,18 @@ class DifferentialLegacyParityAgainstV140Tests(unittest.TestCase):
                 self.assertEqual(len(manifest), 4)
                 self.assertTrue((both_dir / "png").is_dir())
                 self.assertTrue((both_dir / "npy").is_dir())
+
+        with self.subTest(model="igtd_legacy_blocked_and_refit_recovery"):
+            report = json.loads((r21_loaded / "igtd_legacy_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["error_type"], "RuntimeError")
+            self.assertIn("intensity bounds", report["error_message"])
+            self.assertFalse((r21_loaded / "blocked_legacy_igtd").exists())
+            self.assertEqual(len(report["refitted_bounds"]), 2)
+            refit_dir = r21_loaded / "refitted_both_igtd"
+            manifest = pd.read_csv(refit_dir / "image_exports.csv")
+            self.assertEqual(len(manifest), 4)
+            self.assertTrue((refit_dir / "png").is_dir())
+            self.assertTrue((refit_dir / "npy").is_dir())
 
 
 if __name__ == "__main__":

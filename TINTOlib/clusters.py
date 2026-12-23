@@ -1,6 +1,10 @@
 # Local application/library imports
+import math
 from pathlib import Path
-from TINTOlib.abstractImageMethod import AbstractImageMethod
+from TINTOlib.abstractImageMethod import (
+    AbstractImageMethod,
+    _FittedStatePreMutationError,
+)
 import TINTOlib.utils.constants as constants
 from sklearn.preprocessing import MinMaxScaler, StandardScaler, normalize
 from scipy.spatial.distance import cdist
@@ -17,7 +21,7 @@ from sklearn.utils.validation import check_is_fitted
 from sklearn.exceptions import NotFittedError
 
 # Typing imports
-from typing import Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 ###########################################################
 ################    Clusters    ###########################
@@ -471,6 +475,187 @@ class Clusters(AbstractImageMethod):
             metric="cityblock"
         self.metric=metric
         self.RBFMethod=RBFMethod
+        self._coord_medoid_indices = None
+        self._coord_feature_names = None
+        self._coord_state_available = False
+        self._coord_in_search = False
+        self._fit_cluster_mode = None
+
+    _CLUSTER_MODE_KMEDOIDS_METRICS = ("euclidean", "cityblock", "chebyshev", "manhattan")
+
+    def _reset_private_fit_state(self) -> None:
+        super()._reset_private_fit_state()
+        self._coord_state_available = False
+        self._fit_cluster_mode = None
+
+    def _resolve_post_fit_transformer_type(self, base_transformer_type: Optional[str]) -> Optional[str]:
+        scale_type = self._format_transformer_type(self.__dict__.get("scale"))
+        if base_transformer_type is not None and scale_type is not None:
+            return f"{base_transformer_type} -> {scale_type}"
+        return scale_type if scale_type is not None else base_transformer_type
+
+    def _resolve_fitted_transformer_type(self) -> Optional[str]:
+        if "_fit_transformer_type" in self.__dict__:
+            return self._validate_fit_transformer_type_value(
+                self.__dict__["_fit_transformer_type"],
+                owner="Clusters._fit_transformer_type",
+                error_cls=RuntimeError,
+            )
+        scale = self.__dict__.get("scale")
+        scale_type = self._format_transformer_type(scale) if scale is not None else None
+        tr = self.__dict__.get("transformer")
+        tr_type = self._format_transformer_type(tr) if tr is not None else None
+        if tr_type is not None and scale_type is not None:
+            return f"{tr_type} -> {scale_type}"
+        return scale_type if scale_type is not None else tr_type
+
+    @classmethod
+    def _validate_cluster_mode_descriptor(cls, value: Any, *, owner: str, error_cls):
+        if value is None:
+            return None
+        if type(value) is not tuple or len(value) != 4:
+            raise error_cls(
+                f"Invalid {owner}: '_fit_cluster_mode' must be a 4-tuple or None "
+                f"(got {type(value).__name__})."
+            )
+        alg, ensam_t, rbf_eff, kmed_metric = value
+        if type(alg) is not str or alg not in cls.ALGORITHMS:
+            raise error_cls(
+                f"Invalid {owner}: '_fit_cluster_mode' has invalid algorithm {alg!r}."
+            )
+        if type(ensam_t) is not tuple:
+            raise error_cls(
+                f"Invalid {owner}: '_fit_cluster_mode' ensamMethod entry must be a tuple."
+            )
+        if alg == "mixMethod":
+            if (
+                len(ensam_t) == 0
+                or len(ensam_t) > 3
+                or not all(type(m) is str and m in cls.ALGORITHMS_3CHANNELS for m in ensam_t)
+                or len(set(ensam_t)) != len(ensam_t)
+            ):
+                raise error_cls(
+                    f"Invalid {owner}: '_fit_cluster_mode' has invalid mixMethod channels {ensam_t!r}."
+                )
+        elif ensam_t != ():
+            raise error_cls(
+                f"Invalid {owner}: '_fit_cluster_mode' ensamMethod must be () for mono algorithm {alg!r}."
+            )
+
+        uses_rbf = (alg in ("kmeans", "kmedoids")) or (
+            alg == "mixMethod" and any(m in ("kmeans", "kmedoids") for m in ensam_t)
+        )
+        if uses_rbf:
+            if type(rbf_eff) is not bool:
+                raise error_cls(
+                    f"Invalid {owner}: '_fit_cluster_mode' RBF flag must be a Python bool "
+                    f"(got {type(rbf_eff).__name__})."
+                )
+        elif rbf_eff is not None:
+            raise error_cls(
+                f"Invalid {owner}: '_fit_cluster_mode' RBF flag must be None for non-RBF mode."
+            )
+
+        uses_kmed = (alg == "kmedoids") or (alg == "mixMethod" and "kmedoids" in ensam_t)
+        if uses_kmed:
+            if type(kmed_metric) is not str or kmed_metric not in cls._CLUSTER_MODE_KMEDOIDS_METRICS:
+                raise error_cls(
+                    f"Invalid {owner}: '_fit_cluster_mode' has invalid kmedoids metric {kmed_metric!r}."
+                )
+        elif kmed_metric is not None:
+            raise error_cls(
+                f"Invalid {owner}: '_fit_cluster_mode' kmedoids metric must be None when kmedoids is inactive."
+            )
+
+        return (alg, ensam_t, rbf_eff, kmed_metric)
+
+    @classmethod
+    def _try_derive_cluster_mode_from_dict(cls, variables: dict):
+        alg = variables.get("algorithm")
+        if type(alg) is not str or alg not in cls.ALGORITHMS:
+            return None
+        if alg == "mixMethod":
+            raw_ensam = variables.get("ensamMethod")
+            if (
+                not isinstance(raw_ensam, (list, tuple))
+                or len(raw_ensam) == 0
+                or len(raw_ensam) > 3
+                or not all(type(m) is str and m in cls.ALGORITHMS_3CHANNELS for m in raw_ensam)
+                or len(set(raw_ensam)) != len(raw_ensam)
+            ):
+                return None
+            ensam_t = tuple(raw_ensam)
+        else:
+            ensam_t = ()
+
+        uses_rbf = (alg in ("kmeans", "kmedoids")) or (
+            alg == "mixMethod" and any(m in ("kmeans", "kmedoids") for m in ensam_t)
+        )
+        if uses_rbf:
+            if "RBFMethod" not in variables:
+                return None
+            raw_rbf = variables["RBFMethod"]
+            if not isinstance(raw_rbf, (bool, np.bool_)):
+                return None
+            rbf_eff = bool(raw_rbf)
+        else:
+            rbf_eff = None
+
+        uses_kmed = (alg == "kmedoids") or (alg == "mixMethod" and "kmedoids" in ensam_t)
+        if uses_kmed:
+            if "metric" not in variables:
+                return None
+            raw_metric = variables["metric"]
+            if type(raw_metric) is not str or raw_metric not in cls._CLUSTER_MODE_KMEDOIDS_METRICS:
+                return None
+            kmed_metric = raw_metric
+        else:
+            kmed_metric = None
+
+        return (alg, ensam_t, rbf_eff, kmed_metric)
+
+    def _validate_fitted_cluster_mode_consistency(self):
+        if "_fit_cluster_mode" in self.__dict__:
+            mode = self._validate_cluster_mode_descriptor(
+                self.__dict__["_fit_cluster_mode"],
+                owner="Clusters._fit_cluster_mode",
+                error_cls=RuntimeError,
+            )
+            if mode is None:
+                return ("unverified", None)
+        else:
+            mode = self._try_derive_cluster_mode_from_dict(self.__dict__)
+            if mode is None:
+                return ("unverified", None)
+
+        mode_alg, mode_ensam, mode_rbf, mode_metric = mode
+        if getattr(self, "algorithm", None) != mode_alg:
+            raise RuntimeError(
+                f"Clusters configuration mismatch: fitted algorithm was {mode_alg!r}, "
+                f"but current algorithm is {getattr(self, 'algorithm', None)!r}; refit the encoder."
+            )
+        if mode_alg == "mixMethod":
+            cur_ensam = getattr(self, "ensamMethod", None)
+            if not isinstance(cur_ensam, (list, tuple)) or tuple(cur_ensam) != mode_ensam:
+                raise RuntimeError(
+                    f"Clusters configuration mismatch: fitted ensamMethod was {mode_ensam!r}, "
+                    f"but current ensamMethod is {cur_ensam!r}; refit the encoder."
+                )
+        if mode_rbf is not None:
+            cur_rbf = getattr(self, "RBFMethod", None)
+            if not isinstance(cur_rbf, (bool, np.bool_)) or bool(cur_rbf) is not mode_rbf:
+                raise RuntimeError(
+                    f"Clusters configuration mismatch: fitted RBFMethod was {mode_rbf!r}, "
+                    f"but current RBFMethod is {cur_rbf!r}; refit the encoder."
+                )
+        if mode_metric is not None:
+            cur_metric = getattr(self, "metric", None)
+            if cur_metric != mode_metric:
+                raise RuntimeError(
+                    f"Clusters configuration mismatch: fitted kmedoids metric was {mode_metric!r}, "
+                    f"but current metric is {cur_metric!r}; refit the encoder."
+                )
+        return ("accredited", mode)
     
     @staticmethod
     def _rbf_transform(distances, sigma):
@@ -565,6 +750,9 @@ class Clusters(AbstractImageMethod):
         self.minmax=None
         self.predictMix=[]
         self.kdeDistributions=[]
+        self._coord_medoid_indices = None
+        self._coord_feature_names = None
+        self._coord_state_available = False
     
     def _build_image_tensor(self, x, *, quantize: bool):
         """Build uint8 (channel-wise quantized) or pre-quantization float64 image tensors.
@@ -1086,6 +1274,8 @@ class Clusters(AbstractImageMethod):
         
         if typeProc is None:
             self.model=X[medoid_indices]
+            if not getattr(self, "_coord_in_search", False):
+                self._coord_medoid_indices = np.array(medoid_indices, dtype=np.int64, copy=True)
             auxX = cdist(X, self.model, metric=self.metric)
             if self.RBFMethod:
                 self.sigma = np.mean(auxX)
@@ -1093,6 +1283,12 @@ class Clusters(AbstractImageMethod):
             self.minmax=self._fit_distance_scaler(auxX)
         else:
             self.modelList.append(X[medoid_indices])
+            if not getattr(self, "_coord_in_search", False):
+                if not isinstance(self._coord_medoid_indices, dict):
+                    self._coord_medoid_indices = {}
+                self._coord_medoid_indices[len(self.modelList) - 1] = np.array(
+                    medoid_indices, dtype=np.int64, copy=True
+                )
             auxX = cdist(X, self.modelList[len(self.modelList)-1], metric=self.metric)
             if self.RBFMethod:
                 self.sigma = np.mean(auxX)
@@ -1311,10 +1507,137 @@ class Clusters(AbstractImageMethod):
         else:
             loaded_npy_dtype = self.default_npy_dtype
 
+        norm_s = self._normalize_loaded_s_metadata(
+            variables, raw_variables=variables, derive_transformer_from_scale=True
+        )
+        if "_fit_cluster_mode" in variables:
+            loaded_fit_cluster_mode = self._validate_cluster_mode_descriptor(
+                variables["_fit_cluster_mode"],
+                owner="saved Clusters state",
+                error_cls=_FittedStatePreMutationError,
+            )
+            if loaded_fit_cluster_mode is not None:
+                m_alg, m_ensam, m_rbf, m_metric = loaded_fit_cluster_mode
+                if "algorithm" in variables and variables["algorithm"] != m_alg:
+                    raise _FittedStatePreMutationError(
+                        f"Invalid saved Clusters state: '_fit_cluster_mode' algorithm {m_alg!r} "
+                        f"conflicts with algorithm={variables['algorithm']!r}."
+                    )
+                if m_alg == "mixMethod" and "ensamMethod" in variables:
+                    raw_em = variables["ensamMethod"]
+                    if not isinstance(raw_em, (list, tuple)) or tuple(raw_em) != m_ensam:
+                        raise _FittedStatePreMutationError(
+                            f"Invalid saved Clusters state: '_fit_cluster_mode' ensamMethod {m_ensam!r} "
+                            f"conflicts with ensamMethod={raw_em!r}."
+                        )
+                if m_rbf is not None and "RBFMethod" in variables:
+                    raw_rb = variables["RBFMethod"]
+                    if not isinstance(raw_rb, (bool, np.bool_)) or bool(raw_rb) is not m_rbf:
+                        raise _FittedStatePreMutationError(
+                            f"Invalid saved Clusters state: '_fit_cluster_mode' RBFMethod {m_rbf!r} "
+                            f"conflicts with RBFMethod={raw_rb!r}."
+                        )
+                if m_metric is not None and "metric" in variables and variables["metric"] != m_metric:
+                    raise _FittedStatePreMutationError(
+                        f"Invalid saved Clusters state: '_fit_cluster_mode' metric {m_metric!r} "
+                        f"conflicts with metric={variables['metric']!r}."
+                    )
+        elif bool(fitted):
+            loaded_fit_cluster_mode = self._try_derive_cluster_mode_from_dict(variables)
+        else:
+            loaded_fit_cluster_mode = None
+
+        from TINTOlib.utils.coordinates import (
+            check_persisted_coord_flag,
+            safe_copy_coord_payload,
+        )
+
+        persisted_coord_flag = check_persisted_coord_flag(variables, "_coord_state_available")
+        loaded_alg = variables.get("algorithm")
+        loaded_coord_complete = False
+        if (
+            persisted_coord_flag is not False
+            and bool(fitted)
+            and isinstance(loaded_alg, str)
+            and loaded_alg in self.ALGORITHMS
+        ):
+            if loaded_alg == "kde":
+                loaded_coord_complete = (
+                    "kdeDistributions" in variables
+                    and variables["kdeDistributions"] is not None
+                    and "minmax" in variables
+                    and variables["minmax"] is not None
+                )
+            elif loaded_alg == "mixMethod":
+                ensam_v = variables.get("ensamMethod")
+                loaded_coord_complete = (
+                    isinstance(ensam_v, (list, tuple))
+                    and len(ensam_v) > 0
+                    and "modelList" in variables
+                    and "minmaxList" in variables
+                    and variables["modelList"] is not None
+                    and variables["minmaxList"] is not None
+                )
+                if loaded_coord_complete and any(m in ensam_v for m in ("kmeans", "kmedoids")):
+                    loaded_coord_complete = "RBFMethod" in variables
+                if loaded_coord_complete and "kmedoids" in ensam_v:
+                    loaded_coord_complete = "metric" in variables
+            else:
+                loaded_coord_complete = (
+                    "model" in variables
+                    and variables["model"] is not None
+                    and "minmax" in variables
+                    and variables["minmax"] is not None
+                )
+                if loaded_alg in ("kmeans", "kmedoids"):
+                    loaded_coord_complete = (
+                        loaded_coord_complete
+                        and "ordenClusters" in variables
+                        and variables["ordenClusters"] is not None
+                        and "RBFMethod" in variables
+                    )
+                if loaded_alg == "kmedoids":
+                    loaded_coord_complete = loaded_coord_complete and ("metric" in variables)
+
         # Restore state only after successful validation.
         for key, value in variables.items():
             setattr(self, key, value)
+        self._fitted = bool(fitted)
+        self._fit_transformer_type = norm_s["_fit_transformer_type"] if bool(fitted) else None
+        self._fit_cluster_mode = loaded_fit_cluster_mode if bool(fitted) else None
         self.npy_dtype = loaded_npy_dtype
+        self._coord_in_search = False
+        for key in ("sigma", "sigmaArray"):
+            if key not in variables:
+                self.__dict__.pop(key, None)
+        for key in ("model", "minmax"):
+            if key not in variables:
+                setattr(self, key, None)
+        for key in ("modelList", "minmaxList", "ordenClusters", "kdeDistributions", "predictMix"):
+            if key not in variables:
+                setattr(self, key, [])
+        if "algorithm" not in variables:
+            self.algorithm = None
+        if not bool(fitted):
+            self._coord_medoid_indices = None
+            self._coord_feature_names = None
+            self._coord_state_available = False
+        else:
+            # Preserve raw COORD metadata without silent int64 coercion or failing historical load.
+            self._coord_medoid_indices = (
+                safe_copy_coord_payload(variables["_coord_medoid_indices"])
+                if "_coord_medoid_indices" in variables
+                else None
+            )
+            self._coord_feature_names = (
+                safe_copy_coord_payload(variables["_coord_feature_names"])
+                if "_coord_feature_names" in variables
+                else None
+            )
+            if persisted_coord_flag is False:
+                self._coord_state_available = False
+            else:
+                self._coord_state_available = bool(bool(fitted) and loaded_coord_complete)
     
         if self.verbose:
             print(
@@ -1325,7 +1648,10 @@ class Clusters(AbstractImageMethod):
 
     def _fitAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
         
+        self.__dict__.pop("sigma", None)
         self.sigmaArray = [0,0,0]
+        self._fit_cluster_mode = None
+        fit_feature_names = tuple(x.columns)
         X = x.values
         x=self.scale.fit_transform(X)
         
@@ -1343,10 +1669,15 @@ class Clusters(AbstractImageMethod):
                     )        
             
             if (self.algorithm in self.ALGOTITHMS_OPTIMAL):
-                self.n_clusters,*_ = self.__optimalNClusters(x, self.algorithm, Ks, n_seeds=6)            
+                self._coord_in_search = True
+                try:
+                    self.n_clusters,*_ = self.__optimalNClusters(x, self.algorithm, Ks, n_seeds=6)
+                finally:
+                    self._coord_in_search = False
             else:
                 print(f"An admission clustering algorithm must be selected: {self.ALGOTITHMS_OPTIMAL}")
             
+        self.__dict__.pop("sigma", None)
         self.__initialValues()
         
         if (self.algorithm=="kmeans"):
@@ -1369,6 +1700,10 @@ class Clusters(AbstractImageMethod):
             self.__factor(x,self.n_clusters,self.random_seed)
         else:
             print(f"An admission clustering algorithm must be selected: {self.ALGORITHMS}")
+        if self.algorithm in self.ALGORITHMS:
+            self._coord_feature_names = fit_feature_names if self.algorithm == "kde" else None
+            self._coord_state_available = True
+            self._fit_cluster_mode = self._try_derive_cluster_mode_from_dict(self.__dict__)
 
     def _transformAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
         
@@ -1449,3 +1784,926 @@ class Clusters(AbstractImageMethod):
             n_samples = x[0].shape[0] if isinstance(x, list) else x.shape[0]
             y = np.zeros(n_samples)
         self.createImage(x, y, self.folder)
+
+    def _coord_score_semantics(self, alg: str) -> str:
+        if alg == "kmeans":
+            return (
+                "pre_scale_rbf_similarity_from_euclidean"
+                if self.RBFMethod
+                else "pre_scale_euclidean_distance"
+            )
+        if alg == "kmedoids":
+            metric_name = str(self.metric)
+            return (
+                f"pre_scale_rbf_similarity_from_{metric_name}"
+                if self.RBFMethod
+                else f"pre_scale_distance_{metric_name}"
+            )
+        if alg == "gaussianMix":
+            return "pre_scale_gmm_posterior_probability"
+        if alg == "aggloKNN":
+            return "pre_scale_knn_cluster_probability"
+        if alg == "factor":
+            return "pre_scale_latent_factor_score"
+        if alg == "kde":
+            return "pre_scale_marginal_feature_kde_density"
+        raise RuntimeError(f"Unsupported Clusters algorithm for entity coordinates: {alg!r}")
+
+    @staticmethod
+    def _validate_real_1d_bounds_vector(
+        raw_val: Any,
+        expected_len: int,
+        *,
+        label: str,
+    ) -> np.ndarray:
+        if raw_val is None or isinstance(raw_val, (bool, np.bool_, str, bytes, dict)):
+            raise RuntimeError(
+                f"{label} must be a 1D real numeric vector of length {expected_len} "
+                f"(got {type(raw_val).__name__})."
+            )
+        if isinstance(raw_val, np.ndarray):
+            if (
+                raw_val.ndim != 1
+                or raw_val.shape[0] != expected_len
+                or raw_val.dtype.kind not in ("i", "u", "f")
+            ):
+                raise RuntimeError(
+                    f"{label} must be a 1D real numeric ndarray of length {expected_len} "
+                    f"(got shape={raw_val.shape}, dtype={raw_val.dtype!r})."
+                )
+            out = np.array(raw_val, dtype=np.float64, copy=True)
+        elif isinstance(raw_val, (list, tuple)):
+            if len(raw_val) != expected_len:
+                raise RuntimeError(
+                    f"{label} length ({len(raw_val)}) does not match expected width ({expected_len})."
+                )
+            vals = []
+            for idx, elem in enumerate(raw_val):
+                if isinstance(elem, (bool, np.bool_)) or not isinstance(
+                    elem, (int, float, np.integer, np.floating)
+                ):
+                    raise RuntimeError(
+                        f"{label}[{idx}] must be a real numeric scalar "
+                        f"(got {type(elem).__name__})."
+                    )
+                try:
+                    fval = float(elem)
+                except OverflowError as exc:
+                    raise RuntimeError(
+                        f"{label}[{idx}] integer value is too large to represent as finite float64."
+                    ) from exc
+                vals.append(fval)
+            out = np.array(vals, dtype=np.float64, copy=True)
+        else:
+            raise RuntimeError(
+                f"{label} must be a 1D real numeric ndarray/list/tuple "
+                f"(got {type(raw_val).__name__})."
+            )
+        if not np.isfinite(out).all():
+            raise RuntimeError(f"{label} contains non-finite values.")
+        return out
+
+    @staticmethod
+    def _validate_strict_sigma_scalar(raw_sigma: Any, *, label: str) -> float:
+        if isinstance(raw_sigma, (bool, np.bool_)) or not isinstance(
+            raw_sigma, (int, float, np.integer, np.floating)
+        ):
+            raise RuntimeError(
+                f"{label} must be a finite real scalar >= 0 (got {type(raw_sigma).__name__})."
+            )
+        try:
+            sigma_f = float(raw_sigma)
+        except OverflowError as exc:
+            raise RuntimeError(
+                f"{label} integer value is too large to represent as finite float64."
+            ) from exc
+        if not math.isfinite(sigma_f) or sigma_f < 0.0:
+            raise RuntimeError(
+                f"{label} must be finite and >= 0 (got {raw_sigma!r})."
+            )
+        return sigma_f
+
+    def _validate_channel_model_and_scaler(
+        self,
+        *,
+        ch_idx: int,
+        alg: str,
+        model,
+        minmax,
+        use_orden: bool,
+        medoid_idx_arr=None,
+        strict_n_features_in: bool = False,
+    ):
+        from TINTOlib.utils.coordinates import (
+            coerce_exact_int_vector,
+            strict_int,
+            validate_permutation,
+        )
+
+        if minmax is None or not hasattr(minmax, "n_features_in_"):
+            raise RuntimeError(
+                f"Clusters channel {ch_idx} ({alg}) is missing a fitted score MinMaxScaler."
+            )
+        if strict_n_features_in:
+            k_scaler = strict_int(
+                minmax.n_features_in_,
+                f"Clusters channel {ch_idx} ({alg}) score scaler n_features_in_",
+                minimum=1,
+            )
+        else:
+            k_scaler = int(minmax.n_features_in_)
+            if k_scaler < 1:
+                raise RuntimeError(f"Clusters channel {ch_idx} ({alg}) has invalid score width {k_scaler}.")
+
+        entity_ids = None
+        if alg == "kmeans":
+            if model is None or not hasattr(model, "cluster_centers_"):
+                raise RuntimeError("Clusters kmeans model is missing cluster_centers_.")
+            k_model = int(np.asarray(model.cluster_centers_).shape[0])
+            entity_type = "centroid"
+            instance_relation = "synthetic_centroid"
+        elif alg == "kmedoids":
+            if model is None:
+                raise RuntimeError("Clusters kmedoids model is missing medoid prototypes.")
+            med_arr = np.asarray(model)
+            if med_arr.ndim != 2:
+                raise RuntimeError(f"Clusters kmedoids model must be 2D (got shape {med_arr.shape}).")
+            k_model = int(med_arr.shape[0])
+            entity_type = "medoid"
+            instance_relation = (
+                "medoid_train_prototype"
+                if medoid_idx_arr is not None
+                else "medoid_prototype_index_unavailable_legacy"
+            )
+        elif alg == "gaussianMix":
+            if model is None or not hasattr(model, "means_"):
+                raise RuntimeError("Clusters gaussianMix model is missing means_.")
+            k_model = int(np.asarray(model.means_).shape[0])
+            entity_type = "gmm_component"
+            instance_relation = "parametric_gmm_component"
+        elif alg == "aggloKNN":
+            if model is None or not hasattr(model, "classes_"):
+                raise RuntimeError("Clusters aggloKNN model is missing public classes_ attribute.")
+            classes = coerce_exact_int_vector(model.classes_, "Clusters.aggloKNN.classes_")
+            k_model = int(classes.shape[0])
+            entity_ids = classes.tolist()
+            entity_type = "agglomerative_knn_cluster"
+            instance_relation = "agglomerative_knn_cluster"
+        elif alg == "factor":
+            if model is None or not hasattr(model, "components_"):
+                raise RuntimeError("Clusters factor model is missing components_.")
+            k_model = int(np.asarray(model.components_).shape[0])
+            entity_type = "latent_factor"
+            instance_relation = "latent_factor"
+        elif alg == "kde":
+            kdes = getattr(self, "kdeDistributions", None)
+            if not isinstance(kdes, list) or len(kdes) == 0:
+                raise RuntimeError("Clusters kde model is missing kdeDistributions.")
+            k_model = len(kdes)
+            entity_type = "marginal_feature_kde"
+            instance_relation = "marginal_feature_density"
+        else:
+            raise RuntimeError(f"Unsupported Clusters algorithm: {alg!r}")
+
+        if k_model != k_scaler:
+            raise RuntimeError(
+                f"Clusters channel {ch_idx} ({alg}) model width ({k_model}) disagrees with "
+                f"score scaler width ({k_scaler})."
+            )
+
+        if use_orden:
+            orden = getattr(self, "ordenClusters", None)
+            perm = validate_permutation(orden, k_scaler, name="Clusters.ordenClusters")
+            slot_entity_ids = perm.tolist()
+            ordering_mode = "ordenClusters"
+        elif entity_ids is not None:
+            slot_entity_ids = entity_ids
+            ordering_mode = "natural_classes_"
+        else:
+            slot_entity_ids = list(range(k_scaler))
+            ordering_mode = "natural"
+
+        return k_scaler, entity_type, instance_relation, slot_entity_ids, ordering_mode
+
+    def _inspect_channel_bounds(
+        self,
+        *,
+        ch_idx: int,
+        ch_name: str,
+        alg: str,
+        minmax,
+        k_scaler: int,
+        slot_entity_ids: list,
+        ordering_mode: str,
+        is_mix: bool,
+        n_active_channels: int = 1,
+    ):
+        score_sem = self._coord_score_semantics(alg)
+        entity_ids_tuple = tuple(int(e) for e in slot_entity_ids)
+
+        fr = getattr(minmax, "feature_range", None)
+        if (
+            not isinstance(fr, (tuple, list))
+            or len(fr) != 2
+            or any(isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, float, np.integer, np.floating)) for v in fr)
+        ):
+            raise RuntimeError(
+                f"Clusters channel {ch_idx} ({alg}) score scaler feature_range must be (0, 255) "
+                f"(got {fr!r})."
+            )
+        try:
+            fr_lo = float(fr[0])
+            fr_hi = float(fr[1])
+        except OverflowError as exc:
+            raise RuntimeError(
+                f"Clusters channel {ch_idx} ({alg}) score scaler feature_range contains "
+                "integer value too large for float64."
+            ) from exc
+        if fr_lo != 0.0 or fr_hi != 255.0:
+            raise RuntimeError(
+                f"Clusters channel {ch_idx} ({alg}) score scaler feature_range must be (0, 255) "
+                f"(got {fr!r})."
+            )
+
+        has_dmin = hasattr(minmax, "data_min_")
+        has_dmax = hasattr(minmax, "data_max_")
+        if has_dmin != has_dmax:
+            raise RuntimeError(
+                f"Clusters channel {ch_idx} ({alg}) score scaler has incomplete data_min_/data_max_."
+            )
+        if has_dmin and has_dmax:
+            dmin = self._validate_real_1d_bounds_vector(
+                getattr(minmax, "data_min_"),
+                k_scaler,
+                label=f"Clusters channel {ch_idx} ({alg}) score scaler data_min_",
+            )
+            dmax = self._validate_real_1d_bounds_vector(
+                getattr(minmax, "data_max_"),
+                k_scaler,
+                label=f"Clusters channel {ch_idx} ({alg}) score scaler data_max_",
+            )
+            if np.any(dmin > dmax):
+                raise RuntimeError(
+                    f"Clusters channel {ch_idx} ({alg}) score scaler has inverted bounds (data_min_ > data_max_)."
+                )
+            scaler_bounds_present = True
+        else:
+            dmin = None
+            dmax = None
+            scaler_bounds_present = False
+
+        def _make_entry(status, reason, bounds_val):
+            return {
+                "channel_index": int(ch_idx),
+                "channel_name": ch_name,
+                "algorithm": alg,
+                "score_semantics": score_sem,
+                "ordering": ordering_mode,
+                "bounds_status": status,
+                "bounds_unavailable_reason": reason,
+                "entity_ids": entity_ids_tuple,
+                "bounds": bounds_val,
+            }
+
+        rbf_active = alg in ("kmeans", "kmedoids") and bool(getattr(self, "RBFMethod", False))
+        rbf_bw = None
+        if rbf_active:
+            if not is_mix:
+                if "sigma" not in self.__dict__:
+                    return _make_entry("unavailable", "legacy_rbf_sigma_unverified", None), None
+                raw_sigma = self.__dict__["sigma"]
+            else:
+                if "sigmaArray" not in self.__dict__:
+                    return _make_entry("unavailable", "legacy_rbf_sigma_unverified", None), None
+                raw_arr = self.__dict__["sigmaArray"]
+                if isinstance(raw_arr, np.ndarray):
+                    if (
+                        raw_arr.ndim != 1
+                        or raw_arr.dtype.kind not in ("i", "u", "f")
+                        or raw_arr.shape[0] < n_active_channels
+                    ):
+                        raise RuntimeError(
+                            f"Clusters mixMethod channel {ch_idx} ({alg}) has invalid 1D numeric sigmaArray "
+                            f"(shape={raw_arr.shape}, dtype={raw_arr.dtype!r}, active_channels={n_active_channels})."
+                        )
+                    raw_sigma = raw_arr[ch_idx]
+                elif isinstance(raw_arr, (list, tuple)):
+                    if len(raw_arr) < n_active_channels:
+                        raise RuntimeError(
+                            f"Clusters mixMethod channel {ch_idx} ({alg}) has truncated sigmaArray "
+                            f"(len={len(raw_arr)}, active_channels={n_active_channels})."
+                        )
+                    raw_sigma = raw_arr[ch_idx]
+                else:
+                    raise RuntimeError(
+                        f"Clusters mixMethod channel {ch_idx} ({alg}) has invalid sigmaArray "
+                        f"(got {type(raw_arr).__name__})."
+                    )
+
+            sigma_f = self._validate_strict_sigma_scalar(
+                raw_sigma, label=f"Clusters channel {ch_idx} ({alg}) RBF sigma"
+            )
+            rbf_bw = sigma_f
+            if sigma_f == 0.0:
+                return _make_entry("not_applicable", "prescribed_zero_width_rbf", None), 0.0
+
+        if not scaler_bounds_present:
+            return _make_entry("unavailable", "scaler_bounds_unavailable", None), rbf_bw
+
+        if ordering_mode == "ordenClusters":
+            pairs = tuple((float(dmin[int(e)]), float(dmax[int(e)])) for e in slot_entity_ids)
+        else:
+            pairs = tuple((float(dmin[s]), float(dmax[s])) for s in range(k_scaler))
+        return _make_entry("available", None, pairs), rbf_bw
+
+    @staticmethod
+    def _aggregate_clusters_bounds(channel_entries: list):
+        statuses = [entry["bounds_status"] for entry in channel_entries]
+        if all(s == "available" for s in statuses):
+            return (
+                {
+                    "domain": "pre_scale_entity_score",
+                    "target_scale": (0.0, 255.0),
+                    "channels": tuple(channel_entries),
+                },
+                "available",
+            )
+        if any(s == "available" for s in statuses):
+            return (
+                {
+                    "domain": "pre_scale_entity_score",
+                    "target_scale": (0.0, 255.0),
+                    "channels": tuple(channel_entries),
+                },
+                "partial",
+            )
+        if all(s == "not_applicable" for s in statuses):
+            return None, "not_applicable"
+        return None, "unavailable"
+
+    def _coord_inspect_active_channel(
+        self,
+        *,
+        ch_idx: int,
+        ch_name: str,
+        alg: str,
+        model,
+        minmax,
+        use_orden: bool,
+        medoid_idx_arr,
+        feature_names,
+        include_bounds: bool = False,
+        is_mix: bool = False,
+        n_active_channels: int = 1,
+    ):
+        from TINTOlib.utils.coordinates import (
+            validate_feature_names,
+            validate_medoid_indices,
+        )
+
+        (
+            k_scaler,
+            entity_type,
+            instance_relation,
+            slot_entity_ids,
+            ordering_mode,
+        ) = self._validate_channel_model_and_scaler(
+            ch_idx=ch_idx,
+            alg=alg,
+            model=model,
+            minmax=minmax,
+            use_orden=use_orden,
+            medoid_idx_arr=medoid_idx_arr,
+            strict_n_features_in=include_bounds,
+        )
+
+        validated_medoid_pos = None
+        if alg == "kmedoids" and medoid_idx_arr is not None:
+            scale_obj = self.__dict__.get("scale")
+            n_seen = getattr(scale_obj, "n_samples_seen_", None)
+            validated_medoid_pos = validate_medoid_indices(
+                medoid_idx_arr,
+                k_scaler,
+                n_samples_seen=n_seen,
+                name="Clusters._coord_medoid_indices",
+            )
+
+        kde_names = None
+        if alg == "kde" and feature_names is not None:
+            kde_names = validate_feature_names(
+                feature_names, owner="Clusters(kde)", expected_len=k_scaler
+            )
+
+        dim = int(np.ceil(np.sqrt(k_scaler)))
+        score_sem = self._coord_score_semantics(alg)
+        records = []
+        for slot in range(k_scaler):
+            r = slot // dim
+            c = slot % dim
+            ent_id = int(slot_entity_ids[slot])
+            if alg == "kmedoids" and validated_medoid_pos is not None:
+                train_pos = int(validated_medoid_pos[ent_id])
+            else:
+                train_pos = pd.NA
+            if alg == "kde":
+                f_idx = slot
+                f_name = kde_names[slot] if kde_names is not None else None
+            else:
+                f_idx = pd.NA
+                f_name = None
+            records.append(
+                {
+                    "channel": ch_idx,
+                    "channel_name": ch_name,
+                    "channel_algorithm": alg,
+                    "cell_status": "entity",
+                    "slot_index": slot,
+                    "row": r,
+                    "column": c,
+                    "row_start": r,
+                    "row_end": r + 1,
+                    "col_start": c,
+                    "col_end": c + 1,
+                    "entity_id": ent_id,
+                    "entity_type": entity_type,
+                    "score_semantics": score_sem,
+                    "instance_relation": instance_relation,
+                    "train_row_position": train_pos,
+                    "feature_index": f_idx,
+                    "feature": f_name,
+                }
+            )
+
+        ch_meta = {
+            "channel": ch_idx,
+            "channel_name": ch_name,
+            "status": "active",
+            "algorithm": alg,
+            "n_entities": k_scaler,
+            "n_padding_pixels": (dim * dim) - k_scaler,
+            "grid_dim": dim,
+            "ordering": ordering_mode,
+            "score_semantics": score_sem,
+        }
+        if include_bounds:
+            bounds_entry, rbf_bw = self._inspect_channel_bounds(
+                ch_idx=ch_idx,
+                ch_name=ch_name,
+                alg=alg,
+                minmax=minmax,
+                k_scaler=k_scaler,
+                slot_entity_ids=slot_entity_ids,
+                ordering_mode=ordering_mode,
+                is_mix=is_mix,
+                n_active_channels=n_active_channels,
+            )
+            mono_orden = tuple(int(e) for e in slot_entity_ids) if use_orden else None
+            return dim, k_scaler, records, ch_meta, bounds_entry, rbf_bw, mono_orden
+        return dim, k_scaler, records, ch_meta
+
+    def _build_entity_coordinates_payload(
+        self,
+        *,
+        include_padding: bool = False,
+        include_empty_channels: bool = False,
+        include_bounds: bool = False,
+    ):
+        from TINTOlib.utils.coordinates import (
+            build_clusters_entity_coordinates_df,
+            build_clusters_spatial_metadata,
+            is_flag_strict_true,
+            strict_bool,
+            strict_int,
+        )
+
+        strict_bool(include_padding, "include_padding")
+        strict_bool(include_empty_channels, "include_empty_channels")
+
+        raw_fitted = getattr(self, "_fitted", False)
+        if not (isinstance(raw_fitted, (bool, np.bool_)) and bool(raw_fitted)):
+            raise RuntimeError(constants.untrained_model_message)
+        if not is_flag_strict_true(self, "_coord_state_available", default_if_absent=True):
+            raise RuntimeError(
+                "Clusters spatial entity metadata is incomplete, invalidated, or unavailable "
+                "(e.g., incomplete/vetoed loaded state); refit the encoder before querying entity_coordinates_."
+            )
+        scale = self.__dict__.get("scale")
+        if scale is None or not hasattr(scale, "n_features_in_"):
+            raise RuntimeError(
+                "Clusters model lacks a fitted StandardScaler; cannot inspect entity_coordinates_."
+            )
+        if include_bounds:
+            strict_int(scale.n_features_in_, "Clusters.scale.n_features_in_", minimum=1)
+        alg = getattr(self, "algorithm", None)
+        if alg not in self.ALGORITHMS:
+            raise RuntimeError(f"Unsupported or invalid Clusters algorithm: {alg!r}")
+
+        npy_dtype = getattr(self, "npy_dtype", self.default_npy_dtype)
+        all_records = []
+        channel_metas = []
+        channel_bounds = []
+        channel_rbf_bws = []
+        mono_orden_out = None
+
+        if alg == "mixMethod":
+            ensam = getattr(self, "ensamMethod", None)
+            models = getattr(self, "modelList", None)
+            minmaxs = getattr(self, "minmaxList", None)
+            if (
+                not isinstance(ensam, (list, tuple))
+                or len(ensam) == 0
+                or len(ensam) > 3
+                or not isinstance(models, list)
+                or not isinstance(minmaxs, list)
+                or len(models) != len(ensam)
+                or len(minmaxs) != len(ensam)
+            ):
+                raise RuntimeError(
+                    "Clusters mixMethod state is inconsistent across ensamMethod/modelList/minmaxList."
+                )
+            rgb_names = ("R", "G", "B")
+            med_dict = getattr(self, "_coord_medoid_indices", None)
+            if med_dict is not None:
+                if not isinstance(med_dict, dict):
+                    raise RuntimeError(
+                        "Clusters mixMethod _coord_medoid_indices must be a channel-indexed dict or None."
+                    )
+                for mk in med_dict.keys():
+                    if (
+                        isinstance(mk, (bool, np.bool_))
+                        or not isinstance(mk, (int, np.integer))
+                        or int(mk) < 0
+                        or int(mk) >= len(ensam)
+                        or ensam[int(mk)] != "kmedoids"
+                    ):
+                        raise RuntimeError(
+                            f"Clusters mixMethod _coord_medoid_indices has invalid channel key {mk!r} "
+                            f"for ensamMethod={list(ensam)!r}."
+                        )
+            shared_dim = None
+            for ch_idx, sub_alg in enumerate(ensam):
+                if sub_alg not in self.ALGORITHMS_3CHANNELS:
+                    raise RuntimeError(f"Invalid mixMethod sub-algorithm at channel {ch_idx}: {sub_alg!r}")
+                ch_med = med_dict.get(ch_idx) if (isinstance(med_dict, dict) and sub_alg == "kmedoids") else None
+                inspected = self._coord_inspect_active_channel(
+                    ch_idx=ch_idx,
+                    ch_name=rgb_names[ch_idx],
+                    alg=sub_alg,
+                    model=models[ch_idx],
+                    minmax=minmaxs[ch_idx],
+                    use_orden=False,
+                    medoid_idx_arr=ch_med,
+                    feature_names=None,
+                    include_bounds=include_bounds,
+                    is_mix=True,
+                    n_active_channels=len(ensam),
+                )
+                if include_bounds:
+                    dim_c, k_c, ch_recs, ch_meta, b_entry, rbf_bw, _ = inspected
+                    channel_bounds.append(b_entry)
+                    channel_rbf_bws.append(rbf_bw)
+                else:
+                    dim_c, k_c, ch_recs, ch_meta = inspected
+                if shared_dim is None:
+                    shared_dim = dim_c
+                elif dim_c != shared_dim:
+                    raise RuntimeError(
+                        f"Clusters mixMethod channel {ch_idx} ({sub_alg}) grid_dim ({dim_c}) "
+                        f"differs from channel 0 grid_dim ({shared_dim}); incompatible RGB stack."
+                    )
+                all_records.extend(ch_recs)
+                if include_padding:
+                    for slot in range(k_c, dim_c * dim_c):
+                        r = slot // dim_c
+                        c = slot % dim_c
+                        all_records.append(
+                            {
+                                "channel": ch_idx,
+                                "channel_name": rgb_names[ch_idx],
+                                "channel_algorithm": sub_alg,
+                                "cell_status": "padding",
+                                "slot_index": slot,
+                                "row": r,
+                                "column": c,
+                                "row_start": r,
+                                "row_end": r + 1,
+                                "col_start": c,
+                                "col_end": c + 1,
+                                "entity_id": pd.NA,
+                                "entity_type": None,
+                                "score_semantics": None,
+                                "instance_relation": None,
+                                "train_row_position": pd.NA,
+                                "feature_index": pd.NA,
+                                "feature": None,
+                            }
+                        )
+                channel_metas.append(ch_meta)
+
+            for empty_ch in range(len(ensam), 3):
+                channel_metas.append(
+                    {
+                        "channel": empty_ch,
+                        "channel_name": rgb_names[empty_ch],
+                        "status": "empty_channel",
+                        "algorithm": None,
+                        "n_entities": 0,
+                        "n_padding_pixels": shared_dim * shared_dim,
+                        "grid_dim": shared_dim,
+                        "ordering": "none",
+                        "score_semantics": None,
+                    }
+                )
+                if include_empty_channels:
+                    for slot in range(shared_dim * shared_dim):
+                        r = slot // shared_dim
+                        c = slot % shared_dim
+                        all_records.append(
+                            {
+                                "channel": empty_ch,
+                                "channel_name": rgb_names[empty_ch],
+                                "channel_algorithm": None,
+                                "cell_status": "empty_channel",
+                                "slot_index": slot,
+                                "row": r,
+                                "column": c,
+                                "row_start": r,
+                                "row_end": r + 1,
+                                "col_start": c,
+                                "col_end": c + 1,
+                                "entity_id": pd.NA,
+                                "entity_type": None,
+                                "score_semantics": None,
+                                "instance_relation": None,
+                                "train_row_position": pd.NA,
+                                "feature_index": pd.NA,
+                                "feature": None,
+                            }
+                        )
+
+            logical_shape = (shared_dim, shared_dim, 3)
+            layout = "HWC"
+        else:
+            use_orden = alg in ("kmeans", "kmedoids")
+            raw_med = getattr(self, "_coord_medoid_indices", None)
+            if alg == "kmedoids" and isinstance(raw_med, dict):
+                raise RuntimeError("Mono Clusters kmedoids cannot have dict _coord_medoid_indices.")
+            med_arr = raw_med if alg == "kmedoids" else None
+            feat_names = getattr(self, "_coord_feature_names", None) if alg == "kde" else None
+            inspected = self._coord_inspect_active_channel(
+                ch_idx=0,
+                ch_name="L",
+                alg=alg,
+                model=getattr(self, "model", None),
+                minmax=getattr(self, "minmax", None),
+                use_orden=use_orden,
+                medoid_idx_arr=med_arr,
+                feature_names=feat_names,
+                include_bounds=include_bounds,
+                is_mix=False,
+            )
+            if include_bounds:
+                dim, k_c, ch_recs, ch_meta, b_entry, rbf_bw, mono_orden_out = inspected
+                channel_bounds.append(b_entry)
+                channel_rbf_bws.append(rbf_bw)
+            else:
+                dim, k_c, ch_recs, ch_meta = inspected
+            all_records.extend(ch_recs)
+            if include_padding:
+                for slot in range(k_c, dim * dim):
+                    r = slot // dim
+                    c = slot % dim
+                    all_records.append(
+                        {
+                            "channel": 0,
+                            "channel_name": "L",
+                            "channel_algorithm": alg,
+                            "cell_status": "padding",
+                            "slot_index": slot,
+                            "row": r,
+                            "column": c,
+                            "row_start": r,
+                            "row_end": r + 1,
+                            "col_start": c,
+                            "col_end": c + 1,
+                            "entity_id": pd.NA,
+                            "entity_type": None,
+                            "score_semantics": None,
+                            "instance_relation": None,
+                            "train_row_position": pd.NA,
+                            "feature_index": pd.NA,
+                            "feature": None,
+                        }
+                    )
+            channel_metas.append(ch_meta)
+            logical_shape = (dim, dim)
+            layout = "HW"
+
+        df = build_clusters_entity_coordinates_df(all_records)
+        meta = build_clusters_spatial_metadata(
+            algorithm=alg,
+            logical_shape=logical_shape,
+            layout=layout,
+            npy_dtype=npy_dtype,
+            channels=channel_metas,
+        )
+        if include_bounds:
+            return df, meta, channel_bounds, channel_rbf_bws, mono_orden_out
+        return df, meta
+
+    @property
+    def intensity_bounds_(self) -> Optional[Dict[str, Any]]:
+        """Read-only per-active-channel TRAIN pre-scale score bounds, or None when absent/prescribed."""
+        from TINTOlib.utils.coordinates import strict_int
+
+        self._require_public_fitted()
+        has_flag = hasattr(self, "_coord_state_available")
+        flag_val = getattr(self, "_coord_state_available", True)
+        if has_flag and type(flag_val) is not bool:
+            raise RuntimeError(
+                f"Invalid Clusters._coord_state_available flag (expected bool, got {type(flag_val).__name__})."
+            )
+        mode_status, mode_tuple = self._validate_fitted_cluster_mode_consistency()
+        if (has_flag and flag_val is False) or mode_status != "accredited":
+            return None
+
+        scale = self.__dict__.get("scale")
+        if scale is None or not hasattr(scale, "n_features_in_"):
+            raise RuntimeError(
+                "Clusters model lacks a fitted StandardScaler; cannot inspect intensity_bounds_."
+            )
+        strict_int(scale.n_features_in_, "Clusters.scale.n_features_in_", minimum=1)
+
+        alg = mode_tuple[0]
+        channel_bounds = []
+        if alg == "mixMethod":
+            ensam = getattr(self, "ensamMethod", None)
+            models = getattr(self, "modelList", None)
+            minmaxs = getattr(self, "minmaxList", None)
+            if (
+                not isinstance(ensam, (list, tuple))
+                or len(ensam) == 0
+                or len(ensam) > 3
+                or not isinstance(models, list)
+                or not isinstance(minmaxs, list)
+                or len(models) != len(ensam)
+                or len(minmaxs) != len(ensam)
+            ):
+                raise RuntimeError(
+                    "Clusters mixMethod state is inconsistent across ensamMethod/modelList/minmaxList."
+                )
+            rgb_names = ("R", "G", "B")
+            shared_dim = None
+            for ch_idx, sub_alg in enumerate(ensam):
+                if sub_alg not in self.ALGORITHMS_3CHANNELS:
+                    raise RuntimeError(f"Invalid mixMethod sub-algorithm at channel {ch_idx}: {sub_alg!r}")
+                k_c, _, _, slot_entity_ids, ordering_mode = self._validate_channel_model_and_scaler(
+                    ch_idx=ch_idx,
+                    alg=sub_alg,
+                    model=models[ch_idx],
+                    minmax=minmaxs[ch_idx],
+                    use_orden=False,
+                    strict_n_features_in=True,
+                )
+                dim_c = int(np.ceil(np.sqrt(k_c)))
+                if shared_dim is None:
+                    shared_dim = dim_c
+                elif dim_c != shared_dim:
+                    raise RuntimeError(
+                        f"Clusters mixMethod channel {ch_idx} ({sub_alg}) grid_dim ({dim_c}) "
+                        f"differs from channel 0 grid_dim ({shared_dim}); incompatible RGB stack."
+                    )
+                b_entry, _ = self._inspect_channel_bounds(
+                    ch_idx=ch_idx,
+                    ch_name=rgb_names[ch_idx],
+                    alg=sub_alg,
+                    minmax=minmaxs[ch_idx],
+                    k_scaler=k_c,
+                    slot_entity_ids=slot_entity_ids,
+                    ordering_mode=ordering_mode,
+                    is_mix=True,
+                    n_active_channels=len(ensam),
+                )
+                channel_bounds.append(b_entry)
+        else:
+            use_orden = alg in ("kmeans", "kmedoids")
+            k_c, _, _, slot_entity_ids, ordering_mode = self._validate_channel_model_and_scaler(
+                ch_idx=0,
+                alg=alg,
+                model=getattr(self, "model", None),
+                minmax=getattr(self, "minmax", None),
+                use_orden=use_orden,
+                strict_n_features_in=True,
+            )
+            b_entry, _ = self._inspect_channel_bounds(
+                ch_idx=0,
+                ch_name="L",
+                alg=alg,
+                minmax=getattr(self, "minmax", None),
+                k_scaler=k_c,
+                slot_entity_ids=slot_entity_ids,
+                ordering_mode=ordering_mode,
+                is_mix=False,
+                n_active_channels=1,
+            )
+            channel_bounds.append(b_entry)
+
+        bounds_payload, _ = self._aggregate_clusters_bounds(channel_bounds)
+        return bounds_payload
+
+    @property
+    def fitted_state_(self) -> Dict[str, Any]:
+        """Read-only defensive snapshot of Clusters entity grid, bounds, and compact mode metadata."""
+        from TINTOlib.utils.coordinates import copy_label
+
+        self._require_public_fitted()
+        transformer_type = self._resolve_fitted_transformer_type()
+        has_flag = hasattr(self, "_coord_state_available")
+        flag_val = getattr(self, "_coord_state_available", True)
+        if has_flag and type(flag_val) is not bool:
+            raise RuntimeError(
+                f"Invalid Clusters._coord_state_available flag (expected bool, got {type(flag_val).__name__})."
+            )
+        mode_status, mode_tuple = self._validate_fitted_cluster_mode_consistency()
+        if (has_flag and flag_val is False) or mode_status != "accredited":
+            alg_val = mode_tuple[0] if mode_tuple is not None else None
+            return {
+                "method": "Clusters",
+                "transformer_type": transformer_type,
+                "feature_names": None,
+                "entity_coordinates": None,
+                "spatial_metadata": None,
+                "grid_shape": None,
+                "layout_status": "unavailable",
+                "layout_unavailable_reason": "coord_state_unavailable",
+                "intensity_bounds": None,
+                "intensity_bounds_status": "unavailable",
+                "algorithm": alg_val,
+                "n_entities_by_channel": None,
+                "cluster_order": None,
+                "rbf_bandwidths": None,
+            }
+
+        df, meta, ch_bounds, ch_rbf_bws, mono_orden = self._build_entity_coordinates_payload(
+            include_padding=False,
+            include_empty_channels=False,
+            include_bounds=True,
+        )
+        bounds_payload, bounds_status = self._aggregate_clusters_bounds(ch_bounds)
+        alg = mode_tuple[0]
+        n_entities_by_channel = tuple(
+            int(ch["n_entities"]) for ch in meta["channels"] if ch["status"] == "active"
+        )
+        grid_shape = tuple(int(v) for v in meta["logical_shape"])
+        if alg == "kde" and getattr(self, "_coord_feature_names", None) is not None:
+            feature_names = tuple(copy_label(v) for v in df["feature"])
+        else:
+            feature_names = None
+        rbf_bandwidths = tuple(ch_rbf_bws) if mode_tuple[2] is True else None
+        return {
+            "method": "Clusters",
+            "transformer_type": transformer_type,
+            "feature_names": feature_names,
+            "entity_coordinates": df,
+            "spatial_metadata": meta,
+            "grid_shape": grid_shape,
+            "layout_status": "available",
+            "layout_unavailable_reason": None,
+            "intensity_bounds": bounds_payload,
+            "intensity_bounds_status": bounds_status,
+            "algorithm": alg,
+            "n_entities_by_channel": n_entities_by_channel,
+            "cluster_order": mono_orden,
+            "rbf_bandwidths": rbf_bandwidths,
+        }
+
+    def get_entity_coordinates(
+        self,
+        *,
+        include_padding: bool = False,
+        include_empty_channels: bool = False,
+    ) -> pd.DataFrame:
+        """Return defensive DataFrame of learned entity coordinates (optional padding/empty expansion)."""
+        df, _ = self._build_entity_coordinates_payload(
+            include_padding=include_padding,
+            include_empty_channels=include_empty_channels,
+        )
+        return df
+
+    @property
+    def entity_coordinates_(self) -> pd.DataFrame:
+        """Read-only defensive DataFrame of active learned entity coordinates per channel."""
+        df, _ = self._build_entity_coordinates_payload(
+            include_padding=False,
+            include_empty_channels=False,
+        )
+        return df
+
+    @property
+    def spatial_metadata_(self) -> dict:
+        """Read-only defensive dict describing Clusters grid shape, channels, padding, and semantics."""
+        _, meta = self._build_entity_coordinates_payload(
+            include_padding=False,
+            include_empty_channels=False,
+        )
+        return meta
