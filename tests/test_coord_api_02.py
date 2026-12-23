@@ -4,16 +4,21 @@ import builtins
 from contextlib import ExitStack
 import hashlib
 import inspect
+import itertools
 import json
+import math
 from pathlib import Path
 import pickle
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import matplotlib
+import matplotlib.colors
 import numpy as np
 import pandas as pd
 from pandas.testing import assert_frame_equal
+from PIL import Image
 
 from TINTOlib.barGraph import BarGraph
 from TINTOlib.bie import BIE
@@ -54,6 +59,13 @@ NEW_VIEWS = (
 LABELS = (17, "sal", ("grupo", 2))
 POINTS = ((0, 1), (0, 1), (2, 2))
 SEED = 23
+# Authenticated own synthetic states written by the BASE runs that produced the parity references.
+BASE_STATE_SHA256 = {
+    "both": "a101e74ea237a4452d638e85c4169a8dda33e9b728318b8129e94c1ea5ad0201",
+    "png": "721d868ba12b1fe2b3cd9b07489517f3ba64b65c9976e81e60eef9883663239f",
+    "npy": "ead6a84d8dd4954c83c31b13aa52237a531e896ceedb36ae00acab8e0406ceae",
+}
+LAYOUT_STATE_KEYS = ("_features_positions", "_features_mapping")
 
 
 def synthetic(n=12, f=5):
@@ -92,6 +104,53 @@ def _digest(payload):
     return hashlib.sha256(payload).hexdigest()
 
 
+def _semantically_equal(left, right):
+    """Type-preserving equality of two persisted state values."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, np.ndarray):
+        if left.dtype != right.dtype or left.shape != right.shape:
+            return False
+        if left.dtype.hasobject:
+            return _semantically_equal(left.tolist(), right.tolist())
+        return left.tobytes() == right.tobytes()
+    if isinstance(left, pd.DataFrame):
+        try:
+            assert_frame_equal(left, right, check_exact=True)
+        except AssertionError:
+            return False
+        return True
+    if type(left) is dict:
+        return list(left) == list(right) and all(_semantically_equal(left[k], right[k]) for k in left)
+    if type(left) in (list, tuple):
+        return len(left) == len(right) and all(map(_semantically_equal, left, right))
+    if left is None or type(left) in (bool, int, str):
+        return left == right
+    return pickle.dumps(left, protocol=4) == pickle.dumps(right, protocol=4)
+
+
+def _relevance_optima(anchors, weights, dim):
+    """All minimum-cost layouts (Minkowski p=3) keeping one maximal feature on every occupied pixel."""
+    occupied = sorted(set(anchors))
+    groups = [[i for i, anchor in enumerate(anchors) if anchor == pixel] for pixel in occupied]
+    keepers = [[i for i in group if weights[i] == max(weights[j] for j in group)] for group in groups]
+    free = [(r, c) for r in range(dim) for c in range(dim) if (r, c) not in occupied]
+    candidates = []
+    for kept in itertools.product(*keepers):
+        losers = [i for i in range(len(anchors)) if i not in kept]
+        for cells in itertools.permutations(free, len(losers)):
+            layout = list(anchors)
+            for index, cell in zip(losers, cells):
+                layout[index] = cell
+            cost = sum(
+                w * (abs(a[0] - p[0]) ** 3 + abs(a[1] - p[1]) ** 3) ** (1.0 / 3.0)
+                for a, p, w in zip(anchors, layout, weights)
+            )
+            candidates.append((cost, tuple(layout)))
+    best = min(cost for cost, _ in candidates)
+    return {layout for cost, layout in candidates if math.isclose(cost, best, rel_tol=1e-12, abs_tol=1e-12)}
+
+
 class Operations:
     """Capture actual public invocations, including failing calls."""
 
@@ -119,6 +178,8 @@ class CoordApi02Cases(unittest.TestCase):
         self.baseline = baseline
         self.ops = Operations()
         self.observations = {}
+        self.historical_states = {}
+        self.final_coordinates = {}
 
     def model(self, cls, **kw):
         kw.setdefault("problem", "unsupervised")
@@ -686,7 +747,85 @@ class CoordApi02Cases(unittest.TestCase):
     def _parity(self, case):
         reference = json.loads(self.ops.call("fixture_reads", self.baseline.read_bytes))
         self.parity = run_parity(case, self.work, self, candidate=True)
-        self.assertEqual(self.parity, reference)
+        if self.parity == reference:
+            self.observations["parity_route"] = {name: "exact" for name in reference}
+            return
+        self.assertEqual(sorted(self.parity), sorted(reference))
+        routes = self.observations["parity_route"] = {}
+        for fmt in sorted(reference):
+            observed, expected = self.parity[fmt], reference[fmt]
+            self.assertEqual(sorted(observed), sorted(expected), fmt)
+            differing = sorted(key for key in expected if observed[key] != expected[key])
+            if not differing:
+                routes[fmt] = "exact"
+                continue
+            base_state = self._base_state(fmt)
+            self.observations.setdefault("historical_state_sha256", {})[fmt] = {
+                "base": expected["historical_state"], "candidate": observed["historical_state"],
+            }
+            state = self.historical_states[fmt]
+            self.assertEqual(list(state), list(base_state), fmt)
+            changed = [key for key in state if not _semantically_equal(state[key], base_state[key])]
+            if differing == ["historical_state"]:
+                # Same outputs, different serialization: every historical field must still be equal.
+                self.assertEqual(changed, [], fmt)
+                routes[fmt] = "serialization_only"
+                continue
+            # Only DeepInsight relocation may land on another optimum of the same problem.
+            self.assertEqual(case, "023", f"{fmt}: {differing}")
+            self.assertLessEqual(set(changed), set(LAYOUT_STATE_KEYS), fmt)
+            self._assert_tie_between_optima(fmt, expected, observed, base_state)
+            routes[fmt] = "tie_between_optima"
+
+    def _base_state(self, fmt):
+        raw = self.ops.call("fixture_reads", self.baseline.with_name(f"{fmt}.pkl").read_bytes)
+        self.assertEqual(_digest(raw), BASE_STATE_SHA256[fmt])  # authenticate before unpickling
+        return pickle.loads(raw)
+
+    def _assert_tie_between_optima(self, fmt, expected, observed, base_state):
+        train, holdout = synthetic()
+        state = self.historical_states[fmt]
+        self.assertEqual(observed["spatial_metadata"], expected["spatial_metadata"])
+        self.assertEqual(sorted(observed["files"]), sorted(expected["files"]))
+        for name in ("image_exports.csv", "unsupervised.csv"):
+            self.assertEqual(observed["files"][name], expected["files"][name], name)
+
+        anchor = self.model(DeepInsight, format=fmt, group_method="avg", png_clip=(0, 1))
+        self.ops.call("fit", anchor.fit, train)
+        anchors = [(int(r), int(c)) for r, c in anchor._features_positions]
+        weights = [float(w) for w in np.asarray(base_state["_features_relevance"]).ravel()]
+        layouts = {}
+        for label, source in (("base", base_state), ("candidate", state)):
+            layout = tuple((int(r), int(c)) for r, c in source["_features_positions"])
+            mapping = source["_features_mapping"]
+            self.assertEqual(mapping["feature"].tolist(), list(train.columns), label)
+            self.assertEqual(tuple(zip(mapping["row"].tolist(), mapping["column"].tolist())), layout, label)
+            layouts[label] = layout
+        optima = _relevance_optima(anchors, weights, 3)
+        self.assertGreater(len(optima), 1, "the optimum is unique, so exact parity was required")
+        self.assertIn(layouts["base"], optima)
+        self.assertIn(layouts["candidate"], optima)
+
+        layout = layouts["candidate"]
+        table = self.final_coordinates[fmt]
+        self.assertEqual(tuple(zip(table["row"].tolist(), table["column"].tolist())), layout)
+        folder = self.work / fmt
+        positions = pd.read_csv(folder / "features_positions.csv")
+        self.assertEqual(tuple(zip(positions["row"].tolist(), positions["column"].tolist())), layout)
+        manifest = pd.read_csv(folder / "image_exports.csv")
+        self.assertEqual(len(manifest), len(holdout))
+        zoom = state["zoom"]
+        for sample, npy_name, png_name in zip(holdout.to_numpy(), manifest["npy"], manifest["png"]):
+            raster = np.zeros((3, 3), dtype=np.float64)
+            for index, (row, column) in enumerate(layout):
+                raster[row, column] = sample[index]
+            raster = np.repeat(np.repeat(raster, zoom, axis=0), zoom, axis=1)
+            array = np.load(folder / npy_name, allow_pickle=False)
+            np.testing.assert_allclose(array, raster, rtol=0.0, atol=1e-12)
+            colour = matplotlib.colormaps[state["cmap"]](matplotlib.colors.Normalize(vmin=0.0, vmax=1.0)(array),
+                                                        bytes=True)
+            with Image.open(folder / png_name) as image:
+                np.testing.assert_array_equal(np.asarray(image), colour)
 
 
 def run_parity(case, work, tests, *, candidate):
@@ -732,6 +871,14 @@ def run_parity(case, work, tests, *, candidate):
         marker = historical.pop("_coord02_relevance_provenance", None) if candidate else None
         if case == "023" and candidate and marker != (1, "lsa", "avg"):
             raise AssertionError("unexpected marker in saved candidate")
+        if candidate:
+            # FITTED-STATE added one fit-time provenance field; without a transformer it must be None.
+            # It is the only further key excluded from the historical projection.
+            tests.assertIsNone(historical["transformer"])
+            tests.assertIn("_fit_transformer_type", historical)
+            tests.assertIsNone(historical.pop("_fit_transformer_type"))
+            tests.historical_states[fmt] = historical
+            tests.final_coordinates[fmt] = after
         files = {}
         queried = False
         for path in sorted(folder.rglob("*")):

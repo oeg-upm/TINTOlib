@@ -6,6 +6,10 @@ from scipy.spatial.distance import cdist
 from scipy.optimize import linear_sum_assignment
 import pandas as pd
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils._greedy_assignment import (
+    _PARAM_CENTROIDS, _PARAM_RELEVANCE, _greedy_minimize,
+)
+from TINTOlib.utils.relocate import _validate_canonical_feature_order
 from TINTOlib.utils.relocate_metric import normalize_relocate_metric, relocation_cost_matrix
 
 class AssignerFactory():
@@ -186,6 +190,10 @@ class OptimizeAssigner(Assigner):
     def _get_features_positions(self,features_data,empty_pixels,row_idxs,pixels_idxs):
         raise NotImplementedError("Subclasses must implement get_features_positions.")
 
+    def _bind_greedy_seed(self, seed, *, allow_legacy_seed=False):
+        # The assigners created during fit are ephemeral and are not serialized.
+        self.__greedy_seed = seed, allow_legacy_seed
+
     def __optimize(self, cost_table):
         """
         Get a cost table for optimize using lsa or greedy algorithm
@@ -198,15 +206,11 @@ class OptimizeAssigner(Assigner):
         if self.__algorithm == 'lsa':
             return linear_sum_assignment(cost_table)
         elif self.__algorithm == 'greedy':
-            try:
-                from asymmetric_greedy_search import AsymmetricGreedySearch
-            except ImportError as exc:
-                raise ImportError(
-                    "The greedy assignment algorithm requires optional dependencies. "
-                    "Install them with: pip install 'TINTOlib[greedy]'"
-                ) from exc
-            ags = AsymmetricGreedySearch(backend='numba')
-            return ags.optimize(cost_table, minimize=True, shuffle=True)
+            seed, allow_legacy_seed = getattr(self, "_OptimizeAssigner__greedy_seed", (1, False))
+            role = _PARAM_RELEVANCE if isinstance(self, RelevanceAssigner) else _PARAM_CENTROIDS
+            return _greedy_minimize(
+                cost_table, random_seed=seed, role=role, allow_legacy_seed=allow_legacy_seed
+            )
 
 
 
@@ -297,6 +301,26 @@ class RelevanceAssigner(OptimizeAssigner):
         """
         super().__init__(name,False,algorithm)
         self.__metric = normalize_relocate_metric(metric, context="RelevanceAssigner.metric")
+        self.__feature_order = None
+
+    def _bind_feature_order(self, order):
+        """Bind an ephemeral canonical feature order (bijection on ``0..F-1``) for one fit."""
+        if order is None:
+            self.__feature_order = None
+            return
+        if isinstance(order, (bool, np.bool_, str, bytes)):
+            raise ValueError("RelevanceAssigner._feature_order must be a 1D integer permutation.")
+        try:
+            arr = np.asarray(order)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("RelevanceAssigner._feature_order must be a 1D integer permutation.") from exc
+        if arr.ndim != 1:
+            raise ValueError(
+                f"RelevanceAssigner._feature_order must be a 1D integer permutation (got ndim={arr.ndim})."
+            )
+        self.__feature_order = _validate_canonical_feature_order(
+            arr, int(arr.shape[0]), context="RelevanceAssigner._feature_order"
+        )
 
     def assign(self,features_data,dim):
         """
@@ -334,6 +358,11 @@ class RelevanceAssigner(OptimizeAssigner):
         if n_features > n_pixels:
             raise ValueError(
                 f"CAPACITY_EXCEEDED: F={n_features} features exceed P={n_pixels} pixels (dim={dim})."
+            )
+        bound_order = getattr(self, "_RelevanceAssigner__feature_order", None)
+        if bound_order is not None:
+            _validate_canonical_feature_order(
+                bound_order, n_features, context="RelevanceAssigner._feature_order"
             )
 
     def __are_pixels(self,positions,dim):
@@ -376,21 +405,58 @@ class RelevanceAssigner(OptimizeAssigner):
         """
         Compute the features that need to be relocated using the features original positions and the relevance of each feature. If a pixel is shared by several features,
          the mapping is maintained with the most relevant feature and the others must be relocated.
+        When an ephemeral canonical feature order is bound (active encoder path), exact relevance
+        ties keep the feature with smallest canonical rank and displaced rows are emitted in
+        canonical rank order while preserving original feature indices. Direct unbound calls
+        retain the legacy input-index ordering.
         Args:
             features_data: Array with features original positions
 
         Returns:
         Array with the index of features that need to be relocated and its relevance
         """
-        df_rev = pd.DataFrame(features_data, columns=['row', 'col', 'rev'])
-        df_rev['count'] = df_rev.groupby(['row', 'col'], as_index=False).transform('count')
-        df_rev = df_rev[df_rev['count'] > 1]
-        maxidxs = df_rev.groupby(['row', 'col'])['rev'].idxmax()
-        df_rev.drop(maxidxs, inplace=True)
-        df_rev.drop(columns=['count'], inplace=True)
-        df_rev['index'] = df_rev.index
-        features_overlapping = df_rev.to_numpy()
-        return features_overlapping
+        bound_order = getattr(self, "_RelevanceAssigner__feature_order", None)
+        if bound_order is None:
+            df_rev = pd.DataFrame(features_data, columns=['row', 'col', 'rev'])
+            df_rev['count'] = df_rev.groupby(['row', 'col'], as_index=False).transform('count')
+            df_rev = df_rev[df_rev['count'] > 1]
+            maxidxs = df_rev.groupby(['row', 'col'])['rev'].idxmax()
+            df_rev.drop(maxidxs, inplace=True)
+            df_rev.drop(columns=['count'], inplace=True)
+            df_rev['index'] = df_rev.index
+            features_overlapping = df_rev.to_numpy()
+            return features_overlapping
+
+        order = _validate_canonical_feature_order(
+            bound_order, features_data.shape[0], context="RelevanceAssigner._feature_order"
+        )
+        ordered_indices = order.tolist()
+        groups = {}
+        for orig_idx in ordered_indices:
+            pixel = (int(features_data[orig_idx, 0]), int(features_data[orig_idx, 1]))
+            groups.setdefault(pixel, []).append(orig_idx)
+
+        keepers = set()
+        for members in groups.values():
+            if len(members) > 1:
+                best_idx = members[0]
+                best_rev = features_data[best_idx, 2]
+                for idx in members[1:]:
+                    rev = features_data[idx, 2]
+                    if rev > best_rev:
+                        best_idx = idx
+                        best_rev = rev
+                keepers.add(best_idx)
+
+        losers = [
+            orig_idx
+            for orig_idx in ordered_indices
+            if len(groups[(int(features_data[orig_idx, 0]), int(features_data[orig_idx, 1]))]) > 1
+            and orig_idx not in keepers
+        ]
+        loser_idx = np.asarray(losers, dtype=np.int64)
+        loser_rows = features_data[loser_idx]
+        return np.column_stack((loser_rows, loser_idx))
 
     def _get_empty_pixels(self, features_data,dim):
         """

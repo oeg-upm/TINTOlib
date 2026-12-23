@@ -117,6 +117,25 @@ PATCHED = [
     ),
 ]
 
+# Exact current 1.4.2 signatures after ``self``: (positional-or-keyword names, keyword-only names).
+# The orders in PATCHED remain the historical contract; ``format``, ``clip_bars`` and ``png_clip``
+# were added afterwards. Both lists are closed: an extra, missing, moved or re-kinded parameter fails.
+CURRENT_SIGNATURES = {
+    "IGTD": (["problem", "transformer", "verbose", "scale", "fea_dist_method", "image_dist_method",
+              "error", "max_step", "val_step", "switch_t", "min_gain", "zoom", "format", "cmap",
+              "random_seed"], ["png_clip"]),
+    "BIE": (["problem", "transformer", "verbose", "precision", "zoom", "correlated"], ["format"]),
+    "BarGraph": (["problem", "transformer", "verbose", "pixel_width", "gap", "zoom"],
+                 ["format", "clip_bars"]),
+    "DistanceMatrix": (["problem", "transformer", "verbose", "zoom"], ["format"]),
+    "Combination": (["problem", "transformer", "verbose", "zoom"], ["format", "clip_bars"]),
+    "SuperTML": (["problem", "transformer", "verbose", "pixels", "feature_importance", "font_size",
+                  "random_seed"], ["format"]),
+    "FeatureWrap": (["problem", "transformer", "verbose", "size", "bins", "zoom"], ["format"]),
+    "REFINED": (["problem", "transformer", "verbose", "hcIterations", "n_processors", "zoom",
+                 "format", "cmap", "random_seed"], ["png_clip"]),
+}
+
 
 def make_features(seed, n_samples, n_features, low, high):
     rng = np.random.default_rng(seed)
@@ -202,9 +221,17 @@ class DefaultTransformerIsolationTests(unittest.TestCase):
     def test_parameter_order_is_preserved(self):
         for name, cls, _module, order, _defaults in PATCHED:
             with self.subTest(model=name):
-                names = list(inspect.signature(cls.__init__).parameters)
-                self.assertEqual(names[0], "self")
-                self.assertEqual(names[1:], order)
+                params = list(inspect.signature(cls.__init__).parameters.values())
+                self.assertEqual(params[0].name, "self")
+                expected_positional, expected_keyword_only = CURRENT_SIGNATURES[name]
+                positional = [p.name for p in params[1:] if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD]
+                keyword_only = [p.name for p in params[1:] if p.kind is inspect.Parameter.KEYWORD_ONLY]
+                self.assertEqual(positional, expected_positional)
+                self.assertEqual(keyword_only, expected_keyword_only)
+                # no *args, **kwargs or positional-only parameter, and keyword-only ones come last
+                self.assertEqual([p.name for p in params[1:]], positional + keyword_only)
+                # the historical v1.3.3 order is preserved as the leading part of the signature
+                self.assertEqual((positional + keyword_only)[: len(order)], order)
 
     def test_other_parameter_defaults_are_preserved(self):
         for name, cls, _module, _order, defaults in PATCHED:

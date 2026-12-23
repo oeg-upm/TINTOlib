@@ -10,7 +10,7 @@ from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
 
 # Typing imports
-from typing import Literal, Optional, Tuple, Union
+from typing import Any, Dict, Literal, Optional, Tuple, Union
 
 from sklearn.preprocessing import MinMaxScaler
 
@@ -18,6 +18,7 @@ from sklearn.preprocessing import MinMaxScaler
 from TINTOlib.mappingMethod import MappingMethod
 import TINTOlib.utils.constants as constants
 from TINTOlib.utils.relocate import (
+    _canonical_feature_order,
     normalize_tinto_relocate,
     solve_tinto_e2_relocation,
     validate_tinto_active_pipeline_fields,
@@ -684,6 +685,7 @@ class TINTO(MappingMethod):
 
         if relocate_mode is not None:
             validate_unique_feature_labels(x.columns, context="TINTO")
+            feature_order = _canonical_feature_order(x)
             (
                 coords,
                 m_matrix,
@@ -696,6 +698,7 @@ class TINTO(MappingMethod):
                 random_seed=self.random_seed,
                 solver=relocate_mode,
                 metric=relocate_metric,
+                _feature_order=feature_order,
             )
             self.obtain_coord = pca_coords
             self.initial_coordinates = shifted_coords
@@ -1086,6 +1089,34 @@ class TINTO(MappingMethod):
             "blur_parameters": params,
             "blur_support_semantics": "legacy_full_sequential_batch_dependent",
         }
+
+    def _clear_absent_loaded_layout_state(self, raw_variables: dict) -> None:
+        super()._clear_absent_loaded_layout_state(raw_variables)
+        for key in (
+            "pos_pixel_caract",
+            "m",
+            "obtain_coord",
+            "initial_coordinates",
+            "vertices",
+        ):
+            if key not in raw_variables:
+                setattr(self, key, None)
+
+    @property
+    def fitted_state_(self) -> Dict[str, Any]:
+        """Read-only defensive snapshot of fitted TINTO layout and relocation mode."""
+        self._require_public_fitted()
+        raw_mode = getattr(self, "_relocate_fit_mode", None)
+        if raw_mode is not None and (
+            type(raw_mode) is not str or raw_mode not in ("lsa", "greedy")
+        ):
+            raise RuntimeError(
+                "Invalid TINTO._relocate_fit_mode: expected None, 'lsa', or 'greedy' "
+                f"(got {raw_mode!r})."
+            )
+        snap = super().fitted_state_
+        snap["relocate_fit_mode"] = raw_mode
+        return snap
 
     def _get_collision_rule(self) -> str:
         blur_meta = self._get_blur_metadata()

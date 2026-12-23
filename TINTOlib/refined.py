@@ -211,6 +211,12 @@ class REFINED(MappingMethod):
         self.__saveImages(self.gene_names_MDS, self.coords_MDS, self.map_in_int_MDS, X, Y, nn)
         self._features_mapping_to_csv()
 
+    def _clear_absent_loaded_layout_state(self, raw_variables: dict) -> None:
+        super()._clear_absent_loaded_layout_state(raw_variables)
+        for key in ("coords_MDS", "map_in_int_MDS", "gene_names_MDS"):
+            if key not in raw_variables:
+                setattr(self, key, None)
+
     def _coord_loaded_state_complete(self, variables) -> bool:
         return (
             "coords_MDS" in variables

@@ -17,9 +17,15 @@ Design guarantees (TINTO-RELOCATE-01 / R2):
   ``FutureWarning``. Normalization, ``fit``, ``transform`` and
   ``loadHyperparameters`` emit no migration warning.
 - Native TINTO relocation reproduces the authenticated E2 global quadratic
-  Euclidean LSAP operator (``TintoPcaRelocator``) verbatim on preprocessed TRAIN
-  features with strict capacity, finiteness, and injectivity validation.
-- Greedy solver dispatch (``asymmetric_greedy_search`` / ``numba``) is strictly
+  Euclidean LSAP geometry and displacement cost (``TintoPcaRelocator``) on
+  preprocessed TRAIN features with strict capacity, finiteness, and injectivity
+  validation. Active encoder fits pass an ephemeral canonical feature order
+  derived from post-transformer TRAIN column content (with typed label identity
+  as secondary key) so assignment tie-breaking does not depend on input column
+  storage order; direct utility calls without ``_feature_order`` retain the
+  historical input-row ordering. No cost rounding or epsilon perturbation is
+  introduced.
+- Greedy solver dispatch (TINTOlib with optional ``numba``) is strictly
   lazy on fit only, with zero silent fallback to LSA and zero dependency during
   ``loadHyperparameters`` or ``transform``.
 - ``solve_tinto_e2_relocation(..., metric=...)`` optionally replaces ONLY the
@@ -29,15 +35,18 @@ Design guarantees (TINTO-RELOCATE-01 / R2):
 
 from __future__ import annotations
 
+import hashlib
 import math
 from typing import Any, Optional, Tuple
 
 import numpy as np
+import pandas as pd
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
 from sklearn.decomposition import PCA
 
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils._greedy_assignment import _TINTO_E2, _greedy_minimize
 from TINTOlib.utils.relocate_metric import normalize_relocate_metric, relocation_cost_matrix
 
 
@@ -57,6 +66,187 @@ ALLOWED_RELOCATE_SOLVERS: Tuple[str, ...] = (
     constants.greedy_assigner,
 )
 _ALLOWED_TINTO_BLUR_OPTIONS: Tuple[str, ...] = ("mean", "maximum")
+_CANONICAL_COL_PREFIX = b"TINTOlib.relocate.col/v1\0"
+_CANONICAL_HASH_CHUNK_ROWS = 65_536
+
+
+def _validate_canonical_feature_order(
+    order: Any,
+    n_features: int,
+    *,
+    context: str = "relocate",
+) -> np.ndarray:
+    """Validate a canonical feature order as a bijection on ``0..n_features-1``."""
+    if isinstance(order, (bool, np.bool_, str, bytes)):
+        raise ValueError(
+            f"{context}: canonical feature order must be a 1D integer permutation of 0..{n_features - 1}."
+        )
+    if isinstance(order, (list, tuple)):
+        # ``np.asarray`` would silently promote booleans mixed with integers.
+        if any(isinstance(item, (bool, np.bool_)) or getattr(item, "dtype", None) == np.bool_ for item in order):
+            raise ValueError(f"{context}: canonical feature order must not contain booleans.")
+        # An empty list or tuple has no integer dtype but is the only order of zero features.
+        if n_features == 0 and len(order) == 0:
+            return np.empty(0, dtype=np.int64)
+    try:
+        arr = np.asarray(order)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{context}: canonical feature order must be a 1D integer permutation of 0..{n_features - 1}."
+        ) from exc
+    if arr.ndim != 1 or arr.shape[0] != n_features or arr.dtype.kind not in ("i", "u"):
+        raise ValueError(
+            f"{context}: canonical feature order must be a 1D genuine integer permutation of length "
+            f"{n_features} (got shape={arr.shape}, dtype={arr.dtype!r})."
+        )
+    if arr.dtype.kind == "u" and arr.dtype.itemsize >= 8 and np.any(arr >= np.uint64(n_features)):
+        raise ValueError(
+            f"{context}: canonical feature order contains index >= {n_features}."
+        )
+    perm = np.array(arr, dtype=np.int64, order="C", copy=True)
+    if n_features > 0 and (
+        np.any(perm < 0) or np.any(perm >= n_features) or np.unique(perm).size != n_features
+    ):
+        raise ValueError(
+            f"{context}: canonical feature order is not a bijection on 0..{n_features - 1}."
+        )
+    return perm
+
+
+def _canonical_column_content_digest(column: Any) -> Optional[bytes]:
+    """Return an exact SHA-256 content digest for one 1D TRAIN column, or ``None`` if unsupported.
+
+    Supported domain: 1D NumPy arrays (and NA-free pandas nullable masked numeric/bool
+    Series) with ``bool`` (1 B), signed/unsigned integers (1/2/4/8 B), or IEEE binary
+    floats (2/4/8 B). Values are hashed in fixed little-endian byte order with an
+    explicit type/dimension/length header, normalizing ``-0.0`` to ``+0.0`` and NaN
+    payloads to canonical NaN in bounded chunks (``O(N)`` time, bounded transient
+    memory). Object buffers, complex numbers, extended-precision floats with platform
+    padding, and unsupported extension arrays return ``None`` without calling ``hash()``,
+    ``repr()``, or lossy float conversion.
+    """
+    arr: Any
+    if isinstance(column, pd.Series):
+        dtype = column.dtype
+        if isinstance(dtype, np.dtype):
+            arr = column.to_numpy(copy=False)
+        else:
+            numpy_dtype = getattr(dtype, "numpy_dtype", None)
+            if (
+                isinstance(numpy_dtype, np.dtype)
+                and numpy_dtype.kind in ("b", "i", "u", "f")
+                and not bool(column.isna().any())
+            ):
+                arr = column.to_numpy(dtype=numpy_dtype, copy=False)
+            else:
+                return None
+    elif isinstance(column, np.ndarray):
+        arr = column
+    else:
+        return None
+
+    if not isinstance(arr, np.ndarray) or arr.ndim != 1:
+        return None
+
+    dt = arr.dtype
+    if dt.kind == "b" and dt.itemsize == 1:
+        canon_dtype = np.dtype("|b1")
+    elif dt.kind in ("i", "u") and dt.itemsize in (1, 2, 4, 8):
+        endian = "|" if dt.itemsize == 1 else "<"
+        canon_dtype = np.dtype(f"{endian}{dt.kind}{dt.itemsize}")
+    elif dt.kind == "f" and dt.itemsize in (2, 4, 8):
+        canon_dtype = np.dtype(f"<f{dt.itemsize}")
+    else:
+        return None
+
+    n_rows = int(arr.shape[0])
+    hasher = hashlib.sha256()
+    hasher.update(_CANONICAL_COL_PREFIX)
+    hasher.update(canon_dtype.str.encode("ascii"))
+    hasher.update(f"\0ndim=1\0len={n_rows}\0".encode("ascii"))
+
+    for start in range(0, n_rows, _CANONICAL_HASH_CHUNK_ROWS):
+        chunk = arr[start : start + _CANONICAL_HASH_CHUNK_ROWS]
+        if dt.kind == "f":
+            buf = np.array(chunk, dtype=canon_dtype, order="C", copy=True)
+            buf[buf == 0] = 0.0
+            nan_mask = np.isnan(buf)
+            if nan_mask.any():
+                buf[nan_mask] = np.nan
+            hasher.update(buf.tobytes())
+        elif dt.kind == "b":
+            buf = np.where(chunk, np.uint8(1), np.uint8(0))
+            hasher.update(np.ascontiguousarray(buf, dtype=np.uint8).tobytes())
+        else:
+            buf = np.ascontiguousarray(chunk, dtype=canon_dtype)
+            hasher.update(buf.tobytes())
+    return hasher.digest()
+
+
+def _canonical_label_key(label: Any) -> Optional[tuple]:
+    """Return a type-safe total-order key for a feature label, or ``None`` if unsupported."""
+    from TINTOlib.utils._coord_queries import _label_key
+
+    try:
+        return _label_key(label)
+    except (TypeError, RecursionError):
+        return None
+
+
+def _canonical_feature_order(X: Any, labels: Any = None) -> np.ndarray:
+    """Compute an ephemeral canonical permutation of feature indices ``0..F-1`` from TRAIN data.
+
+    Primary key: exact SHA-256 content digest of each post-transformer TRAIN column
+    (see :func:`_canonical_column_content_digest`). Secondary key: typed label identity
+    via :func:`TINTOlib.utils._coord_queries._label_key` when supported. Unsupported
+    content or label falls back deterministically to the available key without rejecting
+    historically valid inputs; truly indistinguishable columns (identical content and
+    equal or unsupported labels) preserve their relative input order via Timsort.
+
+    Returns an ``int64`` 1D array ``order`` where ``order[rank] == original_feature_idx``.
+    Runs in ``O(N * F + F log F)`` time with bounded transient chunk memory; nothing is
+    stored on the encoder.
+    """
+    if isinstance(X, pd.DataFrame):
+        n_features = int(X.shape[1])
+        col_labels = list(X.columns) if labels is None else list(labels)
+        if len(col_labels) != n_features:
+            raise ValueError(
+                f"Canonical feature order label count ({len(col_labels)}) does not match "
+                f"feature count ({n_features})."
+            )
+        columns = [X.iloc[:, j] for j in range(n_features)]
+    else:
+        arr = np.asarray(X)
+        if arr.ndim != 2:
+            raise ValueError(
+                f"Canonical feature order requires a 2D feature matrix (got ndim={arr.ndim})."
+            )
+        n_features = int(arr.shape[1])
+        if labels is None:
+            col_labels = None
+        else:
+            col_labels = list(labels)
+            if len(col_labels) != n_features:
+                raise ValueError(
+                    f"Canonical feature order label count ({len(col_labels)}) does not match "
+                    f"feature count ({n_features})."
+                )
+        columns = [arr[:, j] for j in range(n_features)]
+
+    if n_features == 0:
+        return np.empty(0, dtype=np.int64)
+
+    keys = []
+    for j in range(n_features):
+        digest = _canonical_column_content_digest(columns[j])
+        content_part = (0, digest) if digest is not None else (1, b"")
+        label_key = None if col_labels is None else _canonical_label_key(col_labels[j])
+        label_part = (0, label_key) if label_key is not None else (1, ())
+        keys.append((content_part, label_part))
+
+    order = sorted(range(n_features), key=keys.__getitem__)
+    return np.asarray(order, dtype=np.int64)
 
 
 def _strict_int_scalar(value: Any, name: str, *, minimum: int = 1) -> int:
@@ -596,20 +786,14 @@ def _validate_solver_assignment(
 def _dispatch_tinto_assignment_solver(
     cost_matrix: np.ndarray,
     solver: str,
+    *,
+    random_seed=1,
 ) -> Tuple[Any, Any]:
     """Dispatch TINTO E2 global assignment to LSA or lazy optional greedy backend (zero fallback)."""
     if solver == constants.linear_sum_assigner:
         return linear_sum_assignment(cost_matrix)
     if solver == constants.greedy_assigner:
-        try:
-            from asymmetric_greedy_search import AsymmetricGreedySearch
-        except ImportError as exc:
-            raise ImportError(
-                "The greedy assignment algorithm requires optional dependencies. "
-                "Install them with: pip install 'TINTOlib[greedy]'"
-            ) from exc
-        ags = AsymmetricGreedySearch(backend="numba")
-        return ags.optimize(cost_matrix, minimize=True, shuffle=True)
+        return _greedy_minimize(cost_matrix, random_seed=random_seed, role=_TINTO_E2)
     raise ValueError(f"Unsupported relocation solver: {solver!r}")
 
 
@@ -620,31 +804,50 @@ def solve_tinto_e2_relocation(
     random_seed: int,
     solver: str,
     metric: Any = None,
+    _feature_order: Any = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Execute the faithful TINTO-PCA E2 global quadratic relocation operator.
+    """Execute the TINTO-PCA E2 global relocation operator with faithful geometry/cost and optional canonical assignment ordering.
 
-    Reproduces ``tinto_pca_relocator_referencia_E2_20261017.py`` (SHA-256
-    ``f88d8b9ffb33151812aee4a972fbf6c5da54695e5af4d7d91a7366baf7ea0e28``):
+    Geometry and displacement cost reproduce
+    ``tinto_pca_relocator_referencia_E2_20261017.py`` (SHA-256
+    ``f88d8b9ffb33151812aee4a972fbf6c5da54695e5af4d7d91a7366baf7ea0e28``) without
+    rounding or epsilon perturbation:
     1. Validate 2D finite float64 preprocessed ``X_train``, ``pixels >= 2``,
-       ``min(N, F) >= 2``, and ``F <= pixels * pixels`` BEFORE cost allocation.
-    2. Compute ``Z = PCA(n_components=2, random_state=random_seed).fit(X.T).transform(X.T)``.
+       ``min(N, F) >= 2``, ``F <= pixels * pixels``, ``metric``, and (when
+       supplied) internal ``_feature_order`` BEFORE PCA or cost allocation.
+    2. Compute ``Z = PCA(n_components=2, random_state=random_seed).fit(X.T).transform(X.T)``
+       on the original feature order (never reordered before PCA).
     3. Center ``Z``, compute enclosing square ``maxi = math.ceil(float(radius.max()))``
        (rejecting ``maxi <= 0`` with ``ValueError("PCA_DEGENERATE: ...")``),
        shift to quadrant vertices, and compute continuous grid coords ``q`` in
-       ``[0, pixels - 1]``.
+       ``[0, pixels - 1]``. ``Z``, ``shifted``, and ``vertices`` remain in the
+       original feature order.
     4. Materialize row-major grid ``[(r, c) for r in range(p) for c in range(p)]``
-       and the displacement cost. With ``metric=None`` it is the historical
-       squared Euclidean ``cdist(q, grid, metric="sqeuclidean")``; with an
-       explicit ``metric`` (``"manhattan"``, ``"euclidean"``, ``"sqeuclidean"``,
-       ``"chebyshev"`` or ``("minkowski", p)``) it is
+       and the exact unperturbed displacement cost. With ``metric=None`` it is
+       the historical squared Euclidean ``cdist(q_rows, grid, metric="sqeuclidean")``;
+       with an explicit ``metric`` (``"manhattan"``, ``"euclidean"``,
+       ``"sqeuclidean"``, ``"chebyshev"`` or ``("minkowski", p)``) it is
        :func:`TINTOlib.utils.relocate_metric.relocation_cost_matrix` on the same
-       ``q`` and ``grid`` (unweighted; the explicit ``"sqeuclidean"`` is the same
-       ``cdist`` call). Only this cost changes: the PCA embedding, ``q``, the
-       grid, the global ``F x P`` problem and the solver are the same.
+       ``q_rows`` and ``grid`` (unweighted). When internal ``_feature_order`` is
+       provided (active ``TINTO._fitAlg``), ``q_rows = q[_feature_order]`` so the
+       assignment solver sees rows in canonical feature order without duplicating
+       the ``F x P`` cost matrix; when omitted (direct utility calls),
+       ``q_rows = q`` preserves historical input-row tie-breaking.
     5. Solve global injective assignment via ``solver`` (``"lsa"`` or lazy
-       optional ``"greedy"`` without fallback), validate integer indices and
-       postconditions (``U == F``), and return compact layout arrays without
-       retaining the ``O(F * P)`` cost matrix or raw training data.
+       optional ``"greedy"`` without fallback), validate integer indices in the
+       solver domain, remap ``row_idx`` through ``_feature_order`` back to
+       original feature indices before building ``coords`` and ``m_matrix``, and
+       verify postconditions (``U == F``) without retaining the ``O(F * P)`` cost
+       matrix or raw training data.
+
+    Tie-breaking and solver scope:
+    - For ``solver="lsa"``, canonical row ordering preserves the global minimum
+      objective of the exact same unperturbed problem; when multiple optimal
+      assignments tie on cost, the chosen layout can differ from historical
+      input-order tie-breaking.
+    - For ``solver="greedy"``, canonical row ordering can change the heuristic
+      search trajectory and final cost even without ties; no global optimality
+      or universal parity across versions/backends/embeddings is claimed.
 
     Returns:
         ``(coords, m_matrix, shifted_coords, vertices, pca_coords)`` where
@@ -670,6 +873,11 @@ def solve_tinto_e2_relocation(
         )
     # After every pre-existing input check and before any PCA or cost allocation.
     metric_mode = normalize_relocate_metric(metric, context="TINTO.relocate_metric")
+    feature_order: Optional[np.ndarray] = None
+    if _feature_order is not None:
+        feature_order = _validate_canonical_feature_order(
+            _feature_order, n_features, context="TINTO._feature_order"
+        )
 
     X_trans = X.T
     Z = PCA(n_components=2, random_state=random_seed).fit(X_trans).transform(X_trans)
@@ -701,18 +909,25 @@ def solve_tinto_e2_relocation(
         raise ValueError("Invalid continuous grid coordinates")
 
     grid = np.array([(r, c) for r in range(p) for c in range(p)], dtype=np.float64)
+    q_rows = q if feature_order is None else q[feature_order]
     if metric_mode is None:
-        cost = cdist(q, grid, metric="sqeuclidean")
+        cost = cdist(q_rows, grid, metric="sqeuclidean")
     else:
-        cost = relocation_cost_matrix(q, grid, metric_mode)
+        cost = relocation_cost_matrix(q_rows, grid, metric_mode)
     if cost.shape != (n_features, n_pixels) or not np.isfinite(cost).all():
         raise ValueError("Relocation cost matrix is non-finite or has invalid shape")
 
-    raw_row_idx, raw_col_idx = _dispatch_tinto_assignment_solver(cost, solver_mode)
+    if solver_mode == constants.greedy_assigner:
+        raw_row_idx, raw_col_idx = _dispatch_tinto_assignment_solver(
+            cost, solver_mode, random_seed=random_seed
+        )
+    else:
+        raw_row_idx, raw_col_idx = _dispatch_tinto_assignment_solver(cost, solver_mode)
     row_idx, col_idx = _validate_solver_assignment(raw_row_idx, raw_col_idx, n_features, n_pixels)
+    orig_row_idx = row_idx if feature_order is None else feature_order[row_idx]
 
     coords = np.empty((n_features, 2), dtype=np.int64)
-    coords[row_idx] = grid[col_idx].astype(np.int64)
+    coords[orig_row_idx] = grid[col_idx].astype(np.int64)
     if (
         coords.shape != (n_features, 2)
         or np.any(coords < 0)

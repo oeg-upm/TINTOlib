@@ -1,8 +1,8 @@
-# Numerical Image Export and PNG/NPY Conversion (TINTOlib 1.4.2 Candidate)
+# Numerical Image Export and PNG/NPY Conversion (TINTOlib 1.4.2)
 
-> **Candidate status notice:** This documentation draft corresponds to local candidate `NPY-ALL-01` (target TINTOlib 1.4.2) prepared for static audit prior to runtime validation and release. The currently published PyPI/GitHub release remains `1.4.1` (7 native NPY/dual encoders).
+> This page describes TINTOlib `1.4.2`. The public Read the Docs site follows the released version.
 
-This document describes the numerical export, dual PNG/NPY generation, bidirectional conversion, and explicit scaling/loading utilities across all twelve built-in encoders in the `TINTOlib` 1.4.2 candidate (`NPY-ALL-01`).
+This document describes the numerical export, dual PNG/NPY generation, bidirectional conversion, and explicit scaling/loading utilities across all twelve built-in encoders in `TINTOlib` 1.4.2.
 
 > **Scope note:** This API handles raster serialization, pixel/numeric format conversion, and explicit scaling. It does **not** alter encoder algorithms (mapping, relocation, blur, clustering, RBF, outliers, internal scalers, variable ordering, fonts, Random Forest, or geometry), does **not** implement rectangular geometry (`IMG-RECT-01`), and does **not** implement tabular feature inversion (`IMG2TAB-01`).
 
@@ -13,7 +13,7 @@ This document describes the numerical export, dual PNG/NPY generation, bidirecti
 | Encoder | Inheritance | Native `png` | Native `npy` (dtype / shape) | Native `both` | `features_positions.csv` | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
 | `TINTO` | `MappingMethod` | Legacy matplotlib `binary` | `float64`, `HW` | Yes (`png/` + `npy/`) | Yes | Single zoom, single rasterization |
-| `IGTD` | `MappingMethod` | Legacy matplotlib `gray` | `float64`, `HW` | Yes (`png/` + `npy/`) | Yes | Preserves cohort extrema & polarity |
+| `IGTD` | `MappingMethod` | Matplotlib `gray` (default `png_clip="auto"` `(0.0, 255.0)`; explicit `None` autoscales PNG visually only) | `float64`, `HW` (unclipped) | Yes (`png/` + `npy/`) | Yes | Single inductive TRAIN `(lo, hi)` intensity scaling; preserves inverted polarity & white `255` unoccupied padding (no batch re-estimation) |
 | `REFINED` | `MappingMethod` | Legacy matplotlib `viridis` | `float64`, `HW` | Yes (`png/` + `npy/`) | Yes | `fit` requires MPI; transform-only testable without MPI |
 | `DeepInsight` | `ParamImageMethod` | Legacy matplotlib `gray` | `float64`, `HW` | Yes (`png/` + `npy/`) | Yes | Preserves assigner/relocate/grouping |
 | `Fotomics` | `ParamImageMethod` | Legacy matplotlib `gray` | `float64`, `HW` | Yes (`png/` + `npy/`) | Yes | Preserves `LogScaler` and outlier logic |
@@ -29,9 +29,9 @@ This document describes the numerical export, dual PNG/NPY generation, bidirecti
 
 ## 2. Separated Dual Export (`format="both"`)
 
-Historical single-format `format="png"` and `format="npy"` outputs keep their exact legacy paths and CSV schemas.
+Legacy single-output encoders retain their paths and CSV schemas. The five new native NPY modes use their documented path and writer contracts.
 
-When `format="both"` is passed to any of the twelve supported built-in encoders, `fit_transform` or `transform` performs a single `fit` and a single rasterization per sample, writing separated `png/` and `npy/` directory trees inside a **new or empty** output folder:
+When `format="both"` is passed to any of the twelve supported built-in encoders, `fit_transform` fits once before export; `transform` reuses the fitted encoder. BOTH performs one rasterization per sample, writing separated `png/` and `npy/` directory trees inside a **new or empty** output folder:
 
 ```text
 output/
@@ -57,9 +57,9 @@ Safety guarantees in `format="both"` (and standalone NPY guard for the 5 extende
 - Confines generated sample and CSV/manifest paths under the canonical output root before writing.
 - Stages and publishes each `(png, npy)` pair atomically via `_atomic_group` (`overwrite=False`), always using `np.save(..., allow_pickle=False)` via file handles.
 - Validates exact 1-to-1 sample count, unique paths, and stem/subfolder correspondence before publishing CSVs.
-- Rolls back files created during a failed dual-export run without following symlinks or deleting foreign files, surfacing any rollback error instead of hiding it.
+- Rolls back files created during a failed run and surfaces errors. Empty intermediate parent directories may remain. Non-destructive publication requires hard-link support and atomic writer output uses mode 0600.
 - Note: these checks cover ordinary single-process errors on local filesystems and do not promise power-loss transactions, global multi-file atomicity, or protection against concurrent external filesystem races.
-- Standalone `format="png"` keeps historical behavior unchanged. For the 5 extended encoders in standalone `format="npy"`, ancestor/confinement checks run before `fit`/`mkdir` while preserving standalone `overwrite=True` semantics for re-exporting regular files.
+- Standalone `format="png"` keeps historical behavior unchanged across encoders except `IGTD`, where omitting `png_clip` now defaults to fixed `(0.0, 255.0)` PNG scaling (`png_clip="auto"`) to match upstream `zhuyitan/IGTD` `[0, 255]` display semantics (pass `png_clip=None` explicitly for per-image visual PNG autoscaling only; it does not restore batch intensity scaling). For the 5 extended encoders in standalone `format="npy"`, ancestor/confinement checks run before `fit`/`mkdir` while preserving standalone `overwrite=True` semantics for re-exporting regular files.
 
 ### Five extended encoders (`BarGraph`, `DistanceMatrix`, `Combination`, `FeatureWrap`, `SuperTML`)
 
@@ -166,3 +166,7 @@ batch = load_images(["codec.png", "codec.npy"], output_layout="CHW", channels=3,
 - Disk safety:
   - Rejects pickled/object/structured/complex NPY files (`allow_pickle=False`), invalid NPY payload lengths, palette (`P`), `LA`, 16-bit, sub-byte, `tRNS`, and animated PNGs.
   - Enforces per-file size (`256 MiB`) and element count (`16,777,216`) bounds prior to allocation.
+
+### Scope
+
+PNG clipping is opt-in (`png_clip=None` default) for `TINTO`, `REFINED`, `DeepInsight`, and `Fotomics`, whereas `IGTD` defaults to `png_clip="auto"` (`(0.0, 255.0)`) for `format="png"` and `format="both"` (and `None` for `format="npy"`; explicit `png_clip=None` selects per-image visual PNG autoscaling only and never re-enables batch intensity scaling). Native NPY values remain unclipped across all `MappingMethod` encoders (on `IGTD`, shifted inference samples scaled with frozen TRAIN bounds can lie outside `[0, 255]`, and legacy IGTD pickles without saved bounds require refitting before `transform`; reproduce historical batch-scaled IGTD experiments using historical PyPI releases). `BarGraph` and `Combination` retain legacy negative slicing by default; `clip_bars` is opt-in. `FeatureWrap` `transform` retains its historical internal preprocessor refits, not another public encoder fit. `SuperTML-VF` requires a target, global NumPy shuffle control for reproducible comparisons, and the same effective Arial face. Its forest seeds do not eliminate platform-dependent differences. See the changelog for relocation, security, IGTD post-fit inspection (`intensity_bounds_`, `fitted_state_`), and fitted-state boundaries.

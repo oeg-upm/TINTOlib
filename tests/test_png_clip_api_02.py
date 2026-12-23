@@ -40,6 +40,7 @@ from matplotlib.colors import Normalize
 from PIL import Image
 from sklearn.preprocessing import MinMaxScaler, StandardScaler
 
+import TINTOlib.igtd as igtd_module
 import TINTOlib.utils.constants as constants
 from TINTOlib.abstractImageMethod import AbstractImageMethod
 from TINTOlib.barGraph import BarGraph
@@ -394,12 +395,22 @@ class PNGClipAPI02Test(unittest.TestCase):
             else:
                 expected_keyword_only = ["png_clip"]
             self.assertEqual(keyword_only, expected_keyword_only, cls.__name__)
-            self.assertIsNone(parameters["png_clip"].default, cls.__name__)
+            if cls is IGTD:
+                self.assertIs(parameters["png_clip"].default, igtd_module._DEFAULT_PNG_CLIP, cls.__name__)
+                self.assertIs(type(parameters["png_clip"].default), object, cls.__name__)
+            else:
+                self.assertIsNone(parameters["png_clip"].default, cls.__name__)
             self.assertNotIn("png_range", parameters, cls.__name__)
             self.assertFalse([p for p in parameters.values() if p.kind == p.VAR_KEYWORD], cls.__name__)
         for cls in CONCRETE:
             model = _new(cls)
-            self.assertIsNone(model.png_clip, cls.__name__)
+            if cls is IGTD:
+                self.assertEqual(model.png_clip, "auto", cls.__name__)
+                self.assertIsNot(model.png_clip, igtd_module._DEFAULT_PNG_CLIP, cls.__name__)
+                self.assertIsNone(_new(cls, format="npy").png_clip, cls.__name__)
+                self.assertIsNone(_new(cls, png_clip=None).png_clip, cls.__name__)
+            else:
+                self.assertIsNone(model.png_clip, cls.__name__)
             self.assertNotIn("png_range", model.__dict__, cls.__name__)
             self.assertEqual(_new(cls, png_clip="auto").png_clip, "auto", cls.__name__)
             bounds = _new(cls, png_clip=(0, 1)).png_clip
@@ -469,7 +480,13 @@ class PNGClipAPI02Test(unittest.TestCase):
                         self.assertEqual(model.png_clip, "auto")
             explicit = _new(cls, transformer=StandardScaler(), png_clip=(-1, 4))
             self.assertEqual(explicit._resolve_png_bounds(), (-1.0, 4.0))
-            self.assertIsNone(_new(cls)._resolve_png_bounds())
+            if cls is IGTD:
+                self.assertEqual(_new(cls)._resolve_png_bounds(), (0.0, 255.0))
+                self.assertEqual(_new(cls, format="both")._resolve_png_bounds(), (0.0, 255.0))
+                self.assertIsNone(_new(cls, format="npy")._resolve_png_bounds())
+                self.assertIsNone(_new(cls, png_clip=None)._resolve_png_bounds())
+            else:
+                self.assertIsNone(_new(cls)._resolve_png_bounds())
         self._close_case("PNG02-C03")
 
     def test_png02_c04_changed_attributes_fail_before_effects(self):
@@ -584,13 +601,16 @@ class PNGClipAPI02Test(unittest.TestCase):
 
         fitted = make()
         fitted.fit(_frame(TRAIN_ROWS))
-        rasters = self._method_matrix(
+        inside, high, low = self._method_matrix(
             "c07", fitted, make, _frame(PROBE_ROWS),
             ((None, None), ("auto", (0.0, 255.0)), ((64.0, 192.0), (64.0, 192.0))),
         )
-        stacked = np.stack(rasters)
-        self.assertEqual(float(stacked.min()), 0.0)
-        self.assertEqual(float(stacked.max()), 255.0)
+        # Inductive TRAIN scaling (Phase I): inside stays within (0, 255), while probe
+        # extremes outside TRAIN bounds produce unclipped NPY values < 0 and > 255.
+        self.assertGreater(float(inside.min()), 0.0)
+        self.assertLess(float(inside.max()), 255.0)
+        self.assertLess(float(high.min()), 0.0)
+        self.assertGreater(float(low.max()), 255.0)
         self._close_case("PNG02-C07")
 
     def test_png02_c08_refined_transform_only_state(self):

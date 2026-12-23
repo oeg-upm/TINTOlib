@@ -1,5 +1,5 @@
 from abc import abstractmethod
-from typing import Literal, Optional, Tuple, Union
+from typing import Any, Dict, Literal, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 from TINTOlib.utils.assigner import AssignerFactory
@@ -10,6 +10,7 @@ from TINTOlib.utils.relocate_metric import (
 )
 from TINTOlib.utils.relocate import (
     _DEFAULT_ALGORITHM_OPT,
+    _canonical_feature_order,
     normalize_param_relocate_and_opt,
 )
 from TINTOlib.mappingMethod import MappingMethod
@@ -218,6 +219,11 @@ class ParamImageMethod(MappingMethod):
 
         assigner = AssignerFactory.get_assigner(self._assignment_method,
                                                 algorithm=self._algorithm_opt)
+        if (
+            effective_opt == constants.greedy_assigner
+            and self._assignment_method == constants.pixel_centroids_assigner
+        ):
+            self._bind_native_greedy_seed(assigner)
         self._features_positions = assigner.assign(self._features_coord, self._image_dim)
         if (self._relocate is not None):
             if (self._duplicated(self._features_positions)):
@@ -226,7 +232,20 @@ class ParamImageMethod(MappingMethod):
                     algorithm=self._algorithm_opt,
                     relocate_metric=getattr(self, "_relocate_metric", None),
                 )
+                if effective_opt == constants.greedy_assigner:
+                    self._bind_native_greedy_seed(optimizer)
+                optimizer._bind_feature_order(_canonical_feature_order(x))
                 self._features_positions = optimizer.assign(np.hstack((self._features_positions,self._features_relevance)), self._image_dim)
+
+    def _bind_native_greedy_seed(self, assigner):
+        # Fotomics' FFT path historically accepted and ignored undocumented seed values.
+        legacy_fotomics = any(
+            base.__module__ == "TINTOlib.fotomics" and base.__qualname__ == "Fotomics"
+            for base in type(self).__mro__
+        )
+        assigner._bind_greedy_seed(
+            getattr(self, "_random_seed", default_random_seed), allow_legacy_seed=legacy_fotomics
+        )
 
     def _normalize_loaded_hyperparameters(self, variables: dict) -> dict:
         out = dict(variables)
@@ -252,13 +271,19 @@ class ParamImageMethod(MappingMethod):
         out["_coord02_relevance_provenance"] = loaded_relevance_provenance(variables)
         return out
 
-    def loadHyperparameters(self, filename='objs.pkl'):
-        """Load a trusted state and invalidate the relevance view if the overlay fails."""
-        try:
-            return super().loadHyperparameters(filename)
-        except BaseException:
-            self._coord02_relevance_provenance = None
-            raise
+    def _reset_private_fit_state(self) -> None:
+        super()._reset_private_fit_state()
+        self._coord02_relevance_provenance = None
+
+    def _clear_absent_loaded_layout_state(self, raw_variables: dict) -> None:
+        super()._clear_absent_loaded_layout_state(raw_variables)
+        for key in ("_features_coord", "_features_positions", "_features_relevance"):
+            if key not in raw_variables:
+                setattr(self, key, None)
+
+    def _on_load_overlay_failure(self) -> None:
+        # A partially overwritten receiver loses its certified relevance view; a rejected load keeps it.
+        self._coord02_relevance_provenance = None
 
     def _coord02_relevance_for(self, coordinates):
         from TINTOlib.utils._coord_queries import provenance_matches, relevance_values
@@ -278,6 +303,53 @@ class ParamImageMethod(MappingMethod):
         result = coordinates[["feature_index", "feature"]].copy()
         result["encoder_relevance"] = values
         return result
+
+    @property
+    def fitted_state_(self) -> Dict[str, Any]:
+        """Read-only defensive snapshot of fitted layout and certified encoder relevance."""
+        from TINTOlib.utils.coordinates import copy_label
+
+        self._require_public_fitted()
+        transformer_type = self._resolve_fitted_transformer_type()
+        bundle = self._snapshot_mapping_layout()
+        if bundle["layout_status"] == "available":
+            values, rel_status = self._coord02_relevance_for(bundle["coordinates"])
+            if values is not None and rel_status == "available":
+                feature_relevance = pd.DataFrame(
+                    {
+                        "feature_index": bundle["coordinates"]["feature_index"].to_numpy(
+                            dtype=np.int64, copy=True
+                        ),
+                        "feature": pd.Series(
+                            [copy_label(v) for v in bundle["coordinates"]["feature"]],
+                            dtype=object,
+                        ),
+                        "encoder_relevance": np.array(values, dtype=np.float64, copy=True),
+                    }
+                )
+                feature_relevance_status = "available"
+            else:
+                feature_relevance = None
+                feature_relevance_status = "unavailable"
+        else:
+            feature_relevance = None
+            feature_relevance_status = "unavailable"
+
+        return {
+            "method": type(self).__name__,
+            "transformer_type": transformer_type,
+            "feature_names": bundle["feature_names"],
+            "coordinates": bundle["coordinates"],
+            "spatial_metadata": bundle["spatial_metadata"],
+            "grid_shape": bundle["grid_shape"],
+            "layout_statistics": bundle["layout_statistics"],
+            "layout_status": bundle["layout_status"],
+            "layout_unavailable_reason": bundle["layout_unavailable_reason"],
+            "intensity_bounds": None,
+            "intensity_bounds_status": "not_applicable",
+            "feature_relevance": feature_relevance,
+            "feature_relevance_status": feature_relevance_status,
+        }
 
 
     def _duplicated(self, features_positions):

@@ -10,7 +10,7 @@ import pandas as pd
 from sklearn.preprocessing import KBinsDiscretizer, MinMaxScaler, OneHotEncoder
 
 # Typing imports
-from typing import List, Union
+from typing import Any, Dict, List, Union
 
 # Local application/library imports
 from TINTOlib.abstractImageMethod import AbstractImageMethod
@@ -221,6 +221,22 @@ class FeatureWrap(AbstractImageMethod):
         matrices = map(self.__binary_vector_to_matrix, binary_vectors)
         return matrices
     
+    @property
+    def fitted_state_(self) -> Dict[str, Any]:
+        """Read-only defensive snapshot of FeatureWrap stateless fit metadata."""
+        self._require_public_fitted()
+        return {
+            "method": "FeatureWrap",
+            "transformer_type": self._resolve_fitted_transformer_type(),
+            "feature_names": None,
+            "spatial_metadata": None,
+            "grid_shape": None,
+            "layout_status": "not_applicable",
+            "layout_unavailable_reason": "dynamic_batch_dependent_layout",
+            "intensity_bounds": None,
+            "intensity_bounds_status": "not_applicable",
+        }
+
     def _fitAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
         """
         Fit method for stateless transformers. Does nothing and returns self.

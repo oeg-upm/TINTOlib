@@ -9,7 +9,7 @@ from PIL import Image
 from sklearn.preprocessing import MinMaxScaler
 
 # Typing imports
-from typing import Optional, Union
+from typing import Any, Dict, Optional, Union
 
 # Local application/library imports
 from TINTOlib.abstractImageMethod import AbstractImageMethod
@@ -111,20 +111,28 @@ class BarGraph(AbstractImageMethod):
         _strict_bool(self.clip_bars, "clip_bars")
         return super()._prepare_export_destination(folder)
 
+    def _reset_private_fit_state(self) -> None:
+        super()._reset_private_fit_state()
+        self._coord_state_available = False
+
     def loadHyperparameters(self, filename='objs.pkl'):
         """Load saved hyperparameters from a trusted pickle file (single deserialization)."""
         from TINTOlib.utils.image_io import _load_hyperparameters_dict, _strict_bool
 
-        variables = _load_hyperparameters_dict(filename, type(self).__name__)
+        raw_variables = _load_hyperparameters_dict(filename, type(self).__name__)
 
-        if "format" in variables:
-            loaded_format = variables["format"]
+        if "format" in raw_variables:
+            loaded_format = raw_variables["format"]
             self._validate_format(loaded_format)
         else:
             loaded_format = constants.png_format
 
-        loaded_clip_bars = variables["clip_bars"] if "clip_bars" in variables else False
+        loaded_clip_bars = raw_variables["clip_bars"] if "clip_bars" in raw_variables else False
         _strict_bool(loaded_clip_bars, "clip_bars")
+
+        variables = self._normalize_loaded_s_metadata(
+            raw_variables, raw_variables=raw_variables
+        )
 
         for key, val in variables.items():
             setattr(self, key, val)
@@ -135,19 +143,18 @@ class BarGraph(AbstractImageMethod):
             safe_copy_coord_payload,
         )
 
-        persisted_flag = check_persisted_coord_flag(variables, "_coord_state_available")
+        persisted_flag = check_persisted_coord_flag(raw_variables, "_coord_state_available")
         loaded_names = (
-            safe_copy_coord_payload(variables["_coord_feature_names"])
-            if "_coord_feature_names" in variables
+            safe_copy_coord_payload(raw_variables["_coord_feature_names"])
+            if "_coord_feature_names" in raw_variables
             else None
         )
         self._coord_feature_names = loaded_names
         if persisted_flag is False:
             self._coord_state_available = False
         else:
-            raw_fitted = variables.get("_fitted", False)
-            loaded_fitted = isinstance(raw_fitted, (bool, np.bool_)) and bool(raw_fitted)
-            loaded_geom_ok = all(k in variables for k in ("pixel_width", "gap", "zoom"))
+            loaded_fitted = bool(variables["_fitted"])
+            loaded_geom_ok = all(k in raw_variables for k in ("pixel_width", "gap", "zoom"))
             self._coord_state_available = bool(
                 loaded_fitted and loaded_geom_ok and loaded_names is not None
             )
@@ -331,6 +338,46 @@ class BarGraph(AbstractImageMethod):
         """Read-only defensive dict describing BarGraph nominal geometry and bar clipping semantics."""
         _, meta = self._build_feature_regions_payload()
         return meta
+
+    @property
+    def fitted_state_(self) -> Dict[str, Any]:
+        """Read-only defensive snapshot of BarGraph fitted schema and nominal regions."""
+        from TINTOlib.utils.coordinates import copy_label
+
+        self._require_public_fitted()
+        transformer_type = self._resolve_fitted_transformer_type()
+        has_flag = hasattr(self, "_coord_state_available")
+        flag_val = getattr(self, "_coord_state_available", False)
+        if has_flag and type(flag_val) is not bool:
+            raise RuntimeError(
+                f"Invalid BarGraph._coord_state_available flag (expected bool, got {type(flag_val).__name__})."
+            )
+        if not flag_val:
+            return {
+                "method": "BarGraph",
+                "transformer_type": transformer_type,
+                "feature_names": None,
+                "feature_regions": None,
+                "spatial_metadata": None,
+                "grid_shape": None,
+                "layout_status": "unavailable",
+                "layout_unavailable_reason": "coord_state_unavailable",
+                "intensity_bounds": None,
+                "intensity_bounds_status": "not_applicable",
+            }
+        df, meta = self._build_feature_regions_payload()
+        return {
+            "method": "BarGraph",
+            "transformer_type": transformer_type,
+            "feature_names": tuple(copy_label(v) for v in df["feature"]),
+            "feature_regions": df,
+            "spatial_metadata": meta,
+            "grid_shape": tuple(int(v) for v in meta["logical_shape"]),
+            "layout_status": "available",
+            "layout_unavailable_reason": None,
+            "intensity_bounds": None,
+            "intensity_bounds_status": "not_applicable",
+        }
     
     def _transformAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
         x = x.values

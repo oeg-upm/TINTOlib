@@ -1,11 +1,11 @@
-"""Synthetic example for TINTOlib 1.4.2 candidate numerical export, dual output, and PNG/NPY I/O.
+"""Synthetic example for TINTOlib 1.4.2 numerical export, dual output, and PNG/NPY I/O.
 
 Separates:
 1. Part A: API demonstrations for dual ``format="both"`` export (TINTO, cBIE, Clusters)
    and recursive batch PNG -> NPY directory conversion.
 2. Part B: An independent TRAIN / TEST pipeline example where both the encoder and
    ``RasterScale`` are fitted strictly on TRAIN before transforming TEST.
-3. Part C (1.4.2 candidate): Native ``format="both"`` / ``format="npy"`` examples for
+3. Part C (1.4.2): Native ``format="both"`` / ``format="npy"`` examples for
    BarGraph, DistanceMatrix, Combination, FeatureWrap, and SuperTML-EF (with explicit
    ``load_image(..., output_layout="CHW")``).
 """
@@ -115,7 +115,7 @@ def main() -> None:
         )
         print("Test diagnostics:", diag)
 
-        # --- Part C (1.4.2 candidate): Extended native NPY / dual export (5 encoders) ---
+        # --- Part C (1.4.2): Extended native NPY / dual export (5 encoders) ---
         BarGraph(problem="classification", pixel_width=2, gap=1, zoom=2, format="both").fit_transform(
             df, str(root / "bargraph_both")
         )

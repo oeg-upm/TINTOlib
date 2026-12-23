@@ -3,7 +3,9 @@
 Contract under test:
 - ``RelevanceAssigner`` minimizes ``w_i * (|dr| + |dc|)`` over injective moves of the
   displaced features; one winner per occupied pixel (highest relevance, ties to the
-  lowest index) and singletons never move.
+  lowest index) and singletons never move. Since RELOCATE-TIE the encoder route binds a
+  canonical feature order, so there any one feature of maximal relevance may keep the pixel;
+  the lowest-index rule still applies to direct, unbound assigner calls and to the base tree.
 - Active relocation with more features than pixels raises ``ValueError``
   (``CAPACITY_EXCEEDED``) before any solver.
 - Saved states are never recomputed.
@@ -94,7 +96,8 @@ class _Probe:
 
     def __init__(self):
         self.c = dict.fromkeys(COUNTER_KEYS, 0)
-        self.asg_calls = []
+        self.asg_calls = []  # Kept for non-greedy historical receipt shape.
+        self.native_calls = []
         self._inside_relevance = 0
         self._patchers = []
 
@@ -165,17 +168,13 @@ class _Probe:
         self._count(AbstractImageMethod, "saveHyperparameters", "save")
         self._count(MappingMethod, "loadHyperparameters", "load")
         self._count(AbstractImageMethod, "_save_image", "images_saved")
-        if "asymmetric_greedy_search" in sys.modules:
-            search = sys.modules["asymmetric_greedy_search"].AsymmetricGreedySearch
-            optimize = search.optimize
+        native = getattr(assigner_module, "_greedy_minimize", None)
+        if native is not None:
+            def counted_native(cost, **kwargs):
+                probe.native_calls.append({"shape": list(cost.shape), "kwargs": dict(kwargs)})
+                return native(cost, **kwargs)
 
-            def counted_optimize(instance, benefit, **kwargs):
-                probe.c["asg_optimize"] += 1
-                probe.asg_calls.append({"backend": instance.backend, "shape": list(benefit.shape),
-                                        "kwargs": {k: kwargs[k] for k in sorted(kwargs)}})
-                return optimize(instance, benefit, **kwargs)
-
-            self._patch(search, "optimize", counted_optimize)
+            self._patch(assigner_module, "_greedy_minimize", counted_native)
         sys.meta_path.insert(0, self)
         return self
 
@@ -246,6 +245,54 @@ def _infeasibility(initial, final, weights, dim):
     if any(pixels[index] in kept for index in set(range(len(pixels))) - set(kept.values())):
         reasons.append("displaced feature on an initially occupied pixel")
     return reasons
+
+
+_KEEPER_REASONS = ("winner or singleton moved", "displaced feature on an initially occupied pixel")
+
+
+def _bound_infeasibility(initial, final, weights, dim):
+    """``_infeasibility`` for the encoder route, which binds a canonical feature order (RELOCATE-TIE).
+
+    Exactly one feature of maximal relevance stays on each initially occupied pixel; which one of several
+    maximal features stays is not fixed by the input index. Direct, unbound assigner calls keep the
+    lowest-index rule checked by ``_infeasibility``.
+    """
+    structural = [r for r in _infeasibility(initial, final, weights, dim) if r not in _KEEPER_REASONS]
+    if structural:
+        return structural
+    start, pixels = _pixels(initial), _pixels(final)
+    groups = {}
+    for index, pixel in enumerate(start):
+        groups.setdefault(pixel, []).append(index)
+    reasons = []
+    for pixel, members in groups.items():
+        stayed = [i for i in members if pixels[i] == pixel]
+        if len(stayed) != 1 or weights[stayed[0]] != max(weights[i] for i in members):
+            reasons.append(_KEEPER_REASONS[0])
+            break
+    if any(after != before and after in groups for before, after in zip(start, pixels)):
+        reasons.append(_KEEPER_REASONS[1])
+    return reasons
+
+
+def _tie_diagnosis(initial, weights, dim):
+    """Exhaustive optimum of one collision problem and why it may have more than one solution."""
+    groups = {}
+    for index, pixel in enumerate(_pixels(initial)):
+        groups.setdefault(pixel, []).append(index)
+    tied = [[i for i in members if weights[i] == max(weights[j] for j in members)] for members in groups.values()]
+    tied = [members for members in tied if len(members) > 1]
+    kept = _winners(initial, weights)
+    pixels = _pixels(initial)
+    losers = [i for i in range(len(pixels)) if i not in kept.values()]
+    empty = [(r, c) for r in range(dim) for c in range(dim) if (r, c) not in kept]
+    table = [[weights[i] * (abs(r - pixels[i][0]) + abs(c - pixels[i][1])) for r, c in empty] for i in losers]
+    costs = [sum(row[j] for row, j in zip(table, chosen))
+             for chosen in itertools.permutations(range(len(empty)), len(losers))]
+    minimum = float(min(costs))
+    optima = sum(math.isclose(c, minimum, rel_tol=1e-12, abs_tol=1e-12) for c in costs)
+    return {"minimum": minimum, "tied_keeper_groups": tied, "loser_assignments_at_minimum": optima,
+            "optimum_unique": not tied and optima == 1}
 
 
 def _env_dir(name):
@@ -507,9 +554,10 @@ def _diagnose_root(name, mine, theirs, my_folder, base_folder, problem_csv):
         problems.append(f"initial problem differs from base: {differing}")
     if start["features"] > start["pixels"]:
         problems.append("HOLD: precondition F <= P not met")
+    # The candidate binds canonical content order in this route; the base tree keeps the lowest-index rule.
     infeasible = {
-        side: _infeasibility(r["initial"], r["positions"], r["relevance"], r["config"]["image_dim"])
-        for side, r in (("candidate", mine), ("base", theirs))
+        side: check(r["initial"], r["positions"], r["relevance"], r["config"]["image_dim"])
+        for side, r, check in (("candidate", mine, _bound_infeasibility), ("base", theirs, _infeasibility))
     }
     for side, reasons in infeasible.items():
         if reasons:
@@ -526,6 +574,9 @@ def _diagnose_root(name, mine, theirs, my_folder, base_folder, problem_csv):
         row["base_cost"] = _true_cost(mine["initial"], theirs["positions"], mine["relevance"])
         if row["candidate_cost"] > row["base_cost"] + 1e-9:
             problems.append("candidate cost is higher than base cost")
+        row["tie_diagnosis"] = _tie_diagnosis(mine["initial"], mine["relevance"], mine["config"]["image_dim"])
+        if not math.isclose(row["candidate_cost"], row["tie_diagnosis"]["minimum"], rel_tol=1e-9, abs_tol=1e-9):
+            problems.append("candidate cost is not the independent optimum")
     for side, record, folder in (("candidate", mine, my_folder), ("base", theirs, base_folder)):
         if not infeasible[side]:
             problems.extend(f"{side}: {p}" for p in _output_problems(record, folder, problem_csv))
@@ -657,7 +708,6 @@ class TestDiFtRelocateFix01(unittest.TestCase):
         self.sections = {}
         if self._testMethodName.startswith("test_dift_g"):
             # Imported before counting starts; a missing backend is an error (HOLD), never a skip.
-            import asymmetric_greedy_search  # noqa: F401
             import numba  # noqa: F401
         self.probe = _Probe()
         self.probe.__enter__()
@@ -670,6 +720,9 @@ class TestDiFtRelocateFix01(unittest.TestCase):
         label = "DIFT-" + self._testMethodName.split("_")[2].upper()
         payload = {"schema": "DIFT_FIX_01_EVIDENCE_V1", "case_label": label, "counters": self.probe.c,
                    "asg_calls": self.probe.asg_calls, "sections": self.sections, "strict_campaign": True}
+        if self._testMethodName.startswith("test_dift_g"):
+            payload["schema"] = "DIFT_FIX_01_NATIVE_GREEDY_EVIDENCE_V1"
+            payload["native_calls"] = self.probe.native_calls
         path = Path(os.environ["DIFT01_EVIDENCE_OUT"].strip())
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -691,6 +744,11 @@ class TestDiFtRelocateFix01(unittest.TestCase):
         for index in set(range(len(weights))) - set(kept.values()):
             self.assertNotIn(pixels[index], kept, f"loser {index} sent to an occupied pixel")
         return _true_cost(initial, final_array, weights)
+
+    def _check_layout_encoder_bound(self, initial, final, weights, dim):
+        """``_check_layout`` for an encoder route: any one maximal-relevance feature may keep each pixel."""
+        self.assertEqual(_bound_infeasibility(initial, final, weights, dim), [])
+        return _true_cost(initial, np.asarray(final), weights)
 
     def _solve_direct(self, rows, dim, algorithm="lsa"):
         data = np.array(rows, dtype=np.float64)
@@ -1015,7 +1073,7 @@ class TestDiFtRelocateFix01(unittest.TestCase):
                                    err_msg="HOLD: fixture precondition (relevance)")
         self.assertEqual(len(weights) - len(set(_pixels(initial))), losers,
                          "HOLD: fixture precondition (initial collisions)")
-        cost = self._check_layout(initial, model._features_positions, weights.tolist(), dim)
+        cost = self._check_layout_encoder_bound(initial, model._features_positions, weights.tolist(), dim)
         self.sections.setdefault("layouts", []).append({
             "stem": stem, "relocate": relocate, "initial": _pixels(initial),
             "final": _pixels(model._features_positions), "relevance": weights.tolist(), "cost": cost})
@@ -1137,7 +1195,7 @@ class TestDiFtRelocateFix01(unittest.TestCase):
             independent = DeepInsight(image_dim=4, algorithm_opt="greedy")
         self.assertEqual((independent._relocate, independent._algorithm_opt), (None, "greedy"))
 
-    # -- optional greedy backend (real asymmetric_greedy_search, numba) ------------------
+    # -- optional native greedy backend ------------------------------------------------
     @_optional_greedy
     def test_dift_g01_real_greedy_backend_gives_a_feasible_relocation(self):
         cases = (
@@ -1153,9 +1211,13 @@ class TestDiFtRelocateFix01(unittest.TestCase):
         data = np.array([[0, 0, w] for w in (5, 4, 3, 2, 1)], dtype=np.float64)
         with self.assertRaisesRegex(ValueError, "CAPACITY_EXCEEDED"):
             self._relevance("greedy").assign(data, 2)
-        self.assertEqual([c["backend"] for c in self.probe.asg_calls], ["numba"] * 3)
-        for call in self.probe.asg_calls:
-            self.assertEqual(call["kwargs"], {"minimize": True, "shuffle": True})
+        self.assertEqual(len(self.probe.native_calls), 3)
+        for call in self.probe.native_calls:
+            self.assertEqual(
+                call["kwargs"],
+                {"role": "param-relevance", "random_seed": 1, "allow_legacy_seed": False},
+            )
+        self.assertNotIn("asymmetric_greedy_search", sys.modules)
 
     @_optional_greedy
     def test_dift_g02_di_and_ft_with_real_greedy_backend(self):
@@ -1168,7 +1230,13 @@ class TestDiFtRelocateFix01(unittest.TestCase):
             folder = self.root / stem
             model.transform(probe, str(folder))
             self._check_exports(model, probe, folder)
-        self.assertEqual([c["backend"] for c in self.probe.asg_calls], ["numba"] * 2)
+        self.assertEqual(len(self.probe.native_calls), 2)
+        for call, allow_legacy_seed in zip(self.probe.native_calls, (False, True)):
+            self.assertEqual(
+                call["kwargs"],
+                {"role": "param-relevance", "random_seed": 1, "allow_legacy_seed": allow_legacy_seed},
+            )
+        self.assertNotIn("asymmetric_greedy_search", sys.modules)
 
 
 if __name__ == "__main__":

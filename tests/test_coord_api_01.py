@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
@@ -390,7 +391,8 @@ _T12_OPTION_B_FIXTURE_SHA256 = {
     "synth_mapping_probe_4x6.csv": "5de66b5f3a5654b7917aef1138d3c38e1671b11ef9cde7fb515f2e94f9dac08e",
 }
 _T12_OPTION_B_PROFILE = {
-    "python": "3.14.10",
+    # Prospective validation profile (CPython 3.14.11); the DIFT-C16 authority was recorded on 3.14.10.
+    "python": "3.14.11",
     "system": "Darwin",
     "machine": "arm64",
     "numpy": "2.5.5",
@@ -521,6 +523,169 @@ def _t12_option_b_binding_failures(fixtures_dir: Path) -> list:
     shas = {name: _sha256_file(fixtures_dir / name) for name in _T12_OPTION_B_FIXTURE_SHA256}
     if shas != _T12_OPTION_B_FIXTURE_SHA256:
         failures.append({"kind": "option_b_fixture_drift", "observed": shas})
+    return failures
+
+
+# Collision problem of the fotomics_avg spec as recorded by the DIFT-C16 authority. It has two exact relevance
+# ties, so canonical content order (RELOCATE-TIE) may keep another maximal feature than the historical layout.
+_T12_OPTION_B_PROBLEM = {
+    "dim": 3,
+    "anchors": [[0, 1], [0, 0], [0, 0], [2, 1], [0, 1], [0, 2]],
+    "relevance": [1.0321075129903994, 1.0321075129903994, 1.0321075129903994, 4.242422531681223,
+                  1.0321075129903994, 1.0321075129903994],
+    "cost": 2.0642150259807988,
+}
+_T12_POSITIONS_CSV_COLUMNS = ["feature", "row", "column"]
+
+
+def _t12_log_scaled(train: pd.DataFrame, probe: pd.DataFrame) -> np.ndarray:
+    """Restate the LogScaler recipe (the Fotomics default) from the TRAIN matrix, without the product class."""
+    fit_values = np.asarray(train, dtype=np.float64)
+    values = np.asarray(probe, dtype=np.float64)
+    if not (np.isfinite(fit_values).all() and np.isfinite(values).all()):
+        raise AssertionError("the LogScaler oracle is defined here for finite fixtures only")
+    offset = np.abs(fit_values.min(axis=0))
+    top = float(np.log(fit_values + offset + 1.0).max())
+    if not top > 0.0:
+        raise AssertionError("degenerate TRAIN matrix: the LogScaler global maximum is not positive")
+    return np.clip(np.log(np.maximum(values + offset + 1.0, 1.0)) / top, 0.0, 1.0)
+
+
+def _t12_cells(folder: Path) -> list:
+    positions = pd.read_csv(folder / "features_positions.csv")
+    return [(int(r), int(c)) for r, c in zip(positions["row"], positions["column"])]
+
+
+def _t12_gray(array, low: float, high: float):
+    return matplotlib.colormaps["gray"](matplotlib.colors.Normalize(vmin=low, vmax=high)(array), bytes=True)
+
+
+def _t12_option_b_tie_failures(fixtures_dir: Path, base_dir: Path, cand_dir: Path) -> list:
+    """Admissible-optimum check for fotomics_avg when its files differ from the historical Option B files."""
+    problem = _T12_OPTION_B_PROBLEM
+    dim, anchors, weights = problem["dim"], [tuple(a) for a in problem["anchors"]], problem["relevance"]
+    failures = []
+
+    def need(criterion, ok):
+        if not ok:
+            failures.append({"spec": _T12_OPTION_B_SPEC, "kind": "option_b_tie_check", "criterion": criterion})
+
+    train = pd.read_csv(fixtures_dir / "synth_mapping_train_6x6.csv")
+    probe = pd.read_csv(fixtures_dir / "synth_mapping_probe_4x6.csv")
+    common = dict(image_dim=dim, problem="regression", group_method="avg", zoom=1, format="both", random_seed=1)
+    anchor_model = Fotomics(relocate=None, **common)
+    anchor_model.fit(train)
+    need("initial_anchors", [tuple(int(v) for v in row)
+                             for row in np.asarray(anchor_model._features_positions)] == anchors)
+    active_model = Fotomics(relocate=True, **common)
+    active_model.fit(train)
+    relevance = np.asarray(active_model._features_relevance, dtype=np.float64).ravel()
+    need("relevance", relevance.shape == (len(weights),)
+         and bool(np.allclose(relevance, weights, rtol=1e-12, atol=0.0)))
+    need("default_transformer", type(active_model.transformer).__name__ == "LogScaler")
+
+    cells = _t12_cells(cand_dir)
+    if not (len(cells) == len(anchors) and len(set(cells)) == len(cells)
+            and all(0 <= r < dim and 0 <= c < dim for r, c in cells)):
+        need("layout_injective_in_grid", False)
+        return failures
+    occupied = set(anchors)
+    for pixel in sorted(occupied):
+        members = [i for i, a in enumerate(anchors) if a == pixel]
+        stayed = [i for i in members if cells[i] == pixel]
+        need(f"one_maximal_keeper_{pixel}", len(stayed) == 1 and weights[stayed[0]] == max(weights[i] for i in members))
+    need("moved_features_go_to_free_pixels",
+         all(cell == anchor or cell not in occupied for anchor, cell in zip(anchors, cells)))
+
+    keepers = {}
+    for index, anchor in enumerate(anchors):
+        if anchor not in keepers or weights[index] > weights[keepers[anchor]]:
+            keepers[anchor] = index
+    losers = [i for i in range(len(anchors)) if i not in keepers.values()]
+    free = [(r, c) for r in range(dim) for c in range(dim) if (r, c) not in occupied]
+    optimum = min(sum(weights[i] * (abs(anchors[i][0] - free[j][0]) + abs(anchors[i][1] - free[j][1]))
+                      for i, j in zip(losers, chosen))
+                  for chosen in itertools.permutations(range(len(free)), len(losers)))
+    cost = sum(w * (abs(a[0] - c[0]) + abs(a[1] - c[1])) for a, c, w in zip(anchors, cells, weights))
+    need("cost_is_independent_optimum", math.isclose(cost, optimum, rel_tol=1e-12, abs_tol=1e-12))
+    need("cost_is_historical_optimum", math.isclose(cost, problem["cost"], rel_tol=1e-12, abs_tol=1e-12))
+
+    mine = pd.read_csv(cand_dir / "features_positions.csv")
+    theirs = pd.read_csv(base_dir / "features_positions.csv")
+    exact_columns = (list(mine.columns) == _T12_POSITIONS_CSV_COLUMNS
+                     and list(theirs.columns) == _T12_POSITIONS_CSV_COLUMNS)
+    need("positions_csv_columns", exact_columns)
+    if not exact_columns:
+        return failures
+    need("positions_feature_roster",
+         mine["feature"].tolist() == list(train.drop(columns=["target"]).columns))
+    # row and column are the layout under adjudication; every other field must match BASE.
+    need("layout_independent_positions_columns", mine[["feature"]].equals(theirs[["feature"]]))
+    for name in ("image_exports.csv", "regression.csv"):
+        need(f"bytes_equal_to_base:{name}", (cand_dir / name).read_bytes() == (base_dir / name).read_bytes())
+
+    scaled = _t12_log_scaled(train.drop(columns=["target"]), probe.drop(columns=["target"]))
+    manifest = pd.read_csv(cand_dir / "image_exports.csv")
+    need("sample_count", len(manifest) == len(scaled))
+    for sample, npy_rel, png_rel in zip(scaled, manifest["npy"], manifest["png"]):
+        expected = np.zeros((dim, dim), dtype=np.float64)
+        for feature, (r, c) in enumerate(cells):
+            expected[r, c] = sample[feature]
+        array = np.load(cand_dir / npy_rel, allow_pickle=False)
+        need(f"raster:{npy_rel}", str(array.dtype) == "float64" and array.shape == (dim, dim)
+             and bool(np.allclose(array, expected, rtol=0.0, atol=1e-12)))
+        with Image.open(cand_dir / png_rel) as image:
+            pixels = np.asarray(image)
+        need(f"render:{png_rel}",
+             bool(np.array_equal(pixels, _t12_gray(array, float(array.min()), float(array.max())))))
+    return failures
+
+
+def _t12_igtd_intensity_failures(fixtures_dir: Path, base_dir: Path, cand_dir: Path) -> list:
+    """Independent oracle for igtd_rect, whose intensities differ from BASE by design (IGTD-INTENSITY).
+
+    BASE scales each transformed batch by its own minimum and maximum, so its values depend on the cohort
+    being transformed. The candidate scales with the global minimum and maximum of the post-transformer TRAIN
+    matrix and keeps the PNG on the fixed (0, 255) range. Layout and CSV files are still compared with BASE.
+    """
+    failures = []
+
+    def need(criterion, ok):
+        if not ok:
+            failures.append({"spec": "igtd_rect", "kind": "igtd_intensity_check", "criterion": criterion})
+
+    train = pd.read_csv(fixtures_dir / "synth_mapping_train_6x6.csv").iloc[:, :5]
+    probe = pd.read_csv(fixtures_dir / "synth_mapping_probe_4x6.csv").iloc[:, :5]
+    scaler = MinMaxScaler().fit(train)
+    train_scaled = np.asarray(scaler.transform(train), dtype=np.float64)
+    probe_scaled = np.asarray(scaler.transform(probe), dtype=np.float64)
+    train_bounds = (float(train_scaled.min()), float(train_scaled.max()))
+    batch_bounds = (float(probe_scaled.min()), float(probe_scaled.max()))
+    cells = _t12_cells(cand_dir)
+    if not (len(cells) == 5 and len(set(cells)) == 5 and all(0 <= r < 2 and 0 <= c < 3 for r, c in cells)):
+        need("layout_injective_in_grid", False)
+        return failures
+
+    def raster(sample, bounds):
+        low, high = bounds
+        matrix = np.full((2, 3), 255.0, dtype=np.float64)
+        for feature, (r, c) in enumerate(cells):
+            matrix[r, c] = 255.0 - (sample[feature] - low) / (high - low) * 255.0
+        return np.repeat(np.repeat(matrix, 2, axis=0), 2, axis=1)
+
+    manifest = pd.read_csv(cand_dir / "image_exports.csv")
+    need("sample_count", len(manifest) == len(probe_scaled))
+    for sample, npy_rel, png_rel in zip(probe_scaled, manifest["npy"], manifest["png"]):
+        array = np.load(cand_dir / npy_rel, allow_pickle=False)
+        need(f"candidate_train_bounds:{npy_rel}", str(array.dtype) == "float64" and array.shape == (4, 6)
+             and bool(np.allclose(array, raster(sample, train_bounds), rtol=0.0, atol=1e-9)))
+        base_array = np.load(base_dir / npy_rel, allow_pickle=False)
+        need(f"base_batch_bounds:{npy_rel}", base_array.shape == (4, 6)
+             and bool(np.allclose(base_array, raster(sample, batch_bounds), rtol=0.0, atol=1e-9)))
+        with Image.open(cand_dir / png_rel) as image:
+            pixels = np.asarray(image)
+        need(f"candidate_fixed_range_png:{png_rel}",
+             array.shape == (4, 6) and bool(np.array_equal(pixels, _t12_gray(np.clip(array, 0.0, 255.0), 0.0, 255.0))))
     return failures
 
 
@@ -698,11 +863,15 @@ class TestCoordApi01(unittest.TestCase):
         m_rect.transform(pr_5, str(out_rect))
         man = pd.read_csv(out_rect / "image_exports.csv")
 
-        # Independent IGTD batch-inversion oracle
+        # Independent IGTD inductive TRAIN-bounds inversion oracle (Phase I)
+        train_scaled = m_rect.transformer.transform(tr_5)
+        train_lo = float(train_scaled.min())
+        train_hi = float(train_scaled.max())
+        self.assertEqual(m_rect.intensity_bounds_, (train_lo, train_hi))
         scaled = m_rect.transformer.transform(pr_5)
         perm = m_rect.index[m_rect.min_id, :].astype(int)
         data_2 = scaled[:, perm]
-        expected_255 = 255.0 - (data_2 - data_2.min()) / (data_2.max() - data_2.min()) * 255.0
+        expected_255 = 255.0 - (data_2 - train_lo) / (train_hi - train_lo) * 255.0
         inv_pos = np.argsort(perm)
 
         npy1 = np.load(out_rect / man.iloc[1]["npy"])
@@ -1699,10 +1868,12 @@ class TestCoordApi01(unittest.TestCase):
         exp_aim_sha = os.environ.get("COORD_API_EXPECTED_AIM_SHA")
         exp_base_map_sha = os.environ.get("COORD_API_EXPECTED_BASE_MAPPING_SHA")
         exp_cand_map_sha = os.environ.get("COORD_API_EXPECTED_CAND_MAPPING_SHA")
+        exp_cand_aim_sha = os.environ.get("COORD_API_EXPECTED_CAND_AIM_SHA")
         allowed_arial_shas = os.environ.get("COORD_API_ALLOWED_ARIAL_SHAS", "")
         parity_evidence_out = os.environ.get("COORD_API_PARITY_EVIDENCE_OUT", "")
 
-        if not all((base_repo, cand_repo, fixtures_dir, exp_aim_sha, exp_base_map_sha, exp_cand_map_sha)):
+        if not all((base_repo, cand_repo, fixtures_dir, exp_aim_sha, exp_base_map_sha, exp_cand_map_sha,
+                    exp_cand_aim_sha)):
             raise AssertionError(
                 "COORD-T12 requires authenticated COORD_API_BASE_REPO, COORD_API_CANDIDATE_REPO, "
                 "COORD01_FIXTURES_DIR, and expected module SHA env vars from the GO launcher."
@@ -1820,10 +1991,10 @@ class TestCoordApi01(unittest.TestCase):
 
         signal.signal(signal.SIGTERM, _on_sigterm)
         try:
-            for mode, repo, map_sha in (
-                ("base", base_repo, exp_base_map_sha),
-                ("candidate_unqueried", cand_repo, exp_cand_map_sha),
-                ("candidate_queried", cand_repo, exp_cand_map_sha),
+            for mode, repo, map_sha, aim_sha in (
+                ("base", base_repo, exp_base_map_sha, exp_aim_sha),
+                ("candidate_unqueried", cand_repo, exp_cand_map_sha, exp_cand_aim_sha),
+                ("candidate_queried", cand_repo, exp_cand_map_sha, exp_cand_aim_sha),
             ):
                 modes_attempted.append(mode)
                 mode_root = self.root / f"parity_{mode}"
@@ -1856,7 +2027,7 @@ class TestCoordApi01(unittest.TestCase):
                 proc = subprocess.Popen(
                     [
                         sys.executable, "-I", "-B", str(worker_script),
-                        repo, fixtures_dir, str(mode_out), mode, exp_aim_sha, map_sha, allowed_arial_shas, str(manifest_file),
+                        repo, fixtures_dir, str(mode_out), mode, aim_sha, map_sha, allowed_arial_shas, str(manifest_file),
                     ],
                     env=mode_env,
                     cwd=str(mode_home),
@@ -1915,8 +2086,10 @@ class TestCoordApi01(unittest.TestCase):
                     raise AssertionError(f"Parity worker manifest incomplete for mode={mode}: status={mode_man.get('status')}")
                 _flush_parity_evidence()
 
-            self.assertEqual(manifests["base"]["aim_sha"], manifests["candidate_unqueried"]["aim_sha"])
-            self.assertEqual(manifests["base"]["aim_sha"], manifests["candidate_queried"]["aim_sha"])
+            # Base and candidate each load their own authenticated abstractImageMethod.py.
+            self.assertEqual(manifests["base"]["aim_sha"], exp_aim_sha)
+            self.assertEqual(manifests["candidate_unqueried"]["aim_sha"], exp_cand_aim_sha)
+            self.assertEqual(manifests["candidate_queried"]["aim_sha"], exp_cand_aim_sha)
             self.assertNotEqual(manifests["base"]["map_sha"], manifests["candidate_unqueried"]["map_sha"])
             self.assertNotEqual(manifests["base"]["map_sha"], manifests["candidate_queried"]["map_sha"])
             # R2-F05: exact same resolved Arial SHA across all 3 modes
@@ -1936,6 +2109,7 @@ class TestCoordApi01(unittest.TestCase):
                 ("candidate_queried", "candidate_queried_vs_base_files"),
             ):
                 cand_cases = manifests[cand_mode]["cases"]
+                option_b_records = []
                 per_spec_comparisons[cand_mode] = {}
                 if set(base_cases.keys()) != set(cand_cases.keys()):
                     discrepancies.append({"mode": cand_mode, "error": "spec_key_mismatch"})
@@ -1952,10 +2126,12 @@ class TestCoordApi01(unittest.TestCase):
                         comparison_counts[count_key] += 1
                         spec_rec["total"] += 1
                         expected = _T12_OPTION_B_EXPECTED.get(rel) if slug == _T12_OPTION_B_SPEC else None
+                        # igtd_rect intensities are checked by their own oracle below, its CSV files here.
+                        intensity_exempt = slug == "igtd_rect" and rel.endswith((".png", ".npy"))
                         if rel.endswith(".png"):
                             comparison_counts["png_comparisons"] += 1
                             spec_rec["png"] += 1
-                            if expected is None and (
+                            if expected is None and not intensity_exempt and (
                                 binfo["png_shape"] != cinfo["png_shape"]
                                 or binfo["png_dtype"] != cinfo["png_dtype"]
                                 or binfo["png_pixels_sha256"] != cinfo["png_pixels_sha256"]
@@ -1964,7 +2140,7 @@ class TestCoordApi01(unittest.TestCase):
                         elif rel.endswith(".npy"):
                             comparison_counts["npy_comparisons"] += 1
                             spec_rec["npy"] += 1
-                            if expected is None and (
+                            if expected is None and not intensity_exempt and (
                                 binfo["npy_shape"] != cinfo["npy_shape"]
                                 or binfo["npy_dtype"] != cinfo["npy_dtype"]
                                 or binfo["npy_values_sha256"] != cinfo["npy_values_sha256"]
@@ -1985,10 +2161,7 @@ class TestCoordApi01(unittest.TestCase):
                                 "observed": {key: cinfo.get(key) for key in expected},
                                 "base": {key: binfo.get(key) for key in expected},
                             }
-                            if record["observed"] == expected:
-                                intentional_changes.append(record)
-                            else:
-                                discrepancies.append(dict(record, kind="option_b_expected_drift"))
+                            option_b_records.append(record)
                     per_spec_comparisons[cand_mode][slug] = spec_rec
                     if spec_rec != expected_spec_counts[slug]:
                         discrepancies.append({
@@ -1998,6 +2171,22 @@ class TestCoordApi01(unittest.TestCase):
                             "got": spec_rec,
                             "expected": expected_spec_counts[slug],
                         })
+
+                mode_out = self.root / f"parity_{cand_mode}" / "out"
+                base_mode_out = self.root / "parity_base" / "out"
+                discrepancies.extend(_t12_igtd_intensity_failures(
+                    Path(fixtures_dir), base_mode_out / "igtd_rect", mode_out / "igtd_rect"))
+                drift = [r for r in option_b_records if r["observed"] != r["expected"]]
+                if not drift:
+                    intentional_changes.extend(option_b_records)
+                else:
+                    tie_failures = _t12_option_b_tie_failures(
+                        Path(fixtures_dir), base_mode_out / _T12_OPTION_B_SPEC, mode_out / _T12_OPTION_B_SPEC)
+                    if tie_failures:
+                        discrepancies.extend(dict(r, kind="option_b_expected_drift") for r in drift)
+                        discrepancies.extend(dict(f, mode=cand_mode) for f in tie_failures)
+                    else:
+                        intentional_changes.extend(dict(r, kind="tie_between_optima") for r in option_b_records)
 
             discrepancies.extend(_t12_option_b_binding_failures(Path(fixtures_dir)))
             base_option_b = base_cases.get(_T12_OPTION_B_SPEC, {})

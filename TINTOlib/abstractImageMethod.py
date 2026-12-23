@@ -8,11 +8,16 @@ import warnings
 from contextlib import nullcontext
 
 # Third-party library imports
+import numpy as np
 import pandas as pd
 from tqdm import tqdm
 # Typing imports
-from typing import Optional, Union
+from typing import Any, Dict, Optional, Union
 import TINTOlib.utils.constants as constants
+
+
+class _FittedStatePreMutationError(ValueError):
+    """Private ValueError raised exclusively by pre-mutation S metadata and _fitted checks."""
 
 
 # Default configuration values
@@ -55,7 +60,97 @@ class AbstractImageMethod(ABC):
         self.problem = problem
         self.verbose = verbose
         self._fitted = False # Tracks if fit has been called
+        self._fit_transformer_type = None
         self.format=format
+
+    @staticmethod
+    def _format_transformer_type(transformer: Any) -> Optional[str]:
+        if transformer is None:
+            return None
+        tr_cls = type(transformer)
+        return f"{tr_cls.__module__}.{tr_cls.__qualname__}"
+
+    @staticmethod
+    def _validate_fit_transformer_type_value(value: Any, *, owner: str, error_cls) -> Optional[str]:
+        if value is None:
+            return None
+        if type(value) is not str or not value.strip():
+            raise error_cls(
+                f"Invalid {owner}: '_fit_transformer_type' must be a non-empty str or None "
+                f"(got {type(value).__name__})."
+            )
+        return value
+
+    def _reset_private_fit_state(self) -> None:
+        self._fit_transformer_type = None
+
+    def _resolve_post_fit_transformer_type(self, base_transformer_type: Optional[str]) -> Optional[str]:
+        return base_transformer_type
+
+    def _normalize_loaded_s_metadata(
+        self,
+        variables: dict,
+        *,
+        raw_variables: Optional[dict] = None,
+        derive_transformer_from_scale: bool = False,
+    ) -> dict:
+        raw = variables if raw_variables is None else raw_variables
+        out = dict(variables)
+        if "_fitted" not in out:
+            out["_fitted"] = False
+        else:
+            raw_fitted = out["_fitted"]
+            if not isinstance(raw_fitted, (bool, np.bool_)):
+                raise _FittedStatePreMutationError(
+                    f"Invalid saved {type(self).__name__} state: '_fitted' must be a bool "
+                    f"(got {type(raw_fitted).__name__})."
+                )
+            out["_fitted"] = bool(raw_fitted)
+
+        if "_fit_transformer_type" in raw:
+            out["_fit_transformer_type"] = self._validate_fit_transformer_type_value(
+                raw["_fit_transformer_type"],
+                owner=f"saved {type(self).__name__} state",
+                error_cls=_FittedStatePreMutationError,
+            )
+        elif derive_transformer_from_scale:
+            if out["_fitted"] and "scale" in raw and raw["scale"] is not None:
+                scale_type = self._format_transformer_type(raw["scale"])
+                if "transformer" in raw and raw["transformer"] is not None:
+                    tr_type = self._format_transformer_type(raw["transformer"])
+                    out["_fit_transformer_type"] = f"{tr_type} -> {scale_type}"
+                else:
+                    out["_fit_transformer_type"] = scale_type
+            else:
+                out["_fit_transformer_type"] = None
+        elif "transformer" in raw:
+            out["_fit_transformer_type"] = self._format_transformer_type(raw["transformer"])
+        else:
+            out["_fit_transformer_type"] = None
+
+        return out
+
+    def _require_public_fitted(self) -> None:
+        raw_fitted = getattr(self, "_fitted", False)
+        if not (isinstance(raw_fitted, (bool, np.bool_)) and bool(raw_fitted)):
+            raise RuntimeError(constants.untrained_model_message)
+
+    def _resolve_fitted_transformer_type(self) -> Optional[str]:
+        if "_fit_transformer_type" in self.__dict__:
+            return self._validate_fit_transformer_type_value(
+                self.__dict__["_fit_transformer_type"],
+                owner=f"{type(self).__name__}._fit_transformer_type",
+                error_cls=RuntimeError,
+            )
+        if "transformer" in self.__dict__:
+            return self._format_transformer_type(self.__dict__["transformer"])
+        return None
+
+    @property
+    def intensity_bounds_(self):
+        """Read-only TRAIN-learned intensity bounds, or None when not applicable."""
+        self._require_public_fitted()
+        return None
 
     def _supports_npy_export(self) -> bool:
         """Whether this encoder supports native ``format='npy'`` export."""
@@ -644,19 +739,19 @@ class AbstractImageMethod(ABC):
         This point is basically to be able to reproduce the experiments or reuse the transformation
         on unlabelled data. Only load pickle files from trusted sources.
         """
-        with open(filename, 'rb') as f:
-            variables = pickle.load(f)
+        from TINTOlib.utils.image_io import _load_hyperparameters_dict
 
-        if not isinstance(variables, dict):
-            raise TypeError(
-                f"Invalid hyperparameters file for {type(self).__name__}: expected a dictionary."
-            )
+        raw_variables = _load_hyperparameters_dict(filename, type(self).__name__)
 
-        if "format" in variables:
-            loaded_format = variables["format"]
+        if "format" in raw_variables:
+            loaded_format = raw_variables["format"]
             self._validate_format(loaded_format)
         else:
             loaded_format = default_format
+
+        variables = self._normalize_loaded_s_metadata(
+            raw_variables, raw_variables=raw_variables
+        )
 
         for key, val in variables.items():
             setattr(self, key, val)
@@ -674,17 +769,21 @@ class AbstractImageMethod(ABC):
         """
         # A failed refit must never leave an earlier learned mapping usable.
         self._fitted = False
+        self._reset_private_fit_state()
         with (tqdm(total=100) if self.verbose == True else nullcontext()) as self.bar:
             self.__progress=0
             dataset = self._load_data(data)
             x, y = self._split_features_targets(dataset)
             # Transform features if required
+            fit_tr_type = None
             if self.transformer!=None:
                 x = pd.DataFrame(self.transformer.fit_transform(x), columns=x.columns)
+                fit_tr_type = self._format_transformer_type(self.transformer)
 
             self.__update_progress_bar(progress=20, text='Fitting process')
             # Call the training function
             self._fitAlg(x, y)
+            self._fit_transformer_type = self._resolve_post_fit_transformer_type(fit_tr_type)
             self._fitted = True  # Mark as fitted
             self.__update_progress_bar(progress=80, text='Fit process completed')
             if self.verbose:
@@ -745,6 +844,7 @@ class AbstractImageMethod(ABC):
 
         # Invalidate previous fitted state before any new fit-transform attempt.
         self._fitted = False
+        self._reset_private_fit_state()
         folder = self._prepare_export_destination(folder)
         with (tqdm(total=100,dynamic_ncols=True) if self.verbose==True else nullcontext()) as bar:
             self.__imgs_routes=[]
@@ -762,8 +862,10 @@ class AbstractImageMethod(ABC):
             self.bar_transform_step=(70/x.shape[0])
 
             # Transform features if required
+            fit_tr_type = None
             if self.transformer!=None:
                 x = pd.DataFrame(self.transformer.fit_transform(x), columns=x.columns)
+                fit_tr_type = self._format_transformer_type(self.transformer)
 
             self.__update_progress_bar(progress=10, text=constants.generating_images_message)
             self.folder = folder
@@ -778,6 +880,7 @@ class AbstractImageMethod(ABC):
                 if self.format == constants.both_format:
                     self.__rollback_dual_export(primary_exc)
                 raise
+            self._fit_transformer_type = self._resolve_post_fit_transformer_type(fit_tr_type)
             self._fitted = True  # Mark as fitted after both operations
             self.__update_progress_bar(progress=(100-self.__progress), text=constants.images_generated_message)
             self._write_message("Fit-Transform process completed.")

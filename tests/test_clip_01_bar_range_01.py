@@ -696,7 +696,7 @@ class TestClip01BarRange01(unittest.TestCase):
         )
         np.testing.assert_array_equal(_decode_png(out_nu / man_nu.iloc[2]["png"]), oracle_nu2)
 
-        # C. IGTD nominal [0, 255] inverted gray polarity & cohort dependence intact (original TRAIN)
+        # C. IGTD nominal [0, 255] inverted gray polarity & inductive TRAIN-bound scaling (Phase I)
         igtd_fit = IGTD(
             problem="regression",
             transformer=StandardScaler(),  # IGTD infers (0.0, 255.0) regardless of scaler (D2)
@@ -725,13 +725,25 @@ class TestClip01BarRange01(unittest.TestCase):
 
         man_ig = pd.read_csv(out_ig_t / "image_exports.csv")
         npy_ig0 = np.load(out_ig_t / man_ig.iloc[0]["npy"])
-        # Cohort-normalized Row 0 sits well above 0 (narrow sub-band) with padded cells at 255
+        # TRAIN-bound scaled Row 0 sits well above 0 (narrow sub-band) with padded cells at 255;
+        # verify against independent TRAIN-bound oracle and confirm Row 1 keeps unclipped extrema
+        train_z = igtd_fit.transformer.transform(igtd_train_df.iloc[:, :-1])
+        train_lo, train_hi = float(train_z.min()), float(train_z.max())
+        self.assertEqual(igtd_fit.intensity_bounds_, (train_lo, train_hi))
+        sub_z = igtd_fit.transformer.transform(subrange_df.iloc[:, :-1])
+        perm = igtd_fit.index[igtd_fit.min_id, :].astype(int)
+        expected_ig0 = np.full((3, 3), 255.0, dtype=np.float64)
+        expected_ig0[igtd_fit.coordinate] = 255.0 - (sub_z[0, perm] - train_lo) / (train_hi - train_lo) * 255.0
+        np.testing.assert_allclose(npy_ig0, expected_ig0, rtol=0.0, atol=1e-12)
         self.assertGreater(float(npy_ig0.min()), 50.0)
         self.assertAlmostEqual(float(npy_ig0.max()), 255.0, places=12)
+        npy_ig1 = np.load(out_ig_t / man_ig.iloc[1]["npy"])
+        self.assertLess(float(npy_ig1.min()), 0.0)
+        self.assertGreater(float(npy_ig1.max()), 255.0)
 
         png_ig0_f = _decode_png(out_ig_f / man_ig.iloc[0]["png"])
         png_ig0_t = _decode_png(out_ig_t / man_ig.iloc[0]["png"])
-        # Legacy autoscale stretches Row 0 min down to black (0); fixed [0, 255] preserves gray
+        # Explicit png_clip=None autoscales Row 0 min down to black (0); fixed [0, 255] preserves gray
         self.assertEqual(int(png_ig0_f[..., :3].min()), 0)
         self.assertGreater(int(png_ig0_t[..., :3].min()), 50)
 
@@ -858,7 +870,7 @@ class TestClip01BarRange01(unittest.TestCase):
         self.assertFalse(mut_dir.exists())
         self.assertTrue(fitted_mut._fitted)
 
-        # 8. Signature inspection: positional params preserved, only png_clip kw-only
+        # 8. Signature inspection: positional params preserved; kw-only png_clip plus the admitted relocation options
         expected_positional = {
             MappingMethod: ["self", "problem", "verbose", "transformer", "format", "zoom", "cmap"],
             ParamImageMethod: [
@@ -905,11 +917,23 @@ class TestClip01BarRange01(unittest.TestCase):
                 ["png_clip", "relocate", "relocate_metric"]
                 if cls is TINTO
                 else ["png_clip", "relocate_metric"]
-                if cls in (DeepInsight, Fotomics)
+                if cls in (ParamImageMethod, DeepInsight, Fotomics)
                 else ["png_clip"]
             )
             self.assertEqual(kw, expected_kw, f"Keyword-only drift in {cls.__name__}")
-            self.assertIsNone(sig.parameters["png_clip"].default)
+            if cls is IGTD:
+                # Phase I: IGTD uses a private non-persisted sentinel default for png_clip
+                # resolving to 'auto' on png/both and None on npy; explicit None disables clipping.
+                default_val = sig.parameters["png_clip"].default
+                self.assertIsNotNone(default_val)
+                self.assertIs(type(default_val), object)
+                self.assertEqual(IGTD(format="png").png_clip, "auto")
+                self.assertEqual(IGTD(format="both").png_clip, "auto")
+                self.assertIsNone(IGTD(format="npy").png_clip)
+                self.assertIsNone(IGTD(format="png", png_clip=None).png_clip)
+                self.assertIsNone(IGTD(format="both", png_clip=None).png_clip)
+            else:
+                self.assertIsNone(sig.parameters["png_clip"].default)
             self.assertNotIn("png_range", sig.parameters)
             if cls is TINTO:
                 self.assertIsNone(sig.parameters["relocate"].default)

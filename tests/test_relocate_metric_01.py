@@ -50,9 +50,12 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 from scipy.optimize import linear_sum_assignment
+from sklearn.decomposition import PCA
 
 import TINTOlib.utils.assigner as assigner_module
 import TINTOlib.utils.constants as constants
+import TINTOlib.utils.coordinates as coordinates_module
+import TINTOlib.utils.image_io as image_io_module
 import TINTOlib.tinto as tinto_module
 import TINTOlib.utils.relocate as relocate_module
 import TINTOlib.utils.relocate_metric as metric_module
@@ -1246,8 +1249,13 @@ class RelocateMetricSolverTests(unittest.TestCase):
 
     def test_rm_s06_greedy_backend_absence_is_the_same_lazy_error_with_a_metric(self):
         messages = []
+        from TINTOlib.utils import _greedy_assignment
+
         for metric in (None, "euclidean"):
-            with patch.dict(sys.modules, {"asymmetric_greedy_search": None}):
+            with (
+                patch.object(_greedy_assignment, "_numba_kernels", _greedy_assignment._numba_kernels.__wrapped__),
+                patch.dict(sys.modules, {"numba": None}),
+            ):
                 with self.assertRaises(ImportError) as caught:
                     self.solve(metric, solver="greedy")
             messages.append(str(caught.exception))
@@ -1644,11 +1652,16 @@ class RelocateMetricEncoderTests(_EncoderFixtures):
                     self.assertEqual(changed, ["_relocate_fit_mode"])
 
     def test_rm_e14_greedy_without_the_backend_fails_the_same_way_with_a_metric(self):
+        from TINTOlib.utils import _greedy_assignment
+
         for cls in (DeepInsight, Fotomics):
             messages = []
             for metric in (None, "euclidean"):
                 with self.subTest(cls=cls.__name__, metric=metric):
-                    with patch.dict(sys.modules, {"asymmetric_greedy_search": None}):
+                    with (
+                        patch.object(_greedy_assignment, "_numba_kernels", _greedy_assignment._numba_kernels.__wrapped__),
+                        patch.dict(sys.modules, {"numba": None}),
+                    ):
                         with self.assertRaises(ImportError) as caught:
                             self.fit_param(cls, metric, relocate="greedy")
                     messages.append(str(caught.exception))
@@ -1811,6 +1824,54 @@ class RelocateMetricPersistenceTests(_EncoderFixtures):
                     for key in before:
                         self.assertIs(before[key], after[key], key)
 
+            # A fitted receiver that holds a certified relevance view: a rejected load leaves every attribute,
+            # identity and view untouched, and reads the saved state exactly once.
+            fitted, _ = self.fitted_donor(cls, "sqeuclidean")
+            rejected = dict(mutations)
+            rejected["bad_fitted_type"] = {"_fitted": "yes"}
+            rejected["bad_format_type"] = {"format": 5}
+            rejected["png_clip_with_npy"] = {"png_clip": (0.0, 1.0), "format": "npy"}
+            if cls is DeepInsight:
+                rejected["unknown_algorithm_rd"] = {"_DeepInsight__algorithm_rd": "UMAP"}
+            for label, changes in rejected.items():
+                with self.subTest(cls=cls.__name__, case=label, receiver="fitted"):
+                    state = state_without(path)
+                    state.update(changes)
+                    bad = self.root / f"{cls.__name__}_{label}_onto_fitted.pkl"
+                    write_state(bad, state)
+                    view = None
+                    if cls is not TINTO:
+                        self.assertEqual(fitted._coord02_relevance_provenance, (1, "lsa", "avg"))
+                        view = fitted.feature_relevance_
+                        self.assertIsNotNone(view)
+                    before = dict(vars(fitted))
+                    with patch.object(
+                        image_io_module, "_load_hyperparameters_dict",
+                        wraps=image_io_module._load_hyperparameters_dict,
+                    ) as reads:
+                        with self.assertRaises((ValueError, TypeError)):
+                            fitted.loadHyperparameters(str(bad))
+                    self.assertEqual(reads.call_count, 1)
+                    self.assertEqual(list(vars(fitted)), list(before))
+                    for key in before:
+                        self.assertIs(before[key], vars(fitted)[key], key)
+                    if view is not None:
+                        pd.testing.assert_frame_equal(view, fitted.feature_relevance_)
+
+            # A failure after the overlay has started is different: the exception passes through unchanged
+            # and the relevance view is withdrawn.
+            if cls is not TINTO:
+                with self.subTest(cls=cls.__name__, case="late_overlay_failure"):
+                    good = self.root / f"{cls.__name__}_fitted_receiver.pkl"
+                    fitted.saveHyperparameters(str(good))
+                    boom = RuntimeError("late overlay")
+                    with patch.object(coordinates_module, "check_persisted_coord_flag", side_effect=boom):
+                        with self.assertRaises(RuntimeError) as raised:
+                            fitted.loadHyperparameters(str(good))
+                    self.assertIs(raised.exception, boom)
+                    self.assertIsNone(fitted._coord02_relevance_provenance)
+                    self.assertIsNone(fitted.feature_relevance_)
+
     def test_rm_p05_png_bridge_coexists_with_the_metric_key(self):
         for cls in (TINTO, DeepInsight, Fotomics):
             donor = build_model(cls, "chebyshev")
@@ -1934,6 +1995,51 @@ print(json.dumps(out))
 BASE_WORKER_TIMEOUT_S = 600  # hang guard of one BASE subprocess, not an execution budget
 
 
+def x1_tinto_optimum(pixels):
+    """Independent E2 cost table of F-X1, its exhaustive minimum and whether only one injection reaches it."""
+    z = PCA(n_components=2, random_state=1).fit(X1.T).transform(X1.T)
+    centered = z - z.mean(axis=0, keepdims=True)
+    maxi = math.ceil(float(np.sqrt((centered * centered).sum(axis=1)).max()))
+    q = np.abs((centered - np.array([-maxi, maxi], dtype=np.float64)) / (2.0 * maxi) * (pixels - 1))
+    cells = np.array([(r, c) for r in range(pixels) for c in range(pixels)], dtype=np.float64)
+    table = ((q[:, None, :] - cells[None, :, :]) ** 2).sum(axis=2)
+    costs = [float(sum(table[i, j] for i, j in enumerate(chosen)))
+             for chosen in itertools.permutations(range(pixels * pixels), X1.shape[1])]
+    best = min(costs)
+    optima = sum(math.isclose(c, best, rel_tol=1e-12, abs_tol=1e-12) for c in costs)
+    return table, best, optima == 1
+
+
+def assert_tinto_tie_exports(case, got, want, got_layout, want_layout, frame, shape):
+    """Two different optimal TINTO layouts of the same data: each export must follow its own layout."""
+    assert_export_schema(case, got, frame, shape, 0.0)
+    assert_export_schema(case, want, frame, shape, 0.0)
+    values = frame.to_numpy()
+    for snapshot, layout in ((got, got_layout), (want, want_layout)):
+        positions = snapshot["features_positions.csv"]["table"]
+        case.assertEqual(positions[["row", "column"]].values.tolist(), layout)
+        for index in range(len(frame)):
+            raster = np.zeros(shape, dtype=np.float64)
+            for feature, (r, c) in enumerate(layout):
+                raster[r, c] = values[index, feature]
+            np.testing.assert_array_equal(snapshot[f"npy/images/{index:06d}.npy"]["array"], raster)
+    cells = [(r, c) for r in range(shape[0]) for c in range(shape[1])]
+    free_got = [cell for cell in cells if list(cell) not in got_layout]
+    free_want = [cell for cell in cells if list(cell) not in want_layout]
+    for index in range(len(frame)):
+        name = f"png/images/{index:06d}.png"
+        a, b = got[name], want[name]
+        case.assertEqual((a["mode"], a["size"]), (b["mode"], b["size"]), name)
+        for (r, c), (u, v) in zip(got_layout, want_layout):
+            np.testing.assert_array_equal(a["pixels"][r, c], b["pixels"][u, v], err_msg=name)
+        for r, c in free_got:
+            np.testing.assert_array_equal(a["pixels"][r, c], b["pixels"][free_want[0]], err_msg=name)
+        for r, c in free_want:
+            np.testing.assert_array_equal(b["pixels"][r, c], b["pixels"][free_want[0]], err_msg=name)
+    for name in ("image_exports.csv", "unsupervised.csv"):
+        case.assertEqual(got[name]["bytes"], want[name]["bytes"], name)
+
+
 class RelocateMetricBaseDifferentialTests(unittest.TestCase):
     def setUp(self):
         raw = os.environ.get(BASE_ENV, "").strip()
@@ -2023,13 +2129,34 @@ class RelocateMetricBaseDifferentialTests(unittest.TestCase):
                 base = self.run_base(payload)
                 base_exports = export_snapshot(base_folder)
                 log_hashes(f"D01/{cls}/{relocate}/base", base_exports)
+                candidates = {}
                 for label, extra in (("omitted", {}), ("explicit_none", {"relocate_metric": None})):
                     layout, exports = self.candidate_encode(
                         cls, dict(kwargs, **extra), data, self.root / f"cand_{cls}_{relocate}_{label}", geometry
                     )
                     log_hashes(f"D01/{cls}/{relocate}/{label}", exports)
-                    self.assertEqual(layout, base["layout"])
-                    assert_exports_equal(self, exports, base_exports, data, shape, 0.0 if cls == "TINTO" else None)
+                    candidates[label] = (layout, exports)
+                target = 0.0 if cls == "TINTO" else None
+                # Omitted and explicit None are the same configuration: always exact, ties included.
+                self.assertEqual(candidates["explicit_none"][0], candidates["omitted"][0])
+                assert_exports_equal(self, candidates["explicit_none"][1], candidates["omitted"][1], data, shape,
+                                     target)
+                # Only the active TINTO route can legitimately leave the BASE layout: it now solves in canonical
+                # content order, so a non-unique optimum may be broken differently. DI/FT keep exact parity here
+                # (winners are strict and the two losers keep their relative order under the canonical one).
+                table, best, unique = (x1_tinto_optimum(3) if cls == "TINTO" and relocate == "lsa"
+                                       else (None, None, True))
+                for label, (layout, exports) in candidates.items():
+                    if unique:
+                        self.assertEqual(layout, base["layout"])
+                        assert_exports_equal(self, exports, base_exports, data, shape, target)
+                        continue
+                    for side in (layout, base["layout"]):
+                        self.assertEqual(len({tuple(p) for p in side}), X1.shape[1])
+                        self.assertTrue(all(0 <= r < 3 and 0 <= c < 3 for r, c in side))
+                        cost = float(sum(table[i, r * 3 + c] for i, (r, c) in enumerate(side)))
+                        self.assertTrue(math.isclose(cost, best, rel_tol=1e-12, abs_tol=1e-12), (label, cost, best))
+                    assert_tinto_tie_exports(self, exports, base_exports, layout, base["layout"], data, shape)
 
     def test_rm_p03b_states_saved_by_base_load_with_a_none_metric(self):
         state_dir = self.root / "base_states"

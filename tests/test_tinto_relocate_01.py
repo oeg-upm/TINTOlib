@@ -48,9 +48,12 @@ import warnings
 from pathlib import Path
 from unittest.mock import patch
 
+import matplotlib
 import numpy as np
 import pandas as pd
+from matplotlib.colors import Normalize
 from PIL import Image
+from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
 from sklearn.preprocessing import MinMaxScaler
 
@@ -303,6 +306,32 @@ def _bruteforce_min_sqeuclidean(q: np.ndarray, pixels: int) -> tuple[float, np.n
     return best_cost, grid[best_cols].astype(np.int64)
 
 
+def _canonical_float_column_digest(column) -> bytes:
+    """Independent restatement of the documented content key of one float64 TRAIN column."""
+    values = np.array(column, dtype="<f8", copy=True)
+    values[values == 0] = 0.0  # -0.0 and +0.0 are the same content
+    header = b"TINTOlib.relocate.col/v1\0" + b"<f8" + b"\0ndim=1\0len=%d\0" % values.shape[0]
+    return hashlib.sha256(header + values.tobytes()).digest()
+
+
+def _optimal_assignment(cost) -> tuple:
+    """Independent minimum of one rectangular assignment problem and whether another optimum exists."""
+    rows, cols = linear_sum_assignment(cost)
+    best = float(cost[rows, cols].sum())
+    unique = True
+    for r, c in zip(rows, cols):
+        forbidden = np.array(cost, dtype=np.float64, copy=True)
+        forbidden[r, c] = np.inf
+        try:
+            alt_rows, alt_cols = linear_sum_assignment(forbidden)
+        except ValueError:
+            continue
+        if math.isclose(float(forbidden[alt_rows, alt_cols].sum()), best, rel_tol=1e-12, abs_tol=1e-12):
+            unique = False
+            break
+    return best, unique
+
+
 class _CountingStripColumnsNumpyTransformer:
     """Custom transformer returning a raw ndarray and counting transform() invocations."""
 
@@ -411,7 +440,9 @@ _R02_OPTION_B_FIXTURE_SHA256 = {
     "synth_di_ft_10f_probe.csv": "5de4f8cb56e92c4edcc7106d666d0bcae40a8d0e7eeace6ab50ec4b3aaeb3a2e",
 }
 _R02_OPTION_B_PROFILE = {
-    "python": "3.14.10",
+    # Prospective validation profile (CPython 3.14.11). The DIFT-C16 authority above was recorded on 3.14.10
+    # and is not reclassified.
+    "python": "3.14.11",
     "system": "Darwin",
     "machine": "arm64",
     "numpy": "2.5.5",
@@ -808,6 +839,171 @@ def _r02_option_b_check(base_name, model, base_coords, fixtures_dir: Path, bd: P
     return checked, failures
 
 
+# Initial collision problem of the two affected roots, transcribed from the DIFT-C16 authority: anchor pixel and
+# relevance of each feature, and the recorded optimum. Canonical content order (RELOCATE-TIE) may choose another
+# member of the same optimum; only that case is accepted besides the exact historical Option B layout.
+_R02_OPTION_B_PROBLEM = {
+    "di_bin_true_lsa": {
+        "anchors": [[0, 3], [0, 3], [3, 2], [3, 2], [0, 0], [0, 0], [1, 2], [2, 2], [2, 2], [1, 3]],
+        "relevance": [1.1174846344490172, 1.1173435811769021, 1.3322565389111993, 1.3329696737903718, 2.0,
+                      1.996684885362019, 1.0, 1.0809523904830824, 1.2910952964322682, 1.4161842158020157],
+        "cost": 5.527237395933203,
+    },
+    "ft_bindig_true_lsa": {
+        "anchors": [[3, 1], [2, 1], [1, 1], [1, 0], [0, 3], [1, 1], [0, 0], [1, 2], [1, 1], [2, 1]],
+        "relevance": [1.1542132369368276, 1.078144406690497, 1.121697214359251, 1.076905433508725,
+                      1.3263138822990233, 1.0, 1.3263138822990233, 1.076905433508725, 1.121697214359251,
+                      1.078144406690497],
+        "cost": 4.199841621049748,
+    },
+}
+
+
+def _r02_layout_of(coordinates: dict) -> list:
+    return [[int(r), int(c)] for r, c in zip(coordinates["row"], coordinates["column"])]
+
+
+def _r02_relevance_optimum(anchors, weights, dim) -> tuple:
+    """Independent optimum of the collision problem (one maximal keeper per pixel) and whether it is unique."""
+    groups = {}
+    for index, anchor in enumerate(anchors):
+        groups.setdefault(tuple(anchor), []).append(index)
+    keepers = set()
+    tied_keepers = False
+    for members in groups.values():
+        top = max(weights[i] for i in members)
+        best = [i for i in members if weights[i] == top]
+        tied_keepers = tied_keepers or len(best) > 1
+        keepers.add(best[0])  # which maximal member stays does not change the optimum
+    losers = [i for i in range(len(anchors)) if i not in keepers]
+    if not losers:
+        return 0.0, not tied_keepers
+    free = [(r, c) for r in range(dim) for c in range(dim) if (r, c) not in groups]
+    cost = np.array([[weights[i] * (abs(anchors[i][0] - r) + abs(anchors[i][1] - c)) for r, c in free]
+                     for i in losers], dtype=np.float64)
+    best, unique = _optimal_assignment(cost)
+    return best, unique and not tied_keepers
+
+
+def _r02_log_scaled(train: pd.DataFrame, probe: pd.DataFrame) -> np.ndarray:
+    """Restate the LogScaler recipe (the Fotomics default) from the TRAIN matrix, without the product class."""
+    fit_values = np.asarray(train, dtype=np.float64)
+    values = np.asarray(probe, dtype=np.float64)
+    if not (np.isfinite(fit_values).all() and np.isfinite(values).all()):
+        raise AssertionError("the LogScaler oracle is defined here for finite fixtures only")
+    offset = np.abs(fit_values.min(axis=0))
+    top = float(np.log(fit_values + offset + 1.0).max())
+    if not top > 0.0:
+        raise AssertionError("degenerate TRAIN matrix: the LogScaler global maximum is not positive")
+    return np.clip(np.log(np.maximum(values + offset + 1.0, 1.0)) / top, 0.0, 1.0)
+
+
+def _r02_option_b_tie_check(base_name, model, anchor_model, base_coords, fixtures_dir: Path, bd: Path, cd: Path,
+                            train: pd.DataFrame, probe: pd.DataFrame) -> tuple:
+    """Admissible-optimum check for an Option B branch whose layout differs from the historical one."""
+    expected = _R02_OPTION_B_EXPECTED[base_name]
+    problem = _R02_OPTION_B_PROBLEM[base_name]
+    checked = []
+    failures = []
+
+    def need(criterion, want, got):
+        checked.append(criterion)
+        if want != got:
+            failures.append({"criterion": criterion, "expected": want, "observed": got})
+
+    need("fixture_sha256", _R02_OPTION_B_FIXTURE_SHA256,
+         {name: _sha256_file(fixtures_dir / name) for name in _R02_OPTION_B_FIXTURE_SHA256})
+    need("core_profile", _R02_OPTION_B_PROFILE, _r02_profile())
+    need("effective_config", expected["config"], _canonicalize_with_types({
+        "class": type(model).__name__, "relocate": model._relocate, "algorithm_opt": model._algorithm_opt,
+        "assignment_method": model._assignment_method, "group_method": model._group_method,
+        "image_dim": model._image_dim, "random_seed": model._random_seed, "problem": model.problem,
+        "zoom": model.zoom, "format": model.format, "cmap": model.cmap, "png_clip": False if model.png_clip is None else model.png_clip,
+        "transformer": type(model.transformer).__name__,
+    }))
+
+    frame = model.coordinates_
+    values = _canonicalize_with_types(frame.to_dict(orient="list"))
+    need("coordinate_columns", expected["coordinate_columns"], list(frame.columns))
+    need("coordinate_dtypes", expected["coordinate_dtypes"], [str(t) for t in frame.dtypes])
+    independent_of_layout = lambda table: {k: v for k, v in table.items() if k not in _R02_LAYOUT_COLUMNS}
+    need("coordinates_not_depending_on_layout", independent_of_layout(expected["coordinates"]),
+         independent_of_layout(values))
+    need("coordinates_not_depending_on_layout_vs_base", independent_of_layout(base_coords),
+         independent_of_layout(values))
+    need("spatial_metadata", expected["spatial_metadata"], _canonicalize_with_types(model.spatial_metadata_))
+
+    anchors = [[int(v) for v in row] for row in np.asarray(anchor_model._features_positions)]
+    need("initial_anchors", problem["anchors"], anchors)
+    relevance = np.asarray(model._features_relevance, dtype=np.float64).ravel()
+    need("relevance", True, relevance.shape == (len(problem["relevance"]),) and bool(
+        np.allclose(relevance, problem["relevance"], rtol=1e-12, atol=0.0)))
+
+    dim = 4
+    anchors, weights = problem["anchors"], problem["relevance"]
+    layout = _r02_layout_of(values)
+    optimum, unique = _r02_relevance_optimum(anchors, weights, dim)
+    need("divergence_is_a_tie_between_optima", False, unique)
+    need("layout_injective_in_grid", True, len(layout) == len(anchors)
+         and len({tuple(p) for p in layout}) == len(layout)
+         and all(0 <= r < dim and 0 <= c < dim for r, c in layout))
+    occupied = {tuple(a) for a in anchors}
+    kept = {}
+    infeasible = []
+    for index, (anchor, position) in enumerate(zip(anchors, layout)):
+        if position == anchor:
+            kept[tuple(anchor)] = index
+        elif tuple(position) in occupied:
+            infeasible.append(f"feature {index} moved to an initially occupied pixel")
+    for anchor in sorted(occupied):
+        top = max(w for a, w in zip(anchors, weights) if tuple(a) == anchor)
+        if anchor not in kept or weights[kept[anchor]] != top:
+            infeasible.append(f"pixel {anchor} does not keep a feature of maximal relevance")
+    need("feasibility", [], infeasible)
+    cost = sum(w * (abs(a[0] - p[0]) + abs(a[1] - p[1])) for a, p, w in zip(anchors, layout, weights))
+    need("cost_is_independent_optimum", True, math.isclose(cost, optimum, rel_tol=1e-12, abs_tol=1e-12))
+    need("cost_is_historical_optimum", True, math.isclose(cost, problem["cost"], rel_tol=1e-12, abs_tol=1e-12))
+
+    wanted_files = sorted(list(expected["csv_sha256"]) + [s[k] for s in expected["samples"] for k in ("npy", "png")])
+    need("candidate_file_set", wanted_files, sorted(p.relative_to(cd).as_posix() for p in cd.rglob("*") if p.is_file()))
+    for name in sorted(expected["csv_sha256"]):
+        need(f"base_reference:{name}", expected["base_csv_sha256"][name], _sha256_file(bd / name))
+    for name in ("image_exports.csv", "classification.csv"):
+        need(f"bytes_equal_to_base:{name}", True, (bd / name).read_bytes() == (cd / name).read_bytes())
+    positions = pd.read_csv(cd / "features_positions.csv")
+    need("features_positions_csv_layout", layout,
+         _r02_layout_of({"row": positions["row"].tolist(), "column": positions["column"].tolist()}))
+
+    manifest = pd.read_csv(bd / "image_exports.csv")
+    need("sample_routes", [[s["npy"], s["png"]] for s in expected["samples"]],
+         [[str(row["npy"]), str(row["png"])] for _, row in manifest.iterrows()])
+
+    features, holdout = train.drop(columns=["target"]), probe.drop(columns=["target"])
+    # Each class keeps its own default recipe; "effective_config" above checks the fitted class against it.
+    recipe = expected["config"]["transformer"]
+    need("oracle_recipe_known", True, recipe in ("LogScaler", "MinMaxScaler"))
+    if recipe == "LogScaler":
+        scaled = _r02_log_scaled(features, holdout)
+    else:
+        scaled = np.asarray(MinMaxScaler().fit(features).transform(holdout), dtype=np.float64)
+    gray = matplotlib.colormaps["gray"]
+    for i, sample in enumerate(expected["samples"]):
+        for kind, load in (("npy", np.load), ("png", _decode_png)):
+            reference = load(bd / sample[kind])
+            need(f"base_reference:{sample[kind]}:content_sha256", sample[f"base_{kind}_sha256"], _sha256_array(reference))
+        raster = np.zeros((dim, dim), dtype=np.float64)
+        for feature, (r, c) in enumerate(layout):
+            raster[r, c] = scaled[i, feature]
+        array = np.load(cd / sample["npy"])
+        need(f"candidate:{sample['npy']}:raster", True,
+             str(array.dtype) == "float64" and array.shape == (dim, dim)
+             and bool(np.allclose(array, raster, rtol=0.0, atol=1e-12)))
+        rendered = gray(Normalize(vmin=float(array.min()), vmax=float(array.max()))(array), bytes=True)
+        need(f"candidate:{sample['png']}:render_of_npy", True,
+             bool(np.array_equal(_decode_png(cd / sample["png"]), rendered)))
+    return checked, failures
+
+
 class TestTintoRelocate01(unittest.TestCase):
     """Core profile synthetic test suite for TINTO-RELOCATE-01 (groups R01..R09)."""
 
@@ -1115,11 +1311,23 @@ print(json.dumps({"specs": summary, "_base_provenance": _collect_base_provenance
             ev.append_record("equivalences", spec_rec)
             if option_b:
                 # Differences from BASE are intentional here; only unmet expectations are discrepancies.
-                checked, failures = _r02_option_b_check(
-                    base_name, m, base_summary[base_name]["coords"], fdir, bd, cd)
+                historical_layout = (_r02_layout_of(cand_coords)
+                                     == _r02_layout_of(_R02_OPTION_B_EXPECTED[base_name]["coordinates"]))
+                if historical_layout:
+                    checked, failures = _r02_option_b_check(
+                        base_name, m, base_summary[base_name]["coords"], fdir, bd, cd)
+                else:
+                    anchor_cls, method = ((DeepInsight, "bin") if base_name.startswith("di_")
+                                          else (Fotomics, "bin_digitize"))
+                    anchor_model = anchor_cls(image_dim=4, problem="classification", assignment_method=method,
+                                              relocate=None, format="both", random_seed=1)
+                    anchor_model.fit(tr)
+                    checked, failures = _r02_option_b_tie_check(
+                        base_name, m, anchor_model, base_summary[base_name]["coords"], fdir, bd, cd, tr, pr)
                 ev.append_record("option_b_checks", {
                     "base_name": base_name,
                     "cand_name": cand_name,
+                    "route": "historical_option_b_layout" if historical_layout else "tie_between_optima",
                     "oracle": _R02_OPTION_B_ORACLE,
                     "expected": _R02_OPTION_B_EXPECTED[base_name],
                     "criteria_checked": checked,
@@ -1260,7 +1468,29 @@ print(json.dumps({"specs": summary, "_base_provenance": _collect_base_provenance
         m_tie_2.fit(df_sym)
         self.assertTrue(np.array_equal(m_tie_1.pos_pixel_caract, m_tie_2.pos_pixel_caract))
         e2_sym = TintoPcaRelocator(pixels=3, random_seed=1).fit(sym_vals)
-        self.assertTrue(np.array_equal(m_tie_1.pos_pixel_caract, e2_sym.coords_))
+        # Intentional exact ties: the historical adapter solves in input column order and the product in
+        # canonical content order, so their coordinates may differ. Both must reach the same global minimum.
+        q_sym = np.asarray(e2_sym.continuous_coords_, dtype=np.float64)
+        grid_sym = np.array([(r, c) for r in range(3) for c in range(3)], dtype=np.float64)
+        cost_sym = cdist(q_sym, grid_sym, metric="sqeuclidean")
+        sym_coords = np.asarray(m_tie_1.pos_pixel_caract)
+        self.assertEqual(sym_coords.shape, (4, 2))
+        self.assertTrue(np.issubdtype(sym_coords.dtype, np.integer))
+        self.assertTrue(bool(((sym_coords >= 0) & (sym_coords < 3)).all()))
+        self.assertEqual(len(np.unique(sym_coords, axis=0)), 4)
+        sym_cost = float(cost_sym[np.arange(4), sym_coords[:, 0] * 3 + sym_coords[:, 1]].sum())
+        bf_sym_cost, _ = _bruteforce_min_sqeuclidean(q_sym, pixels=3)
+        self.assertAlmostEqual(sym_cost, bf_sym_cost, places=12)
+        self.assertAlmostEqual(sym_cost, e2_sym.assignment_cost_, places=12)
+        # Canonical identity, recomputed here from the documented contract: solver rows follow the SHA-256 of
+        # each TRAIN column (header, little-endian float64 bytes, -0.0 as +0.0); the adapter geometry is reused.
+        digests = [_canonical_float_column_digest(sym_vals[:, j]) for j in range(4)]
+        self.assertEqual(len(set(digests)), 4)
+        order = np.array(sorted(range(4), key=digests.__getitem__), dtype=np.int64)
+        rows, cols = linear_sum_assignment(cost_sym[order])
+        expected_sym = np.empty((4, 2), dtype=np.int64)
+        expected_sym[order[rows]] = grid_sym[cols].astype(np.int64)
+        self.assertTrue(np.array_equal(sym_coords, expected_sym))
 
         # D. Global LSAP vs singleton-fixed heuristic (pixels=2 full bijection F=4=P)
         cascade_X = np.array([
@@ -1289,7 +1519,10 @@ print(json.dumps({"specs": summary, "_base_provenance": _collect_base_provenance
         self.assertLess(bf_q_cost, fixed_cost - 0.1)
         self.assertFalse(np.array_equal(bf_q_coords[2], np.array([0, 1])))
         ev.set_section("ties_and_global_cascade", {
-            "ties_deterministic_equal_e2": True,
+            "ties_deterministic_and_optimal": True,
+            "ties_cost": sym_cost,
+            "ties_bf_cost": bf_sym_cost,
+            "ties_equal_e2_coords": bool(np.array_equal(sym_coords, e2_sym.coords_)),
             "cascade_cost": cas_cost,
             "cascade_bf_cost": bf_cas_cost,
             "analytical_global_lsap_cost": bf_q_cost,
@@ -1426,8 +1659,27 @@ print(json.dumps({"specs": summary, "_base_provenance": _collect_base_provenance
             ).fit(X_tr_eff)
             v04_imgs = v04.transform(X_pr_eff)
 
-            coords_eq = bool(np.array_equal(m.pos_pixel_caract, v04.relocator.coords_))
-            self.assertTrue(coords_eq)
+            # Canonical content order may pick another optimum when the assignment has ties. Exact parity with
+            # the reference is required when its optimum is unique; otherwise the layout must be an optimum of the
+            # same problem, and the reference convolution is then applied to that same layout.
+            q_blur = np.asarray(v04.relocator.tinto_scaled_cont_, dtype=np.float64)
+            grid_blur = np.array([(r, c) for r in range(12) for c in range(12)], dtype=np.float64)
+            cost_blur = cdist(q_blur, grid_blur, metric="sqeuclidean")
+            best_cost, unique_optimum = _optimal_assignment(cost_blur)
+            layout = np.asarray(m.pos_pixel_caract)
+            self.assertEqual(layout.shape, (12, 2))
+            self.assertTrue(np.issubdtype(layout.dtype, np.integer))
+            self.assertTrue(bool(((layout >= 0) & (layout < 12)).all()))
+            self.assertEqual(len(np.unique(layout, axis=0)), 12)
+            layout_cost = float(cost_blur[np.arange(12), layout[:, 0] * 12 + layout[:, 1]].sum())
+            self.assertTrue(math.isclose(layout_cost, best_cost, rel_tol=1e-12, abs_tol=1e-12),
+                            f"layout cost {layout_cost!r} != independent optimum {best_cost!r}")
+            coords_eq = bool(np.array_equal(layout, v04.relocator.coords_))
+            if unique_optimum:
+                self.assertTrue(coords_eq)
+            elif not coords_eq:
+                v04.active_coords = [(int(r), int(c)) for r, c in layout]
+                v04_imgs = v04.transform(X_pr_eff)
             meta = m.spatial_metadata_
             cdf = m.coordinates_
             self.assertFalse(meta["has_anchor_collisions"])
@@ -1465,6 +1717,9 @@ print(json.dumps({"specs": summary, "_base_provenance": _collect_base_provenance
                 "option": opt,
                 "use_scaler": use_scaler,
                 "coords_exact_equal": coords_eq,
+                "reference_optimum_unique": unique_optimum,
+                "layout_cost": layout_cost,
+                "independent_optimum": best_cost,
                 "tolerance_policy": "atol=1e-12, rtol=0.0 (floating-point submatrix blur accumulation)",
                 "max_abs_diff": max_abs_diff,
                 "samples": sample_stats,
@@ -2075,8 +2330,8 @@ print(json.dumps({
     def test_r08_optional_greedy_absence_lazy_import_and_prefitted_load(self):
         ev = _ParityEvidenceRecorder("RELOC-R08", self.root)
         self.assertIsNone(
-            importlib.util.find_spec("asymmetric_greedy_search"),
-            "Core profile R08 requires asymmetric_greedy_search to be absent",
+            importlib.util.find_spec("numba"),
+            "Core profile R08 requires the native greedy backend (Numba) to be absent",
         )
 
         df5_tr = _load_fixture("synth_tiny_5f_train.csv")
@@ -2113,7 +2368,7 @@ print(json.dumps({
         with self.assertRaisesRegex(ImportError, r"TINTOlib\[greedy\]"):
             ft_gr_col.fit(df10_tr)
 
-        # 3. Explicit NO-collision precondition on df_sep BEFORE lazy greedy pass without ASG
+        # 3. Explicit NO-collision precondition before the greedy bypass without Numba.
         t_grid = np.linspace(0.0, 1.0, 16)
         sep_arr = np.column_stack([
             t_grid,
@@ -2156,9 +2411,8 @@ print(json.dumps({
         with self.assertRaisesRegex(ImportError, r"TINTOlib\[greedy\]"):
             di_indep.fit(df10_tr)
 
-        # 5. SYNTHETIC PERSISTENCE-ONLY STRUCTURAL FIXTURE (NOT live ASG training; R10 remains HOLD_GREEDY_PROFILE_PENDING):
-        #    Constructs a structurally coherent pre-fitted pickle with relocate='greedy' and _relocate_fit_mode='greedy'
-        #    solely to verify loadHyperparameters + transform + coordinates_ do NOT import ASG/numba.
+        # 5. Synthetic persistence-only fixture, without a live greedy fit.
+        #    A coherent layout tagged greedy must load, transform and answer queries without Numba.
         t_seed = TINTO(problem="classification", pixels=6, blur=False, format="npy", random_seed=1, relocate="lsa")
         t_seed.fit(df5_tr)
         seed_pkl = self.root / "seed_lsa.pkl"
@@ -2179,13 +2433,13 @@ print(json.dumps({
         self.assertEqual(t_g_load.spatial_metadata_["collision_rule"], "none")
 
         ev.set_section("r08_greedy_absence", {
-            "asg_absent_verified": True,
+            "numba_absent_verified": True,
             "di_u_orig_on_df10_tr": di_u_orig,
             "ft_u_orig_on_df10_tr": ft_u_orig,
             "di_u_on_df_sep": 4,
             "ft_u_on_df_sep": 4,
-            "lazy_no_collision_succeeded_without_asg": True,
-            "persistence_fixture_kind": "synthetic_persistence_only_not_asg_fit",
+            "lazy_no_collision_succeeded_without_numba": True,
+            "persistence_fixture_kind": "synthetic_persistence_only_not_greedy_fit",
             "r10_status": "HOLD_GREEDY_PROFILE_PENDING_EXCLUDED",
         })
 
@@ -2694,9 +2948,21 @@ class TestRelocateDeprecation01(unittest.TestCase):
             (None, "greedy", None, "greedy"),
         )
         describe = _DEPR_ORACLE["describe"]
+        # COORD-API-02: loading an unfitted state writes these four private keys as an explicit None, so that no
+        # learned array or relevance certificate of the receiver survives. The constructor does not create them.
+        load_only = ("_coord02_relevance_provenance", "_features_coord", "_features_positions", "_features_relevance")
+
+        def without_load_only(instance, label):
+            state = dict(vars(instance))
+            for key in load_only:
+                self.assertIn(key, state, label)
+                self.assertIsNone(state.pop(key), f"{label}: {key}")
+            return state
+
         for name, cls in self.CLASSES.items():
             donor, _, _ = self._construct(cls, image_dim=8, relocate="greedy")
             canonical_keys = set(vars(donor))
+            self.assertEqual(canonical_keys & set(load_only), set(), name)
 
             # Genuine unfitted state of a legacy construction: save, then load.
             legacy, migration, _ = self._construct(cls, image_dim=8, relocate=False, algorithm_opt="greedy")
@@ -2710,8 +2976,9 @@ class TestRelocateDeprecation01(unittest.TestCase):
             self.assertEqual(caught, [], name)
             self.census["saves"] += 1
             self.census["loads"] += 1
-            self.assertEqual(describe(dict(vars(receiver))), describe(dict(vars(legacy))), name)
-            self.assertEqual(set(vars(receiver)), canonical_keys, name)
+            self.assertEqual(set(vars(legacy)) & set(load_only), set(), name)
+            self.assertEqual(describe(without_load_only(receiver, name)), describe(dict(vars(legacy))), name)
+            self.assertEqual(set(without_load_only(receiver, name)), canonical_keys, name)
 
             # Legacy-shaped states: a genuine unfitted state in which ONLY the two
             # selector fields are rewritten. No fitted result is fabricated.
@@ -2738,7 +3005,7 @@ class TestRelocateDeprecation01(unittest.TestCase):
                 self.census["loads"] += 1
                 self._assert_state(receiver, relocate, algorithm_opt, label)
                 self.assertIs(receiver._fitted, False, label)
-                self.assertEqual(set(vars(receiver)), canonical_keys, label)
+                self.assertEqual(set(without_load_only(receiver, label)), canonical_keys, label)
         self._finish("RELOC-DEPR-R04")
 
     # -- RELOC-DEPR-R05 ------------------------------------------------

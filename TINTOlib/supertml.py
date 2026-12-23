@@ -13,12 +13,15 @@ from PIL import Image, ImageDraw, ImageFont
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 
 # Typing imports
-from typing import Union
+from typing import Any, Dict, Union
 
 from sklearn.preprocessing import MinMaxScaler
 
 # Local application/library imports
-from TINTOlib.abstractImageMethod import AbstractImageMethod
+from TINTOlib.abstractImageMethod import (
+    AbstractImageMethod,
+    _FittedStatePreMutationError,
+)
 import TINTOlib.utils.constants as constants
 
 ###########################################################
@@ -101,51 +104,302 @@ class SuperTML(AbstractImageMethod):
         self.random_seed = random_seed
         self._coord_feature_names = None
         self._coord_state_available = False
+        self._fit_variant = None
+        self._vf_feature_names = None
+        self._vf_importance_estimator = None
+
+    _ALLOWED_VF_IMPORTANCE_ESTIMATORS = (
+        "random_forest_classifier",
+        "random_forest_regressor",
+    )
+
+    @staticmethod
+    def _is_valid_positive_int(value: Any) -> bool:
+        return (
+            not isinstance(value, (bool, np.bool_))
+            and isinstance(value, (int, np.integer))
+            and 1 <= int(value) <= ((1 << 63) - 1)
+        )
+
+    @staticmethod
+    def _normalize_feature_importance_selector(value: Any):
+        """Normalize historically valid SuperTML feature_importance selectors without arbitrary truthiness.
+
+        Accepts Python/NumPy booleans and exact integer 0/1 (Python int or NumPy integer).
+        Returns True, False, or None for unsupported/unaccredited values.
+        """
+        if isinstance(value, (bool, np.bool_)):
+            return bool(value)
+        if isinstance(value, (int, np.integer)):
+            iv = int(value)
+            if iv == 0:
+                return False
+            if iv == 1:
+                return True
+        return None
+
+    @staticmethod
+    def _validate_vf_importances_array(raw_imp: Any) -> np.ndarray:
+        if raw_imp is None or isinstance(raw_imp, (str, bytes, dict, bool, np.bool_)):
+            raise RuntimeError(
+                "SuperTML-VF fitted state is missing valid feature_importances."
+            )
+        if isinstance(raw_imp, np.ndarray):
+            arr = raw_imp
+            if arr.ndim != 1 or arr.size == 0 or arr.dtype.kind not in ("i", "u", "f"):
+                raise RuntimeError(
+                    f"SuperTML-VF feature_importances must be a non-empty 1D real numeric array "
+                    f"(got shape={arr.shape}, dtype={arr.dtype!r})."
+                )
+            out = np.array(arr, dtype=np.float64, order="C", copy=True)
+        else:
+            try:
+                seq = list(raw_imp)
+            except TypeError as exc:
+                raise RuntimeError(
+                    f"SuperTML-VF feature_importances is not a valid 1D sequence "
+                    f"(got {type(raw_imp).__name__})."
+                ) from exc
+            if len(seq) == 0:
+                raise RuntimeError("SuperTML-VF feature_importances must be non-empty.")
+            vals = []
+            for elem in seq:
+                if isinstance(elem, (bool, np.bool_)) or not isinstance(
+                    elem, (int, float, np.integer, np.floating)
+                ):
+                    raise RuntimeError(
+                        "SuperTML-VF feature_importances entries must be real numbers "
+                        f"(got {type(elem).__name__})."
+                    )
+                try:
+                    fval = float(elem)
+                except OverflowError as exc:
+                    raise RuntimeError(
+                        "SuperTML-VF feature_importances contains integer value too large for float64."
+                    ) from exc
+                vals.append(fval)
+            out = np.array(vals, dtype=np.float64, order="C", copy=True)
+
+        if not np.isfinite(out).all() or np.any(out < 0.0):
+            raise RuntimeError(
+                "SuperTML-VF feature_importances must contain finite non-negative values."
+            )
+        return out
+
+    def _reset_private_fit_state(self) -> None:
+        super()._reset_private_fit_state()
+        self._coord_state_available = False
+        self._fit_variant = None
+        self._vf_feature_names = None
+        self._vf_importance_estimator = None
 
     def loadHyperparameters(self, filename='objs.pkl'):
         """Load saved hyperparameters from a trusted pickle file (single deserialization)."""
+        from TINTOlib.utils.coordinates import (
+            _InvalidCoordMetadata,
+            check_persisted_coord_flag,
+            safe_copy_coord_payload,
+            validate_feature_names,
+        )
         from TINTOlib.utils.image_io import _load_hyperparameters_dict
 
-        variables = _load_hyperparameters_dict(filename, type(self).__name__)
+        raw_variables = _load_hyperparameters_dict(filename, type(self).__name__)
 
-        if "format" in variables:
-            loaded_format = variables["format"]
+        if "format" in raw_variables:
+            loaded_format = raw_variables["format"]
             self._validate_format(loaded_format)
         else:
             loaded_format = constants.png_format
 
+        variables = self._normalize_loaded_s_metadata(
+            raw_variables, raw_variables=raw_variables
+        )
+
+        if "_fit_variant" in raw_variables:
+            raw_fv = raw_variables["_fit_variant"]
+            if raw_fv is not None and (type(raw_fv) is not str or raw_fv not in ("EF", "VF")):
+                raise _FittedStatePreMutationError(
+                    "Invalid saved SuperTML state: '_fit_variant' must be 'EF', 'VF', or None "
+                    f"(got {raw_fv!r})."
+                )
+            loaded_fit_variant = raw_fv
+        elif variables["_fitted"]:
+            if "feature_importance" in raw_variables:
+                norm_fi = self._normalize_feature_importance_selector(
+                    raw_variables["feature_importance"]
+                )
+                if norm_fi is not None:
+                    loaded_fit_variant = "VF" if norm_fi else "EF"
+                else:
+                    loaded_fit_variant = None
+            else:
+                has_cols = "columns" in raw_variables
+                has_imp = "feature_importances" in raw_variables
+                has_vf_meta = (
+                    raw_variables.get("_vf_feature_names") is not None
+                    or raw_variables.get("_vf_importance_estimator") is not None
+                )
+                has_ef_coord = (
+                    raw_variables.get("_coord_feature_names") is not None
+                    or raw_variables.get("_coord_state_available") is True
+                )
+                if has_imp and not has_cols and not has_ef_coord:
+                    try:
+                        self._validate_vf_importances_array(raw_variables["feature_importances"])
+                    except RuntimeError:
+                        loaded_fit_variant = None
+                    else:
+                        loaded_fit_variant = "VF"
+                elif has_cols and not has_imp and not has_vf_meta:
+                    loaded_fit_variant = (
+                        "EF" if self._is_valid_positive_int(raw_variables["columns"]) else None
+                    )
+                else:
+                    loaded_fit_variant = None
+        else:
+            loaded_fit_variant = None
+
+        if "_vf_importance_estimator" in raw_variables:
+            raw_est = raw_variables["_vf_importance_estimator"]
+            if raw_est is not None and (
+                type(raw_est) is not str or raw_est not in self._ALLOWED_VF_IMPORTANCE_ESTIMATORS
+            ):
+                raise _FittedStatePreMutationError(
+                    "Invalid saved SuperTML state: '_vf_importance_estimator' must be one of "
+                    f"{self._ALLOWED_VF_IMPORTANCE_ESTIMATORS} or None (got {raw_est!r})."
+                )
+            loaded_vf_est = raw_est
+        else:
+            loaded_vf_est = None
+
+        if "_vf_feature_names" in raw_variables:
+            raw_vf_names = raw_variables["_vf_feature_names"]
+            if raw_vf_names is None:
+                loaded_vf_names = None
+            else:
+                if not isinstance(raw_vf_names, (tuple, list)) or len(raw_vf_names) == 0:
+                    raise _FittedStatePreMutationError(
+                        "Invalid saved SuperTML state: '_vf_feature_names' must be a non-empty "
+                        f"tuple/list or None (got {type(raw_vf_names).__name__})."
+                    )
+                if any(isinstance(elem, _InvalidCoordMetadata) for elem in raw_vf_names):
+                    raise _FittedStatePreMutationError(
+                        "Invalid saved SuperTML state: '_vf_feature_names' contains invalid COORD metadata sentinel."
+                    )
+                expected_vf_len = None
+                if (
+                    "feature_importances" in raw_variables
+                    and raw_variables["feature_importances"] is not None
+                ):
+                    raw_imp = raw_variables["feature_importances"]
+                    if isinstance(raw_imp, np.ndarray):
+                        if raw_imp.ndim != 1 or raw_imp.size == 0:
+                            raise _FittedStatePreMutationError(
+                                "Invalid saved SuperTML state: '_vf_feature_names' cannot match "
+                                f"non-1D or empty feature_importances (shape={raw_imp.shape})."
+                            )
+                        expected_vf_len = int(raw_imp.shape[0])
+                    elif isinstance(raw_imp, (list, tuple)):
+                        if len(raw_imp) == 0:
+                            raise _FittedStatePreMutationError(
+                                "Invalid saved SuperTML state: '_vf_feature_names' cannot match empty feature_importances."
+                            )
+                        expected_vf_len = len(raw_imp)
+                    else:
+                        raise _FittedStatePreMutationError(
+                            "Invalid saved SuperTML state: '_vf_feature_names' cannot match "
+                            f"invalid feature_importances of type {type(raw_imp).__name__}."
+                        )
+                try:
+                    validated_vf_names = validate_feature_names(
+                        raw_vf_names,
+                        owner="saved SuperTML state",
+                        expected_len=expected_vf_len,
+                    )
+                except Exception as exc:
+                    raise _FittedStatePreMutationError(
+                        f"Invalid saved SuperTML state '_vf_feature_names': {exc}"
+                    ) from exc
+                loaded_vf_names = tuple(validated_vf_names)
+        else:
+            loaded_vf_names = None
+
+        if loaded_fit_variant != "VF" and (
+            loaded_vf_est is not None or loaded_vf_names is not None
+        ):
+            raise _FittedStatePreMutationError(
+                "Invalid saved SuperTML state: VF importance metadata requires variant 'VF'."
+            )
+        if (
+            "_fit_variant" in raw_variables
+            and loaded_fit_variant is not None
+            and "feature_importance" in raw_variables
+        ):
+            raw_fi = raw_variables["feature_importance"]
+            norm_fi = self._normalize_feature_importance_selector(raw_fi)
+            if norm_fi is None:
+                raise _FittedStatePreMutationError(
+                    "Invalid saved SuperTML state: 'feature_importance' must be a bool or "
+                    f"exact 0/1 integer when '_fit_variant' is {loaded_fit_variant!r} "
+                    f"(got {raw_fi!r})."
+                )
+            expected_fv = "VF" if norm_fi else "EF"
+            if loaded_fit_variant != expected_fv:
+                raise _FittedStatePreMutationError(
+                    f"Invalid saved SuperTML state: '_fit_variant'={loaded_fit_variant!r} "
+                    f"conflicts with feature_importance={raw_fi!r}."
+                )
+
         for key, val in variables.items():
             setattr(self, key, val)
         self.format = loaded_format
-        from TINTOlib.utils.coordinates import (
-            check_persisted_coord_flag,
-            safe_copy_coord_payload,
-        )
-
-        persisted_flag = check_persisted_coord_flag(variables, "_coord_state_available")
-        loaded_names = (
-            safe_copy_coord_payload(variables["_coord_feature_names"])
-            if "_coord_feature_names" in variables
-            else None
-        )
-        self._coord_feature_names = loaded_names
-        if persisted_flag is False:
+        if not variables["_fitted"]:
+            if "columns" not in raw_variables:
+                self.__dict__.pop("columns", None)
+            if "feature_importances" not in raw_variables:
+                self.__dict__.pop("feature_importances", None)
+            self._fit_transformer_type = None
+            self._fit_variant = None
+            self._vf_importance_estimator = None
+            self._vf_feature_names = None
+            self._coord_feature_names = None
             self._coord_state_available = False
         else:
-            raw_fitted = variables.get("_fitted", False)
-            loaded_fitted = isinstance(raw_fitted, (bool, np.bool_)) and bool(raw_fitted)
-            loaded_fi_present = "feature_importance" in variables
-            loaded_fi = bool(variables.get("feature_importance", False))
-            loaded_cfg_ok = all(
-                k in variables for k in ("columns", "image_pixels", "font_size")
+            if "feature_importance" not in raw_variables and loaded_fit_variant in ("EF", "VF"):
+                self.feature_importance = (loaded_fit_variant == "VF")
+            if "columns" not in raw_variables:
+                self.__dict__.pop("columns", None)
+            if "feature_importances" not in raw_variables:
+                self.__dict__.pop("feature_importances", None)
+            self._fit_variant = loaded_fit_variant
+            self._vf_importance_estimator = loaded_vf_est
+            self._vf_feature_names = loaded_vf_names
+
+            persisted_flag = check_persisted_coord_flag(raw_variables, "_coord_state_available")
+            loaded_names = (
+                safe_copy_coord_payload(raw_variables["_coord_feature_names"])
+                if "_coord_feature_names" in raw_variables
+                else None
             )
-            self._coord_state_available = bool(
-                loaded_fitted
-                and loaded_fi_present
-                and (not loaded_fi)
-                and loaded_cfg_ok
-                and loaded_names is not None
-            )
+            self._coord_feature_names = loaded_names
+            if persisted_flag is False or loaded_fit_variant != "EF":
+                self._coord_state_available = False
+            else:
+                loaded_fitted = bool(variables["_fitted"])
+                loaded_fi_present = "feature_importance" in raw_variables
+                loaded_fi_norm = self._normalize_feature_importance_selector(
+                    raw_variables.get("feature_importance")
+                )
+                loaded_cfg_ok = all(
+                    k in raw_variables for k in ("columns", "image_pixels", "font_size")
+                )
+                self._coord_state_available = bool(
+                    loaded_fitted
+                    and loaded_fi_present
+                    and (loaded_fi_norm is False)
+                    and loaded_cfg_ok
+                    and loaded_names is not None
+                )
 
         if self.verbose:
             print(f"Hyperparameters successfully loaded from {filename}.")
@@ -273,13 +527,25 @@ class SuperTML(AbstractImageMethod):
                 )
             # Calculate the feature importance for SuperTML-VF
             self.calculate_feature_importances(X, Y)
+            self.__dict__.pop("columns", None)
             self._coord_feature_names = None
             self._coord_state_available = False
+            self._fit_variant = "VF"
+            self._vf_feature_names = tuple(x.columns)
+            self._vf_importance_estimator = (
+                "random_forest_classifier"
+                if self.problem in ["supervised", "classification"]
+                else "random_forest_regressor"
+            )
         else:
             # Calculate the number of columns
             self.columns = math.ceil(math.sqrt(X.shape[1]))
+            self.__dict__.pop("feature_importances", None)
             self._coord_feature_names = tuple(x.columns)
             self._coord_state_available = True
+            self._fit_variant = "EF"
+            self._vf_feature_names = None
+            self._vf_importance_estimator = None
 
     def _build_feature_regions_payload(self):
         from TINTOlib.utils.coordinates import (
@@ -392,6 +658,146 @@ class SuperTML(AbstractImageMethod):
         """Read-only defensive dict describing SuperTML-EF nominal grid geometry (NotImplementedError for VF)."""
         _, meta = self._build_feature_regions_payload()
         return meta
+
+    def _validate_vf_importances(self) -> np.ndarray:
+        return self._validate_vf_importances_array(
+            self.__dict__.get("feature_importances", None)
+        )
+
+    @property
+    def fitted_state_(self) -> Dict[str, Any]:
+        """Read-only defensive snapshot of SuperTML-EF nominal layout or SuperTML-VF importances."""
+        from TINTOlib.utils.coordinates import (
+            _InvalidCoordMetadata,
+            copy_label,
+            strict_int,
+            validate_feature_names,
+        )
+
+        self._require_public_fitted()
+        transformer_type = self._resolve_fitted_transformer_type()
+        fv = self.__dict__.get("_fit_variant", None)
+        if fv is None:
+            return {
+                "method": "SuperTML",
+                "transformer_type": transformer_type,
+                "feature_names": None,
+                "feature_regions": None,
+                "spatial_metadata": None,
+                "grid_shape": None,
+                "layout_status": "unavailable",
+                "layout_unavailable_reason": "fit_variant_unavailable",
+                "intensity_bounds": None,
+                "intensity_bounds_status": "not_applicable",
+                "variant": None,
+                "grid_columns": None,
+                "feature_importances": None,
+                "feature_importances_source": None,
+            }
+        if type(fv) is not str or fv not in ("EF", "VF"):
+            raise RuntimeError(f"Invalid SuperTML._fit_variant: {fv!r}.")
+        raw_fi = getattr(self, "feature_importance", None)
+        norm_fi = self._normalize_feature_importance_selector(raw_fi)
+        if norm_fi is None:
+            raise RuntimeError(
+                "Invalid SuperTML.feature_importance flag (expected bool or exact 0/1 integer, "
+                f"got {raw_fi!r})."
+            )
+        cfg_variant = "VF" if norm_fi else "EF"
+        if fv != cfg_variant:
+            raise RuntimeError(
+                f"SuperTML configuration mismatch: fitted as variant {fv!r} but current "
+                f"feature_importance={self.feature_importance!r} selects {cfg_variant!r}; "
+                "refit the encoder."
+            )
+        variant = fv
+
+        if variant == "VF":
+            imp = self._validate_vf_importances()
+            raw_vf_names = self.__dict__.get("_vf_feature_names", None)
+            if raw_vf_names is not None:
+                if not isinstance(raw_vf_names, (tuple, list)) or any(
+                    isinstance(elem, _InvalidCoordMetadata) for elem in raw_vf_names
+                ):
+                    raise RuntimeError(
+                        "Invalid SuperTML._vf_feature_names metadata."
+                    )
+                validated_names = validate_feature_names(
+                    raw_vf_names, owner="SuperTML-VF", expected_len=int(imp.shape[0])
+                )
+                feature_names = tuple(copy_label(v) for v in validated_names)
+            else:
+                feature_names = None
+
+            raw_est = self.__dict__.get("_vf_importance_estimator", None)
+            if raw_est is None:
+                imp_source = "unverified_or_legacy"
+            elif type(raw_est) is str and raw_est in self._ALLOWED_VF_IMPORTANCE_ESTIMATORS:
+                imp_source = raw_est
+            else:
+                raise RuntimeError(
+                    f"Invalid SuperTML._vf_importance_estimator: {raw_est!r}."
+                )
+            return {
+                "method": "SuperTML",
+                "transformer_type": transformer_type,
+                "feature_names": feature_names,
+                "feature_regions": None,
+                "spatial_metadata": None,
+                "grid_shape": None,
+                "layout_status": "not_applicable",
+                "layout_unavailable_reason": "dynamic_observation_dependent_layout",
+                "intensity_bounds": None,
+                "intensity_bounds_status": "not_applicable",
+                "variant": "VF",
+                "grid_columns": None,
+                "feature_importances": imp,
+                "feature_importances_source": imp_source,
+            }
+
+        has_flag = hasattr(self, "_coord_state_available")
+        flag_val = getattr(self, "_coord_state_available", False)
+        if has_flag and type(flag_val) is not bool:
+            raise RuntimeError(
+                f"Invalid SuperTML._coord_state_available flag (expected bool, got {type(flag_val).__name__})."
+            )
+        if not flag_val:
+            raw_cols = self.__dict__.get("columns", None)
+            grid_cols = strict_int(raw_cols, "columns", minimum=1) if raw_cols is not None else None
+            return {
+                "method": "SuperTML",
+                "transformer_type": transformer_type,
+                "feature_names": None,
+                "feature_regions": None,
+                "spatial_metadata": None,
+                "grid_shape": None,
+                "layout_status": "unavailable",
+                "layout_unavailable_reason": "coord_state_unavailable",
+                "intensity_bounds": None,
+                "intensity_bounds_status": "not_applicable",
+                "variant": "EF",
+                "grid_columns": grid_cols,
+                "feature_importances": None,
+                "feature_importances_source": None,
+            }
+
+        df, meta = self._build_feature_regions_payload()
+        return {
+            "method": "SuperTML",
+            "transformer_type": transformer_type,
+            "feature_names": tuple(copy_label(v) for v in df["feature"]),
+            "feature_regions": df,
+            "spatial_metadata": meta,
+            "grid_shape": tuple(int(v) for v in meta["logical_shape"]),
+            "layout_status": "available",
+            "layout_unavailable_reason": None,
+            "intensity_bounds": None,
+            "intensity_bounds_status": "not_applicable",
+            "variant": "EF",
+            "grid_columns": int(meta["encoder_details"]["grid_columns"]),
+            "feature_importances": None,
+            "feature_importances_source": None,
+        }
 
     def _transformAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
         X = x.values

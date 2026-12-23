@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from typing import Dict, Literal, Optional, Tuple, Union
+from typing import Any, Dict, Literal, Optional, Tuple, Union
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -188,64 +188,85 @@ class MappingMethod(AbstractImageMethod):
         )
         return super()._prepare_export_destination(folder)
 
+    def _reset_private_fit_state(self) -> None:
+        super()._reset_private_fit_state()
+        self._coord_layout_available = False
+
+    def _clear_absent_loaded_layout_state(self, raw_variables: dict) -> None:
+        if "_features_mapping" not in raw_variables:
+            self._features_mapping = None
+
     def _normalize_loaded_hyperparameters(self, variables: dict) -> dict:
         """Pre-mutation hook to validate/normalize a loaded pickle dictionary before setattr."""
         return variables
+
+    def _on_load_overlay_failure(self) -> None:
+        """Hook for a load that fails after the receiver has started to be overwritten."""
 
     def loadHyperparameters(self, filename='objs.pkl'):
         """Load saved hyperparameters from a trusted pickle file (single deserialization)."""
         from TINTOlib.utils.image_io import _load_hyperparameters_dict
 
-        variables = _load_hyperparameters_dict(filename, type(self).__name__)
+        raw_variables = _load_hyperparameters_dict(filename, type(self).__name__)
 
-        if "format" in variables:
-            loaded_format = variables["format"]
+        if "format" in raw_variables:
+            loaded_format = raw_variables["format"]
             self._validate_format(loaded_format)
         else:
             loaded_format = constants.png_format
 
         loaded_transformer = (
-            variables["transformer"] if "transformer" in variables else self.transformer
+            raw_variables["transformer"] if "transformer" in raw_variables else self.transformer
         )
 
         loaded_png_clip = self._validate_png_clip_config(
             format_val=loaded_format,
-            png_clip=self._png_clip_from_state(variables),
+            png_clip=self._png_clip_from_state(raw_variables),
             transformer=loaded_transformer,
         )
 
-        variables = dict(self._normalize_loaded_hyperparameters(variables))
+        variables = dict(self._normalize_loaded_hyperparameters(raw_variables))
+        variables = self._normalize_loaded_s_metadata(
+            variables, raw_variables=raw_variables
+        )
         variables.pop("png_range", None)
         variables["png_clip"] = loaded_png_clip
 
-        for key, val in variables.items():
-            setattr(self, key, val)
-        self.format = loaded_format
-        self.__dict__.pop("png_range", None)
-        from TINTOlib.utils.coordinates import check_persisted_coord_flag
+        # Everything above only reads the receiver. From here on it is being overwritten.
+        try:
+            for key, val in variables.items():
+                setattr(self, key, val)
+            self.format = loaded_format
+            self.__dict__.pop("png_range", None)
+            from TINTOlib.utils.coordinates import check_persisted_coord_flag
 
-        persisted_flag = check_persisted_coord_flag(variables, "_coord_layout_available")
-        if persisted_flag is False:
-            self._coord_layout_available = False
-        else:
-            raw_fitted = variables.get("_fitted", False)
-            loaded_fitted = isinstance(raw_fitted, (bool, np.bool_)) and bool(raw_fitted)
-            raw_map = variables.get("_features_mapping")
-            loaded_has_map = (
-                isinstance(raw_map, pd.DataFrame)
-                and len(raw_map) > 0
-                and all(c in raw_map.columns for c in ("feature", "row", "column"))
-            )
-            loaded_has_zoom = "zoom" in variables
-            self._coord_layout_available = bool(
-                loaded_fitted
-                and loaded_has_map
-                and loaded_has_zoom
-                and self._coord_loaded_state_complete(variables)
-            )
+            persisted_flag = check_persisted_coord_flag(variables, "_coord_layout_available")
+            if persisted_flag is False:
+                self._coord_layout_available = False
+            else:
+                loaded_fitted = bool(variables["_fitted"])
+                raw_map = variables.get("_features_mapping")
+                loaded_has_map = (
+                    isinstance(raw_map, pd.DataFrame)
+                    and len(raw_map) > 0
+                    and all(c in raw_map.columns for c in ("feature", "row", "column"))
+                )
+                loaded_has_zoom = "zoom" in variables
+                self._coord_layout_available = bool(
+                    loaded_fitted
+                    and loaded_has_map
+                    and loaded_has_zoom
+                    and self._coord_loaded_state_complete(variables)
+                )
 
-        if self.verbose:
-            print(f"Hyperparameters successfully loaded from {filename}.")
+            if not self._coord_layout_available:
+                self._clear_absent_loaded_layout_state(raw_variables)
+
+            if self.verbose:
+                print(f"Hyperparameters successfully loaded from {filename}.")
+        except BaseException:
+            self._on_load_overlay_failure()
+            raise
 
     def _supports_npy_export(self) -> bool:
         return type(self)._img_to_file is MappingMethod._img_to_file
@@ -360,6 +381,63 @@ class MappingMethod(AbstractImageMethod):
 
         coordinates, layout = self._coord02_query_payload()
         return layout_statistics(coordinates, layout)
+
+    def _snapshot_mapping_layout(self) -> Dict[str, Any]:
+        """Build all Family A1 spatial snapshot views from a single COORD payload pass."""
+        from TINTOlib.utils._coord_queries import layout_statistics
+        from TINTOlib.utils.coordinates import copy_label
+
+        has_flag = hasattr(self, "_coord_layout_available")
+        flag_val = getattr(self, "_coord_layout_available", True)
+        if has_flag and type(flag_val) is not bool:
+            raise RuntimeError(
+                f"Invalid {type(self).__name__}._coord_layout_available flag "
+                f"(expected bool, got {type(flag_val).__name__})."
+            )
+        if has_flag and flag_val is False:
+            return {
+                "feature_names": None,
+                "coordinates": None,
+                "spatial_metadata": None,
+                "grid_shape": None,
+                "layout_statistics": None,
+                "layout_status": "unavailable",
+                "layout_unavailable_reason": "coord_layout_unavailable",
+            }
+
+        coordinates, spatial_metadata = self._coord02_query_payload()
+        feature_names = tuple(copy_label(v) for v in coordinates["feature"])
+        grid_shape = tuple(int(v) for v in spatial_metadata["logical_shape"])
+        stats = layout_statistics(coordinates, spatial_metadata)
+        return {
+            "feature_names": feature_names,
+            "coordinates": coordinates,
+            "spatial_metadata": spatial_metadata,
+            "grid_shape": grid_shape,
+            "layout_statistics": stats,
+            "layout_status": "available",
+            "layout_unavailable_reason": None,
+        }
+
+    @property
+    def fitted_state_(self) -> Dict[str, Any]:
+        """Read-only defensive snapshot of fitted mapping layout and metadata."""
+        self._require_public_fitted()
+        transformer_type = self._resolve_fitted_transformer_type()
+        bundle = self._snapshot_mapping_layout()
+        return {
+            "method": type(self).__name__,
+            "transformer_type": transformer_type,
+            "feature_names": bundle["feature_names"],
+            "coordinates": bundle["coordinates"],
+            "spatial_metadata": bundle["spatial_metadata"],
+            "grid_shape": bundle["grid_shape"],
+            "layout_statistics": bundle["layout_statistics"],
+            "layout_status": bundle["layout_status"],
+            "layout_unavailable_reason": bundle["layout_unavailable_reason"],
+            "intensity_bounds": None,
+            "intensity_bounds_status": "not_applicable",
+        }
 
     def get_feature_coordinates(
         self, feature: object, *, by: Literal["label", "index"] = "label"
