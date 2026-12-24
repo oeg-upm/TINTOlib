@@ -42,6 +42,11 @@ class AssignerFactory():
         elif name == constants.relevance_assigner:
             return RelevanceAssigner(name, algorithm, metric=relocate_metric)
 
+def _sides(dim):
+    """``(height, width)`` of ``dim``: an int (square canvas) or a ``(height, width)`` tuple."""
+    return (dim[0], dim[1]) if isinstance(dim, tuple) else (dim, dim)
+
+
 class Assigner(ABC):
     def __init__(self,name):
         self.__name = name
@@ -51,10 +56,10 @@ class Assigner(ABC):
 
     def _scaled_features(self, features_coord,dim):
         """
-        Scale features coordinates to range [0,dim]
+        Scale features coordinates to range [0,dim], per axis when dim is (height, width)
         Args:
             features_coord: 2D Array features coordinates
-            dim: Max value of features coordinates
+            dim: int or (height, width)
 
         Returns:
         2D Array features coordinates scaled
@@ -95,12 +100,13 @@ class BinDigitizeAssigner(DirectAssigner):
         Returns:
             Array with image features positions
         """
+        height, width = _sides(dim)
         x_column = features_data[:, 0]
         y_column = features_data[:, 1]
         features_positions = np.stack(
             (
-                np.digitize(x_column, np.linspace(np.min(x_column), np.max(x_column), dim)),
-                np.digitize(y_column, np.linspace(np.min(y_column), np.max(y_column), dim)),
+                np.digitize(x_column, np.linspace(np.min(x_column), np.max(x_column), height)),
+                np.digitize(y_column, np.linspace(np.min(y_column), np.max(y_column), width)),
             ),
             axis=1
         ) - 1
@@ -121,10 +127,11 @@ class BinAssigner(DirectAssigner):
         Returns:
             Array with image features positions
         """
+        height, width = _sides(dim)
         features_coord=self._scaled_features(features_data,dim)
         features_positions=np.floor(features_coord).astype(int)
-        features_positions[:, 0][features_positions[:, 0] == dim] = dim - 1
-        features_positions[:, 1][features_positions[:, 1] == dim] = dim - 1
+        features_positions[:, 0][features_positions[:, 0] == height] = height - 1
+        features_positions[:, 1][features_positions[:, 1] == width] = width - 1
         return features_positions
 
 
@@ -142,12 +149,18 @@ class QuantileAssigner(DirectAssigner):
           Returns:
               Array with image features positions
           """
-        features_data[:, 0] = quantile_transform(features_data[:, 0,None],n_quantiles=dim,output_distribution='uniform').flatten()
-        features_data[:, 1]= quantile_transform(features_data[:, 1,None],n_quantiles=dim,output_distribution='uniform').flatten()
+        height, width = _sides(dim)
+        features_data[:, 0] = quantile_transform(features_data[:, 0,None],n_quantiles=height,output_distribution='uniform').flatten()
+        features_data[:, 1]= quantile_transform(features_data[:, 1,None],n_quantiles=width,output_distribution='uniform').flatten()
         features_coord=self._scaled_features(features_data,dim)
         features_positions = np.floor(features_coord).astype(int)
-        features_positions[:, 0][features_positions[:, 0] == dim] = dim - 1
-        features_positions[:, 1][features_positions[:, 1] == dim] = dim - 1
+        features_positions[:, 0][features_positions[:, 0] == height] = height - 1
+        features_positions[:, 1][features_positions[:, 1] == width] = width - 1
+        if isinstance(dim, tuple):
+            # A one-pixel side has a single destination, whatever the quantiles say.
+            for axis, side in enumerate(dim):
+                if side == 1:
+                    features_positions[:, axis] = 0
         return features_positions
 
 
@@ -263,7 +276,7 @@ class PixelsCentroidsAssigner(OptimizeAssigner):
         Returns:
         Array with empty pixels positions and centroids
         """
-        image_matrix = np.zeros((dim, dim))
+        image_matrix = np.zeros(_sides(dim))
         empty_pixels_idxs = np.argwhere(image_matrix == 0)
         pixels_centroids = empty_pixels_idxs + 0.5
         empty_pixels = np.hstack((empty_pixels_idxs, pixels_centroids))
@@ -341,11 +354,12 @@ class RelevanceAssigner(OptimizeAssigner):
         positions = features_data[:, :2]
         if len(np.unique(positions.astype(np.int64), axis=0)) == positions.shape[0]:
             return positions
-        self.__dim = int(dim)
+        self.__dim = (int(dim[0]), int(dim[1])) if isinstance(dim, tuple) else int(dim)
         return super().assign(features_data,self.__dim)
 
     def __validate_input(self,features_data,dim):
-        if isinstance(dim, bool) or not isinstance(dim, (int, np.integer)) or dim < 1:
+        sides = dim if isinstance(dim, tuple) and len(dim) == 2 else (dim,)
+        if any(isinstance(s, bool) or not isinstance(s, (int, np.integer)) or s < 1 for s in sides):
             raise ValueError(f"RelevanceAssigner requires a positive integer dim, got {dim!r}.")
         if (not isinstance(features_data, np.ndarray) or features_data.ndim != 2
                 or features_data.shape[1] != 3 or features_data.dtype.kind not in 'iuf'):
@@ -354,7 +368,8 @@ class RelevanceAssigner(OptimizeAssigner):
             raise ValueError("RelevanceAssigner requires finite positions and relevance values.")
         if not self.__are_pixels(features_data[:, :2], dim):
             raise ValueError(f"RelevanceAssigner requires integer pixel positions in [0, {dim}).")
-        n_features, n_pixels = features_data.shape[0], int(dim) * int(dim)
+        height, width = _sides(dim)
+        n_features, n_pixels = features_data.shape[0], int(height) * int(width)
         if n_features > n_pixels:
             raise ValueError(
                 f"CAPACITY_EXCEEDED: F={n_features} features exceed P={n_pixels} pixels (dim={dim})."
@@ -468,7 +483,7 @@ class RelevanceAssigner(OptimizeAssigner):
         Returns:
         Array with empty pixels positions
         """
-        image_matrix = np.zeros((dim, dim))
+        image_matrix = np.zeros(_sides(dim))
         for i, j in zip(features_data[:, 0], features_data[:, 1]):
             image_matrix[int(i), int(j)] += 1
         empty_pixels = np.argwhere(image_matrix == 0)

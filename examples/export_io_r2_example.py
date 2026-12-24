@@ -50,7 +50,7 @@ def main() -> None:
         # --- Part A: API demonstrations (dual export & batch conversion) ---
         # 1. Dual export (separated png/ and npy/ trees) for TINTO
         tinto_out = root / "tinto_both"
-        tinto_demo = TINTO(problem="classification", pixels=8, blur=False, format="both")
+        tinto_demo = TINTO(problem="classification", image_size=(8, 8), blur=False, format="both")
         tinto_demo.fit_transform(df, str(tinto_out))
 
         # 2. Native uint8 NPY + dual export for cBIE (precision=64 bits vs uint8 storage)
@@ -84,7 +84,7 @@ def main() -> None:
         train_df = df.iloc[:8].reset_index(drop=True)
         test_df = df.iloc[8:].reset_index(drop=True)
 
-        split_encoder = TINTO(problem="classification", pixels=8, blur=False, format="both")
+        split_encoder = TINTO(problem="classification", image_size=(8, 8), blur=False, format="both")
         train_dir = root / "split_train_both"
         test_dir = root / "split_test_both"
         split_encoder.fit_transform(train_df, str(train_dir))
@@ -125,12 +125,12 @@ def main() -> None:
         Combination(problem="unsupervised", zoom=2, format="both").fit_transform(
             df.iloc[:, :-1], str(root / "combination_both")
         )
-        FeatureWrap(problem="classification", size=(4, 5), bins=4, zoom=2, format="both").fit_transform(
+        FeatureWrap(problem="classification", image_size=(4, 5), bins=4, zoom=2, format="both").fit_transform(
             df, str(root / "featurewrap_both")
         )
         # SuperTML requires a resolvable arial.ttf font in the runtime environment.
         SuperTML(
-            problem="unsupervised", feature_importance=False, pixels=64, font_size=8, format="both"
+            problem="unsupervised", feature_importance=False, image_size=(64, 64), font_size=8, format="both"
         ).fit_transform(df.iloc[:, :-1], str(root / "supertml_ef_both"))
         comb_chw = load_image(
             root / "combination_both" / "npy" / "images" / "000000.npy",

@@ -2,6 +2,7 @@
 import gc
 import math
 import os
+import warnings
 
 # Third-party library import
 import numpy as np
@@ -17,8 +18,21 @@ from sklearn.preprocessing import MinMaxScaler
 # Local application/library imports
 from TINTOlib.mappingMethod import MappingMethod
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils.image_size import (
+    DEFAULT_IMAGE_SIZE,
+    UNSET,
+    check_image_size,
+    check_loaded_shape,
+    reject_legacy_conflict,
+    request_for,
+    split_shape,
+    warn_legacy,
+)
 from TINTOlib.utils.relocate import (
+    _OMITTED_RELOCATE,
     _canonical_feature_order,
+    _public_relocate_property,
+    _strict_int_scalar,
     normalize_tinto_relocate,
     solve_tinto_e2_relocation,
     validate_tinto_active_pipeline_fields,
@@ -56,8 +70,12 @@ class TINTO(MappingMethod):
         Show execution details in the terminal. 
         Default is False. Valid values: [True, False].
     pixels : int, optional
-        The number of pixels used to create the image (one side). 
-        Total pixels = pixels * pixels. Default is 20. Valid values: integer.
+        Deprecated: use ``image_size``. ``pixels=n`` gives the same result as
+        ``image_size=(n, n)`` and emits a ``FutureWarning``. The attribute ``pixels``
+        is the side of a square canvas and is ``None`` on a non-square one (read
+        ``spatial_metadata_['logical_shape']`` there). Do not change it after ``fit``:
+        queries and ``transform`` expect the fitted canvas. Assigning it before
+        ``fit`` sets a square canvas, also over a non-square ``image_size``.
     algorithm : str, optional
         Select the dimensionality reduction algorithm. 
         Default is 'PCA'. Valid values: ['PCA', 't-SNE'].
@@ -70,9 +88,11 @@ class TINTO(MappingMethod):
     amplification : float, optional
         Only used when `blur=True`. Specifies the blurring amplification. 
         Default is `np.pi`. Valid values: float.
-    distance : int, optional
-        Only used when `blur=True`. Specifies the blurring distance (number of pixels). 
-        Default is 2. Valid values: integer.
+    distance : int or float, optional
+        Only used when `blur=True`. Its unit depends on `submatrix`: a number of pixels
+        with `submatrix=True`; a fraction of the shorter canvas side,
+        ``min(height, width)``, with `submatrix=False`. Default is 2, which with
+        `submatrix=False` is twice the shorter side and therefore covers the whole canvas.
     steps : int, optional
         Only used when `blur=True`. Specifies the number of blurring steps. 
         Default is 4. Valid values: integer.
@@ -82,6 +102,15 @@ class TINTO(MappingMethod):
     times : int, optional
         Only used when `algorithm='t-SNE'`. Specifies the replication times in t-SNE. 
         Default is 4. Valid values: integer.
+    train_m : bool, optional
+        Deprecated: omit it. Only used with `submatrix=False`. Default is False: each image
+        is drawn on an empty canvas and depends only on its own sample. ``True`` (the
+        default up to 1.4.2) starts every image from the blur left by the whole batch
+        passed to ``transform``, so an image depends on the other samples. Passing either
+        value emits a ``FutureWarning``. Saved models keep their value. With `blur=False`
+        both values give the same images. ``spatial_metadata_['blur_support_semantics']``
+        is ``'legacy_full_sequential_batch_dependent'`` with ``True`` and
+        ``'legacy_full_sequential_per_sample'`` with ``False`` (`submatrix=False`, blur on).
     zoom : int, optional
         Multiplication factor determining the size of the saved image relative to the original size. 
         Values greater than 1 increase the image size proportionally. 
@@ -103,12 +132,39 @@ class TINTO(MappingMethod):
         ``(0.0, 1.0)``.
         A ``(lo, hi)`` tuple sets the bounds explicitly. The NPY raster is never
         clipped; active clipping is rejected with ``format='npy'``.
+        ``None`` and ``"auto"`` gave similar accuracy in our tests. Use ``"auto"`` when
+        absolute intensity matters or isolated outliers are expected. Consider ``None`` when
+        all features may drift together.
     relocate : {'lsa', 'greedy'} or None, keyword-only, optional
-        Canonical feature-to-pixel relocation selector. ``None`` (default) keeps
-        the historical legacy TINTO path intact. ``'lsa'`` activates global
-        quadratic Euclidean linear sum assignment (E2 operator, PCA with
-        ``submatrix=True``). ``'greedy'`` dispatches the same global assignment
-        problem to the optional ``TINTOlib[greedy]`` backend without fallback.
+        By default, TINTO, DeepInsight and Fotomics now relocate features so that no two of them
+        share a pixel, using an exact assignment solver (``relocate='lsa'``), whenever the
+        configuration and the data allow it. Relocation improved development-set performance in
+        most of our comparisons (97 of 132), but not in every dataset or architecture. Use
+        ``relocate=None`` to reproduce the original method. The comparisons used 20x20, PCA and
+        no blur; Fotomics was evaluated with MinMax scaling and
+        ``outliers_treatment='max/min'``, not with its defaults (LogScaler and ``'zero'``).
+        In TINTO the assignment is global, so features that did not share a pixel can also move;
+        in DeepInsight and Fotomics only features that share a pixel move.
+        ``None`` keeps the original TINTO method. ``'lsa'`` activates global quadratic
+        Euclidean linear sum assignment (E2 operator, PCA with ``submatrix=True``).
+        ``'greedy'`` dispatches the same global assignment problem to the optional
+        ``TINTOlib[greedy]`` backend without fallback; errors of an explicit ``'lsa'`` or
+        ``'greedy'`` are raised as before.
+        When the argument is omitted, ``'lsa'`` is applied only if it is admissible;
+        otherwise TINTO behaves as with ``None``, without error or warning. That is the
+        case with ``algorithm`` other than ``'PCA'``, ``submatrix=False``, a canvas side
+        below 2, any other setting an active ``relocate`` rejects, more features than
+        pixels, duplicated feature names, non-finite TRAIN values, or fewer than 2
+        features or samples. ``relocate_metric`` without ``relocate`` asks for ``'lsa'``
+        and raises if that is impossible.
+        The choice is made at every ``fit`` from TRAIN; ``transform`` does not change it.
+        The attribute ``relocate`` is ``None`` before ``fit`` when the argument is omitted
+        (``'lsa'`` if ``relocate_metric`` is given); after ``fit`` it holds what was
+        applied. Assigning the attribute before ``fit`` makes the value explicit. Saved
+        models keep their value.
+        There is no automatic size limit: the TINTO cost table takes about
+        8 bytes x features x pixels (about 800 MB for 224x224 and 2000 features);
+        ``relocate=None`` avoids it.
     relocate_metric : None, str or ('minkowski', p), keyword-only, optional
         Geometric cost of the displacement of a feature from its continuous PCA
         position to a pixel in the global relocation (``relocate`` active). ``None``
@@ -123,6 +179,12 @@ class TINTO(MappingMethod):
         does not use it, and changing it after ``fit`` changes nothing until the next
         ``fit``. Explicit metrics may produce a different layout than the default, which
         changes the generated images; costs of different metrics are not comparable.
+    image_size : 'default' or (height, width), keyword-only, optional
+        Canvas in pixels (rows, columns) before ``zoom``. ``'default'`` means
+        ``(20, 20)``. Each axis of the projection is scaled to its own side. With
+        ``relocate`` active both sides must be at least 2 and ``height * width`` at
+        least the number of features. With ``blur=True`` and ``submatrix=False``
+        the blur radius is taken from the shorter side, ``min(height, width)``.
 
     Attributes:
     ----------
@@ -130,7 +192,7 @@ class TINTO(MappingMethod):
         Indicates overlap of characteristic pixels during image creation.
     """
     ###### default values ###############
-    default_pixels = 20  # Image's Pixels (one side)
+    default_pixels = DEFAULT_IMAGE_SIZE["TINTO"][0]  # Image's Pixels (one side)
 
     default_algorithm = constants.pca_algorithm  # Dimensionality reduction algorithm (PCA or t-SNE)
     default_blur = False  # Activate blurring option
@@ -142,19 +204,21 @@ class TINTO(MappingMethod):
     default_option = 'mean'  # Option in blurring ('mean' or 'maximum')
 
     default_times = 4  # Replication times in t-SNE
-    default_train_m = True  # Use training matrix
+    default_train_m = False  # Deprecated: True draws every image over the batch's blur
 
     default_random_seed = 1  # Seed for reproducibility
     default_zoom = 1  # Zoom level
     default_cmap='binary' #Default cmap image output
     default_format=constants.png_format   # Default output format
 
+    relocate = _public_relocate_property("relocate")
+
     def __init__(
         self,
         problem=None,
         transformer=_DEFAULT_TRANSFORMER,
         verbose=None,
-        pixels=default_pixels,
+        pixels=UNSET,
         algorithm=default_algorithm,
         blur=default_blur,
         submatrix=default_submatrix,
@@ -163,16 +227,38 @@ class TINTO(MappingMethod):
         steps=default_steps,
         option=default_option,
         times=default_times,
-        train_m=default_train_m,
+        train_m=UNSET,
         zoom=default_zoom,
         format=default_format,
         cmap=default_cmap,
         random_seed=default_random_seed,
         *,
         png_clip: Optional[Union[Literal["auto"], Tuple[float, float]]] = None,
-        relocate: Optional[Literal["lsa", "greedy"]] = None,
+        relocate: Optional[Literal["lsa", "greedy"]] = _OMITTED_RELOCATE,
         relocate_metric=None,
+        image_size: Union[Tuple[int, int], Literal["default"]] = "default",
     ):
+        checked_size = check_image_size(image_size, "TINTO")
+        legacy_size = pixels is not UNSET
+        if legacy_size:
+            reject_legacy_conflict("pixels", checked_size)
+            image_shape = None
+        else:
+            pixels, image_shape = split_shape(request_for("TINTO", checked_size))
+
+        train_m_given = train_m is not UNSET
+        if not train_m_given:
+            train_m = self.default_train_m
+
+        # Omitted: decided at fit. A metric is a request for 'lsa'.
+        omitted = relocate is _OMITTED_RELOCATE
+        context = "TINTO"
+        if omitted:
+            relocate = None
+            if relocate_metric is not None:
+                relocate = constants.linear_sum_assigner
+                context = "TINTO (relocate_metric without relocate asks for 'lsa')"
+
         canonical_relocate = validate_tinto_active_relocate_config(
             relocate=relocate,
             algorithm=algorithm,
@@ -184,7 +270,8 @@ class TINTO(MappingMethod):
             amplification=amplification,
             option=option,
             train_m=train_m,
-            context="TINTO",
+            context=context,
+            image_shape=image_shape,
         )
 
         if transformer is _DEFAULT_TRANSFORMER:
@@ -205,6 +292,7 @@ class TINTO(MappingMethod):
         require_active_relocate_for_metric(canonical_relocate, canonical_metric, context="TINTO")
 
         self.pixels = pixels
+        self._image_shape = image_shape  # (height, width), only for a non-square canvas
 
         self.algorithm = algorithm
         self.blur = blur
@@ -221,10 +309,27 @@ class TINTO(MappingMethod):
         self.zoom = zoom
         self.random_seed = random_seed
         self.relocate = canonical_relocate
+        self._relocate_omitted = omitted  # after 'relocate', whose assignment clears it
         self.relocate_metric = canonical_metric
         self._relocate_fit_mode = None
 
         self.error_pos = False  # Indicates the overlap of characteristic pixels.
+
+        if legacy_size:
+            warn_legacy("pixels", (pixels, pixels))
+        if train_m_given:
+            message = "`train_m` is deprecated and will be removed in a future version; omit it."
+            if train_m:
+                message += " `train_m=True` makes each image depend on the other samples of the batch."
+            warnings.warn(message, FutureWarning, stacklevel=2)
+
+    def _canvas(self):
+        """Canvas ``(height, width)``; ``pixels`` is the side of a square one."""
+        if self.pixels is None:
+            shape = self.__dict__.get("_image_shape")
+            if shape is not None:
+                return shape
+        return (self.pixels, self.pixels)
 
     def __square(self, coord):
         """
@@ -258,14 +363,23 @@ class TINTO(MappingMethod):
             - Finally, a conditional is created if the features were grouped
               in the same position.
         """
-        pixels = self.pixels
-        size = (pixels, pixels)
+        height, width = self._canvas()
+        size = (height, width)
         matrix = np.zeros(size)
 
-        coord_m = (coord / vertices[2, 0]) * (pixels - 1)
+        # The submatrix renderer reads coord_m as (row, column); the other one as
+        # (column, row). Each column is scaled with the side of the axis it ends on.
+        square = height == width
+        if square:
+            span = height - 1
+        else:
+            span = np.array((height, width) if self.submatrix else (width, height)) - 1
+        coord_m = (coord / vertices[2, 0]) * span
         coord_m = np.round(abs(coord_m))
 
-        for i, j in zip(coord_m[:, 1], coord_m[:, 0]):
+        # On a square canvas `matrix` keeps its historical transposed marking.
+        marks = coord_m if (self.submatrix and not square) else coord_m[:, ::-1]
+        for i, j in marks:
             matrix[int(i), int(j)] = 1
 
         if np.count_nonzero(matrix != 0) != coord.shape[0]:
@@ -324,10 +438,10 @@ class TINTO(MappingMethod):
         option = self.option
 
         iter_values = iter(values)
-        size_matrix = matrix.shape[0]
+        height, width = matrix.shape
         size_filter = filter.shape[0]
-        matrix_extended = np.zeros([size_filter + size_matrix, size_filter + size_matrix])
-        matrix_add = np.zeros([size_filter + size_matrix, size_filter + size_matrix])
+        matrix_extended = np.zeros([size_filter + height, size_filter + width])
+        matrix_add = np.zeros([size_filter + height, size_filter + width])
         center_filter = int((size_filter - 1) / 2)
         for i, j in coordinates:
             i = int(i)
@@ -373,7 +487,7 @@ class TINTO(MappingMethod):
         valor_central = matrix[x, y]
 
         for p in range(self.steps):
-            r_actual = int(matrix.shape[0] * self.distance * (p + 1))  # radio actual  de mayor a menor
+            r_actual = int(min(matrix.shape) * self.distance * (p + 1))  # radio actual  de mayor a menor
 
             # Funcion de intensidad
             intensidad = min(self.amplification * valor_central / (np.pi * r_actual ** 2), valor_central)
@@ -449,6 +563,8 @@ class TINTO(MappingMethod):
                     matrix_a = self.__blurringFilter(matrix_a, coord[j] )
 
             matriz = np.copy(matrix_a)
+        else:
+            matriz = np.zeros(matrix.shape)  # each image starts from an empty canvas
         if self.verbose:
             self.bar.write("Generating images......")
         # En esta parte se generan las imágenes por cada muestra
@@ -466,7 +582,7 @@ class TINTO(MappingMethod):
 
             # Verbose
             if self.verbose:
-                self.bar.write("Created ", str(i + 1), "/", int(total))
+                self.bar.write(f"Created {i + 1}/{total}")
 
 
         return matrix
@@ -616,6 +732,7 @@ class TINTO(MappingMethod):
                 m_matrix=getattr(self, "m", None),
                 features_mapping=getattr(self, "_features_mapping", None),
                 context="TINTO",
+                image_shape=self.__dict__.get("_image_shape"),
             )
             validate_unique_feature_labels(x.columns, context="TINTO")
             if x.shape[1] != len(expected_features):
@@ -630,7 +747,8 @@ class TINTO(MappingMethod):
 
         if relocate_val is not None or fit_mode is not None:
             self._clear_unfitted_relocate_state()
-        if relocate_val is not None:
+        # When omitted, the value in place belongs to an earlier fit: _fitAlg decides again.
+        if relocate_val is not None and not self.__dict__.get("_relocate_omitted", False):
             validate_tinto_active_relocate_config(
                 relocate=relocate_val,
                 algorithm=self.algorithm,
@@ -643,14 +761,16 @@ class TINTO(MappingMethod):
                 option=self.option,
                 train_m=self.train_m,
                 context="TINTO",
+                image_shape=self.__dict__.get("_image_shape"),
             )
             validate_unique_feature_labels(x.columns, context="TINTO")
         return x, y
 
-    def _fitAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
+    def _relocate_admitted(self, x) -> bool:
+        """Whether omitted relocation can be applied to this configuration and TRAIN set."""
         try:
-            relocate_mode = validate_tinto_active_relocate_config(
-                relocate=getattr(self, "relocate", None),
+            validate_tinto_active_relocate_config(
+                relocate=constants.linear_sum_assigner,
                 algorithm=self.algorithm,
                 submatrix=self.submatrix,
                 blur=self.blur,
@@ -661,6 +781,39 @@ class TINTO(MappingMethod):
                 option=self.option,
                 train_m=self.train_m,
                 context="TINTO",
+                image_shape=self.__dict__.get("_image_shape"),
+            )
+            # Loading a relocated state requires an integer zoom.
+            _strict_int_scalar(self.zoom, "TINTO.zoom", minimum=1)
+            validate_unique_feature_labels(x.columns, context="TINTO")
+            height, width = self._canvas()
+            if min(x.shape) < 2 or x.shape[1] > int(height) * int(width):
+                return False
+            return bool(np.isfinite(np.asarray(x.values, dtype=np.float64)).all())
+        except (TypeError, ValueError):
+            return False
+
+    def _fitAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
+        requested = getattr(self, "relocate", None)
+        if self.__dict__.get("_relocate_omitted", False):
+            if getattr(self, "relocate_metric", None) is not None or self._relocate_admitted(x):
+                requested = constants.linear_sum_assigner
+            else:
+                requested = None
+        try:
+            relocate_mode = validate_tinto_active_relocate_config(
+                relocate=requested,
+                algorithm=self.algorithm,
+                submatrix=self.submatrix,
+                blur=self.blur,
+                pixels=self.pixels,
+                distance=self.distance,
+                steps=self.steps,
+                amplification=self.amplification,
+                option=self.option,
+                train_m=self.train_m,
+                context="TINTO",
+                image_shape=self.__dict__.get("_image_shape"),
             )
         except BaseException:
             # A rejected relocate configuration still invalidates the fit-mode marker.
@@ -672,7 +825,7 @@ class TINTO(MappingMethod):
         )
         require_active_relocate_for_metric(relocate_mode, relocate_metric, context="TINTO")
         self._relocate_fit_mode = None
-        self.relocate = relocate_mode
+        self.__dict__["relocate"] = relocate_mode  # keeps the record of an omitted argument
         self.relocate_metric = relocate_metric
 
         if not self.blur:
@@ -699,6 +852,7 @@ class TINTO(MappingMethod):
                 solver=relocate_mode,
                 metric=relocate_metric,
                 _feature_order=feature_order,
+                _image_shape=self.__dict__.get("_image_shape"),
             )
             self.obtain_coord = pca_coords
             self.initial_coordinates = shifted_coords
@@ -730,8 +884,9 @@ class TINTO(MappingMethod):
             option=self.option,
             train_m=self.train_m,
             context="TINTO",
+            image_shape=self.__dict__.get("_image_shape"),
         )
-        self.relocate = relocate_mode
+        self.__dict__["relocate"] = relocate_mode
         fit_mode = getattr(self, "_relocate_fit_mode", None)
 
         if relocate_mode is None and fit_mode is not None:
@@ -757,6 +912,7 @@ class TINTO(MappingMethod):
                 m_matrix=getattr(self, "m", None),
                 features_mapping=getattr(self, "_features_mapping", None),
                 context="TINTO",
+                image_shape=self.__dict__.get("_image_shape"),
             )
             if x.shape[1] != len(expected_features):
                 raise ValueError(
@@ -805,7 +961,16 @@ class TINTO(MappingMethod):
         return out
 
     def _normalize_loaded_hyperparameters(self, variables: dict) -> dict:
+        out = self._normalize_loaded_relocate_state(variables)
+        # States saved before 1.4.3 carry no flag: their value stays explicit on refit and the
+        # receiver's is never inherited. Stored last, after 'relocate', whose assignment clears it.
+        out["_relocate_omitted"] = bool(out.pop("_relocate_omitted", False))
+        return out
+
+    def _normalize_loaded_relocate_state(self, variables: dict) -> dict:
         out = dict(variables)
+        # States saved before image_size are square: never inherit the receiver's rectangle.
+        out["_image_shape"] = check_loaded_shape(out.get("_image_shape"), "TINTO")
         if "relocate" not in out:
             if "_relocate_fit_mode" in out and out["_relocate_fit_mode"] is not None:
                 raise ValueError(
@@ -848,6 +1013,7 @@ class TINTO(MappingMethod):
             option=out["option"],
             train_m=out["train_m"],
             context="TINTO",
+            image_shape=out["_image_shape"],
         )
 
         if raw_fitted is False:
@@ -895,6 +1061,7 @@ class TINTO(MappingMethod):
             m_matrix=out["m"],
             features_mapping=out["_features_mapping"],
             context="TINTO",
+            image_shape=out["_image_shape"],
         )
         return self._with_loaded_relocate_metric(out, mode)
 
@@ -920,6 +1087,10 @@ class TINTO(MappingMethod):
     def _get_logical_grid_shape(self) -> Tuple[int, int]:
         from TINTOlib.utils.coordinates import strict_int
 
+        shape = self.__dict__.get("_image_shape")
+        if self.pixels is None and shape is not None:
+            height = strict_int(shape[0], "_image_shape[0]", minimum=1)
+            return (height, strict_int(shape[1], "_image_shape[1]", minimum=1))
         p = strict_int(self.pixels, "pixels", minimum=1)
         return (p, p)
 
@@ -951,12 +1122,13 @@ class TINTO(MappingMethod):
                     m_matrix=getattr(self, "m", None),
                     features_mapping=getattr(self, "_features_mapping", None),
                     context="TINTO",
+                    image_shape=self.__dict__.get("_image_shape"),
                 )
             except (TypeError, ValueError, RuntimeError) as exc:
                 raise RuntimeError(f"Invalid TINTO active relocate spatial state: {exc}") from exc
             return
 
-        p = strict_int(self.pixels, "pixels", minimum=1)
+        height, width = self._get_logical_grid_shape()
         if not isinstance(self.submatrix, (bool, np.bool_)):
             raise RuntimeError(f"TINTO.submatrix must be a bool (got {type(self.submatrix).__name__}).")
         if not isinstance(self.blur, (bool, np.bool_)):
@@ -968,9 +1140,9 @@ class TINTO(MappingMethod):
         if m_mat is None:
             raise RuntimeError("TINTO fitted state is missing effective raster template m.")
         m_arr = np.asarray(m_mat)
-        if m_arr.ndim != 2 or m_arr.shape != (p, p):
+        if m_arr.ndim != 2 or m_arr.shape != (height, width):
             raise RuntimeError(
-                f"TINTO effective matrix m shape {m_arr.shape} disagrees with pixels ({p}, {p})."
+                f"TINTO effective matrix m shape {m_arr.shape} disagrees with pixels ({height}, {width})."
             )
 
         pos = getattr(self, "pos_pixel_caract", None)
@@ -994,9 +1166,7 @@ class TINTO(MappingMethod):
             )
 
     def _get_blur_metadata(self) -> dict:
-        from TINTOlib.utils.coordinates import strict_int
-
-        p = strict_int(self.pixels, "pixels", minimum=1)
+        height, width = self._get_logical_grid_shape()
         blur_requested = bool(self.blur)
         dist = self.distance
         steps = self.steps
@@ -1080,14 +1250,19 @@ class TINTO(MappingMethod):
                 "blur_parameters": params,
                 "blur_support_semantics": "degenerate_blur_params_fallback_anchor",
             }
-        max_r = int(p * float(dist) * int(steps))
+        max_r = int(min(height, width) * float(dist) * int(steps))  # the renderer uses the shorter side
         return {
             "blur_requested": True,
             "blur_active": True,
             "blur_mode": "legacy_full",
             "blur_radius_logical": max_r,
             "blur_parameters": params,
-            "blur_support_semantics": "legacy_full_sequential_batch_dependent",
+            # Only train_m=True seeds each canvas with the blur of the whole batch.
+            "blur_support_semantics": (
+                "legacy_full_sequential_batch_dependent"
+                if train_m
+                else "legacy_full_sequential_per_sample"
+            ),
         }
 
     def _clear_absent_loaded_layout_state(self, raw_variables: dict) -> None:

@@ -219,8 +219,8 @@ class REFINEDDeferredR4MPITests(unittest.TestCase):
         # TODO(R4-MPI): with mpi4py/mpirun available and authorised, run
         #   REFINED(problem="unsupervised", hcIterations=1, n_processors=2, format="npy",
         #          random_seed=1).fit_transform(<synthetic frame, 6+ features>, <tmp>)
-        # from inside a temporary working directory (REFINED writes Init_MDS_Euc.pickle,
-        # Mapping_REFINED_subprocess.pickle and REFINED_Evolve_subprocess.csv to the CWD) and assert:
+        # and assert (since REFINED-TMP-01 the MPI exchange files live in a private temporary
+        # directory per fit, so the working directory stays untouched):
         #   images/000000.npy ..., unsupervised.csv (images, values, features), features_positions.csv.
         raise NotImplementedError("deferred to R4-MPI")
 

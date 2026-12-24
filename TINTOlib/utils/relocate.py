@@ -61,6 +61,39 @@ class _DefaultAlgorithmOptType:
 
 _DEFAULT_ALGORITHM_OPT = _DefaultAlgorithmOptType()
 
+
+class _OmittedRelocateType:
+    """Private default of ``relocate`` in TINTO, DeepInsight and Fotomics; never stored on an encoder."""
+
+    def __repr__(self) -> str:
+        return "<'lsa' when possible>"
+
+
+_OMITTED_RELOCATE = _OmittedRelocateType()
+
+
+def _public_relocate_property(key: str):
+    """``relocate`` attribute stored under ``key``; assigning it makes the value explicit.
+
+    The encoder itself writes ``__dict__[key]`` directly, so its own updates keep
+    the record that the caller omitted the argument. DeepInsight and Fotomics
+    (``key="_relocate"``) also store a solver next to it; an assignment sets it as
+    construction with that ``relocate`` and without ``algorithm_opt`` would.
+    """
+
+    def fget(self):
+        return self.__dict__.get(key)
+
+    def fset(self, value):
+        self.__dict__[key] = value
+        self.__dict__["_relocate_omitted"] = False
+        if key == "_relocate":
+            named = type(value) is str and value in (constants.linear_sum_assigner,
+                                                     constants.greedy_assigner)
+            self.__dict__["_algorithm_opt"] = value if named else constants.linear_sum_assigner
+
+    return property(fget, fset, doc="Feature relocation applied by the encoder.")
+
 ALLOWED_RELOCATE_SOLVERS: Tuple[str, ...] = (
     constants.linear_sum_assigner,
     constants.greedy_assigner,
@@ -382,7 +415,10 @@ def _param_relocate_migration_message(
             return head + f"Use relocate='{relocate_mode}' and omit algorithm_opt."
         return head + f"Keep relocate='{relocate_mode}' and remove algorithm_opt."
     if effective_opt == constants.linear_sum_assigner:
-        return head + "Use relocate=None (the default) and omit algorithm_opt."
+        return head + (
+            "Use relocate=None explicitly and omit algorithm_opt. Since 1.4.3, omitting "
+            "relocate as well applies 'lsa' when possible."
+        )
     return head + (
         "The legacy independent initial-assignment optimizer "
         f"(algorithm_opt='{effective_opt}' without relocation) is retained for "
@@ -390,6 +426,17 @@ def _param_relocate_migration_message(
         f"Do not switch to relocate='{effective_opt}' just to remove this warning: "
         "that enables additional relocation."
     )
+
+
+def _grid_sides(pixels: Any, image_shape: Any, context: str) -> Tuple[int, int]:
+    """``(height, width)`` of the relocation grid; ``pixels`` is the side of a square one."""
+    if pixels is None and image_shape is not None:
+        return (
+            _strict_int_scalar(image_shape[0], f"{context}.image_size height", minimum=2),
+            _strict_int_scalar(image_shape[1], f"{context}.image_size width", minimum=2),
+        )
+    p = _strict_int_scalar(pixels, f"{context}.pixels", minimum=2)
+    return (p, p)
 
 
 def validate_tinto_active_relocate_config(
@@ -405,6 +452,7 @@ def validate_tinto_active_relocate_config(
     option: Any = "mean",
     train_m: Any = True,
     context: str = "TINTO",
+    image_shape: Any = None,
 ) -> Optional[str]:
     """Validate TINTO ``relocate`` and active-relocate domain invariants.
 
@@ -419,7 +467,8 @@ def validate_tinto_active_relocate_config(
       by COORD validation and blur metadata),
     - ``option in ('mean', 'maximum')`` (consumed by submatrix renderer and
       blur metadata even when ``blur=False``),
-    - ``pixels`` is a strict integer ``>= 2``,
+    - ``pixels`` is a strict integer ``>= 2`` (or, when it is ``None``, both
+      sides of the non-square ``image_shape`` are),
     - when ``blur is True``, accredited submatrix blur parameters (strict positive
       integer ``distance`` and ``steps``, positive finite ``amplification``).
     """
@@ -452,7 +501,7 @@ def validate_tinto_active_relocate_config(
             f"{context}: option must be in {_ALLOWED_TINTO_BLUR_OPTIONS} when "
             f"relocate={mode!r} (got {option!r})."
         )
-    _strict_int_scalar(pixels, f"{context}.pixels", minimum=2)
+    _grid_sides(pixels, image_shape, context)
 
     if blur is True:
         _strict_int_scalar(distance, f"{context}.distance", minimum=1)
@@ -571,6 +620,7 @@ def validate_tinto_relocated_coords_state(
     *,
     expected_n_features: Optional[int] = None,
     context: str = "TINTO",
+    image_shape: Any = None,
 ) -> np.ndarray:
     """Validate learned TINTO relocated coordinates and occupancy matrix ``m``.
 
@@ -578,7 +628,7 @@ def validate_tinto_relocated_coords_state(
     (rejecting Python lists/tuples that lack ``.shape``) and genuine integer
     dtypes for ``pos_pixel_caract``.
     """
-    p = _strict_int_scalar(pixels, f"{context}.pixels", minimum=2)
+    height, width = _grid_sides(pixels, image_shape, context)
     if pos_pixel_caract is None:
         raise ValueError(f"{context}: active relocate state is missing pos_pixel_caract.")
     if not isinstance(pos_pixel_caract, np.ndarray):
@@ -598,10 +648,11 @@ def validate_tinto_relocated_coords_state(
     if (
         pos_pixel_caract.dtype.kind == "u"
         and pos_pixel_caract.dtype.itemsize >= 8
-        and np.any(pos_pixel_caract >= np.uint64(p))
+        and np.any(pos_pixel_caract >= np.uint64(max(height, width)))
     ):
         raise ValueError(
-            f"{context}: pos_pixel_caract unsigned integer coordinates exceed grid size {p}."
+            f"{context}: pos_pixel_caract unsigned integer coordinates exceed grid size "
+            f"{height if height == width else (height, width)}."
         )
     coords = np.array(pos_pixel_caract, dtype=np.int64, copy=True)
     n_features = coords.shape[0]
@@ -610,13 +661,14 @@ def validate_tinto_relocated_coords_state(
             f"{context}: pos_pixel_caract length ({n_features}) disagrees with expected "
             f"feature count ({expected_n_features})."
         )
-    if n_features > p * p:
+    if n_features > height * width:
         raise ValueError(
-            f"{context}: CAPACITY_EXCEEDED in persisted state: F={n_features} > pixels^2={p * p}."
+            f"{context}: CAPACITY_EXCEEDED in persisted state: F={n_features} > pixels^2={height * width}."
         )
-    if np.any(coords < 0) or np.any(coords >= p):
+    if np.any(coords < 0) or np.any(coords >= (height, width)):
+        limit = str(height - 1) if height == width else f"({height - 1}, {width - 1})"
         raise ValueError(
-            f"{context}: pos_pixel_caract coordinates out of bounds [0, {p - 1}]."
+            f"{context}: pos_pixel_caract coordinates out of bounds [0, {limit}]."
         )
     if len(np.unique(coords, axis=0)) != n_features:
         raise ValueError(
@@ -629,9 +681,9 @@ def validate_tinto_relocated_coords_state(
             f"{context}: matrix m must be a NumPy ndarray exposing .shape under active relocate "
             f"(got {type(m_matrix).__name__})."
         )
-    if m_matrix.ndim != 2 or m_matrix.shape != (p, p):
+    if m_matrix.ndim != 2 or m_matrix.shape != (height, width):
         raise ValueError(
-            f"{context}: matrix m shape {m_matrix.shape} disagrees with pixels ({p}, {p})."
+            f"{context}: matrix m shape {m_matrix.shape} disagrees with pixels ({height}, {width})."
         )
     if m_matrix.dtype.kind not in ("f", "i", "u"):
         raise ValueError(
@@ -660,6 +712,7 @@ def validate_tinto_active_relocated_state(
     m_matrix: Any,
     features_mapping: Any,
     context: str = "TINTO",
+    image_shape: Any = None,
 ) -> Tuple[str, np.ndarray, list]:
     """Unified validator for fitted active-relocate TINTO state across load, transform, and COORD.
 
@@ -688,6 +741,7 @@ def validate_tinto_active_relocated_state(
         option=option,
         train_m=train_m,
         context=context,
+        image_shape=image_shape,
     )
     if mode is None:
         raise ValueError(f"{context}: active relocate state validation requires relocate='lsa' or 'greedy'.")
@@ -722,6 +776,7 @@ def validate_tinto_active_relocated_state(
         pixels,
         expected_n_features=len(expected_features),
         context=context,
+        image_shape=image_shape,
     )
 
     try:
@@ -805,6 +860,7 @@ def solve_tinto_e2_relocation(
     solver: str,
     metric: Any = None,
     _feature_order: Any = None,
+    _image_shape: Any = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Execute the TINTO-PCA E2 global relocation operator with faithful geometry/cost and optional canonical assignment ordering.
 
@@ -840,6 +896,10 @@ def solve_tinto_e2_relocation(
        verify postconditions (``U == F``) without retaining the ``O(F * P)`` cost
        matrix or raw training data.
 
+    A non-square grid is requested with ``pixels=None`` and ``_image_shape=(h, w)``:
+    the first projected axis spans ``[0, h - 1]``, the second ``[0, w - 1]``, and the
+    row-major grid has ``h * w`` cells.
+
     Tie-breaking and solver scope:
     - For ``solver="lsa"``, canonical row ordering preserves the global minimum
       objective of the exact same unperturbed problem; when multiple optimal
@@ -858,7 +918,7 @@ def solve_tinto_e2_relocation(
     if solver_mode is None:
         raise ValueError("solve_tinto_e2_relocation requires an active solver ('lsa' or 'greedy').")
 
-    p = _strict_int_scalar(pixels, "TINTO.pixels", minimum=2)
+    height, width = _grid_sides(pixels, _image_shape, "TINTO")
 
     X = np.asarray(X_train, dtype=np.float64)
     if X.ndim != 2 or X.size == 0 or not np.isfinite(X).all():
@@ -866,10 +926,11 @@ def solve_tinto_e2_relocation(
     n_samples, n_features = X.shape
     if min(n_samples, n_features) < 2:
         raise ValueError("Se requieren 2 componentes PCA y una rejilla valida")
-    n_pixels = p * p
+    n_pixels = height * width
     if n_features > n_pixels:
+        limit = "pixels * pixels" if height == width else "height * width"
         raise ValueError(
-            f"CAPACITY_EXCEEDED: F={n_features} > pixels * pixels ({n_pixels})"
+            f"CAPACITY_EXCEEDED: F={n_features} > {limit} ({n_pixels})"
         )
     # After every pre-existing input check and before any PCA or cost allocation.
     metric_mode = normalize_relocate_metric(metric, context="TINTO.relocate_metric")
@@ -904,11 +965,12 @@ def solve_tinto_e2_relocation(
     )
     shifted = centered - vertices[0]
     shifted_vertices = vertices - vertices[0]
-    q = np.abs((shifted / shifted_vertices[2, 0]) * (p - 1))
-    if not np.isfinite(q).all() or (q < 0).any() or (q > (p - 1) + 1e-10).any():
+    span = height - 1 if height == width else np.array([height - 1, width - 1])
+    q = np.abs((shifted / shifted_vertices[2, 0]) * span)
+    if not np.isfinite(q).all() or (q < 0).any() or (q > span + 1e-10).any():
         raise ValueError("Invalid continuous grid coordinates")
 
-    grid = np.array([(r, c) for r in range(p) for c in range(p)], dtype=np.float64)
+    grid = np.array([(r, c) for r in range(height) for c in range(width)], dtype=np.float64)
     q_rows = q if feature_order is None else q[feature_order]
     if metric_mode is None:
         cost = cdist(q_rows, grid, metric="sqeuclidean")
@@ -931,11 +993,11 @@ def solve_tinto_e2_relocation(
     if (
         coords.shape != (n_features, 2)
         or np.any(coords < 0)
-        or np.any(coords >= p)
+        or np.any(coords >= (height, width))
         or len(np.unique(coords, axis=0)) != n_features
     ):
         raise RuntimeError("Relocation solver no produjo una inyeccion valida")
 
-    m_matrix = np.zeros((p, p), dtype=np.float64)
+    m_matrix = np.zeros((height, width), dtype=np.float64)
     m_matrix[coords[:, 0], coords[:, 1]] = 1.0
     return coords, m_matrix, shifted, vertices, Z

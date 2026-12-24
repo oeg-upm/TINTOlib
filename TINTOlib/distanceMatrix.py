@@ -27,6 +27,9 @@ class DistanceMatrix(AbstractImageMethod):
     DistanceMatrix: Represents a distance matrix of all normalized variables within the range [0, 1].
 
     This method constructs a distance matrix for the given data and represents it as an image. 
+
+    There is no ``image_size`` parameter: the number of variables fixes the image shape.
+
     Parameters:
     ----------
     problem : str, optional
@@ -61,14 +64,31 @@ class DistanceMatrix(AbstractImageMethod):
         *,
         format: str = default_format,
     ):
+        from TINTOlib.utils.image_io import _int
+
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
         super().__init__(problem=problem, verbose=verbose, transformer=transformer, format=format)
 
-        self.zoom = zoom
+        self.zoom = _int(zoom, "zoom", 1)
         self._coord_feature_names = None
         self._coord_state_available = False
+
+    def _prepare_export_destination(self, folder):
+        self._validate_int_params()
+        return super()._prepare_export_destination(folder)
+
+    def _validate_int_params(self) -> None:
+        """Check the integer parameters again, in case they changed after construction."""
+        from TINTOlib.utils.image_io import _int
+
+        _int(self.zoom, "zoom", 1)
+
+    def fit_transform(self, data, folder):
+        # Reject before the base class invalidates the fitted state.
+        self._validate_int_params()
+        return super().fit_transform(data, folder)
 
     def _reset_private_fit_state(self) -> None:
         super()._reset_private_fit_state()

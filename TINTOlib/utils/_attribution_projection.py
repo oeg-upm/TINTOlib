@@ -98,8 +98,7 @@ class AttributionProjection:
     def state_headers(self, encoder, features):
         kind = self.encoder_type.__name__
         if kind == "TINTO":
-            p = strict_int(encoder.pixels, "pixels", minimum=1)
-            _array_header(getattr(encoder, "m", None), "TINTO.m", (p, p))
+            _array_header(getattr(encoder, "m", None), "TINTO.m", encoder._get_logical_grid_shape())
             _array_header(getattr(encoder, "pos_pixel_caract", None), "TINTO.pos_pixel_caract", (features, 2))
             submatrix = getattr(encoder, "submatrix", None)
             blur = getattr(encoder, "blur", None)
@@ -122,8 +121,8 @@ class AttributionProjection:
                 _array_header(vector, f"IGTD.coordinate[{axis}]", (features,), integer=True)
         elif kind == "REFINED":
             grid = getattr(encoder, "map_in_int_MDS", None)
-            if type(grid) is not np.ndarray or grid.ndim != 2 or grid.shape[0] != grid.shape[1]:
-                raise RuntimeError("Spatial state REFINED.map_in_int_MDS requires a square ndarray.")
+            if type(grid) is not np.ndarray or grid.ndim != 2:
+                raise RuntimeError("Spatial state REFINED.map_in_int_MDS requires a 2D ndarray.")
             _array_header(getattr(encoder, "coords_MDS", None), "REFINED.coords_MDS",
                           (features, 2), integer=True)
             names = getattr(encoder, "gene_names_MDS", None)

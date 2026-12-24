@@ -192,6 +192,12 @@ class MappingMethod(AbstractImageMethod):
         super()._reset_private_fit_state()
         self._coord_layout_available = False
 
+    def _legacy_fit_feature_labels(self):
+        mapping = getattr(self, "_features_mapping", None)
+        if isinstance(mapping, pd.DataFrame) and "feature" in mapping.columns and len(mapping) > 0:
+            return tuple(mapping["feature"])
+        return None
+
     def _clear_absent_loaded_layout_state(self, raw_variables: dict) -> None:
         if "_features_mapping" not in raw_variables:
             self._features_mapping = None
@@ -273,6 +279,12 @@ class MappingMethod(AbstractImageMethod):
 
     def _supports_dual_export(self) -> bool:
         return type(self)._img_to_file is MappingMethod._img_to_file
+
+    def _strict_npy_destination_guard(self) -> bool:
+        return True
+
+    def _npy_legacy_destination_compat(self) -> bool:
+        return True
 
     def _build_features_mapping(self, features, features_positions):
         """
@@ -511,17 +523,26 @@ class MappingMethod(AbstractImageMethod):
 
         """
         if self.format == constants.both_format:
-            from TINTOlib.utils.image_io import _atomic_group
+            from TINTOlib.utils.image_io import _atomic_new_group
 
             filepath = self._validate_dual_relpath(
                 "features_positions.csv", require_regular_file=True
             )
             os.makedirs(os.path.dirname(filepath), exist_ok=True)
-            _atomic_group(
-                [(filepath, lambda p: self._features_mapping.to_csv(p, index=False))],
-                overwrite=False,
+            _atomic_new_group(
+                [(filepath, lambda p: self._features_mapping.to_csv(p, index=False))]
             )
             self._register_dual_artifact(filepath)
+        elif self.format == constants.npy_format:
+            from TINTOlib.utils.image_io import _write_standalone
+
+            filepath = self._validate_npy_relpath(
+                "features_positions.csv", require_regular_file=True
+            )
+            os.makedirs(os.path.dirname(filepath), exist_ok=True)
+            _write_standalone(
+                filepath, lambda p: self._features_mapping.to_csv(p, index=False), overwrite=True
+            )
         else:
             filepath = os.path.join(self.folder, "features_positions.csv")
             self._features_mapping.to_csv(filepath, index=False)
@@ -569,7 +590,9 @@ class MappingMethod(AbstractImageMethod):
 
 
         if(self.format=='npy'):
-            np.save(file, image_matrix.astype(np.float64))
+            from TINTOlib.utils.image_io import _write_mapping_npy
+
+            _write_mapping_npy(image_matrix.astype(np.float64), file)
         elif self.png_clip is not None:
             from TINTOlib.utils.image_io import _write_native_png
 

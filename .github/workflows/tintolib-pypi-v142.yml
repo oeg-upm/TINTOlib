@@ -1,5 +1,5 @@
 # Keeps this file name because PyPI trusts it as a publisher.
-name: TINTOlib 1.4.2.post1 - publish new PyPI description
+name: TINTOlib 1.4.3 - publish to PyPI
 
 on:
   workflow_dispatch:
@@ -7,12 +7,12 @@ on:
 permissions: {}
 
 concurrency:
-  group: tintolib-pypi-v1-4-2-post1
+  group: tintolib-pypi-v1-4-3
   cancel-in-progress: false
 
 jobs:
   build:
-    name: Build and check that the code matches 1.4.2
+    name: Build and check the v1.4.3 tag
     if: github.repository == 'oeg-upm/TINTOlib' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
@@ -20,43 +20,177 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/v1.4.3
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
-      - name: Build
-        run: |
-          python -m pip install build twine
-          python -m build
-          python -m twine check --strict dist/*
-      - name: Compare with 1.4.2 and check the images
+      - name: Check the tag, the version and PyPI
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip download --no-deps --only-binary :all: -d old 'TINTOlib==1.4.2'
-          echo 'a81cc3579dd889361846c0cc12f188f41e25f5112e6d7f680c53f53347e9854e  old/tintolib-1.4.2-py3-none-any.whl' | sha256sum --check
-          python - <<'PY'
-          import email, re, urllib.request, zipfile
+          # Checkout can leave a lightweight local ref: fetch the real tag object again.
+          git fetch --no-tags --force origin '+refs/tags/v1.4.3:refs/tags/v1.4.3' '+refs/heads/main:refs/remotes/origin/main'
+          if [ "$(git cat-file -t refs/tags/v1.4.3)" != tag ]; then
+            echo 'v1.4.3 is not an annotated tag' >&2; exit 1
+          fi
+          commit="$(git rev-parse 'refs/tags/v1.4.3^{commit}')"
+          if [ "$(git rev-parse HEAD)" != "$commit" ]; then
+            echo 'The checkout is not the commit of v1.4.3' >&2; exit 1
+          fi
+          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+            echo 'The commit of v1.4.3 is not in main' >&2; exit 1
+          fi
+          python -I - <<'PY'
+          import re
+          import tomllib
+          import urllib.error
+          import urllib.request
           from pathlib import Path
 
-          def read(path):
-              z = zipfile.ZipFile(path)
-              code = {n: z.read(n) for n in z.namelist() if n.startswith('TINTOlib/')}
-              name = next(n for n in z.namelist() if n.endswith('.dist-info/METADATA'))
-              return code, email.message_from_bytes(z.read(name))
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
 
-          old_code, old = read('old/tintolib-1.4.2-py3-none-any.whl')
-          new_code, new = read('dist/tintolib-1.4.2.post1-py3-none-any.whl')
-          assert old_code == new_code, 'The code differs from 1.4.2'
-          for field in ('Requires-Dist', 'Requires-Python', 'Provides-Extra'):
-              assert old.get_all(field) == new.get_all(field), field
-          assert new['Version'] == '1.4.2.post1'
+          project = tomllib.loads(Path('pyproject.toml').read_text(encoding='utf-8'))['project']
+          require(project['version'] == '1.4.3', 'pyproject.toml does not say 1.4.3')
+          changelog = Path('CHANGELOG.md').read_text(encoding='utf-8')
+          require(re.search(r'(?m)^## 1\.4\.3 - \d{4}-\d{2}-\d{2}$', changelog),
+                  'CHANGELOG.md has no dated 1.4.3 header')
+          try:
+              with urllib.request.urlopen('https://pypi.org/pypi/TINTOlib/1.4.3/json', timeout=30) as answer:
+                  status = answer.status
+          except urllib.error.HTTPError as error:
+              status = error.code
+          require(status == 404, f'PyPI answered {status} for 1.4.3, expected 404')
+          print('OK: annotated tag in main, version 1.4.3, not yet on PyPI')
+          PY
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+      - name: Compare the wheel with the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I - <<'PY'
+          import subprocess
+          import zipfile
+          from pathlib import Path
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          names = sorted(p.name for p in Path('dist').iterdir())
+          require(names == ['tintolib-1.4.3-py3-none-any.whl', 'tintolib-1.4.3.tar.gz'],
+                  f'unexpected files in dist/: {names}')
+          listed = subprocess.check_output(['git', 'ls-files', '-z', 'TINTOlib']).decode().split('\0')
+          tagged = {path: subprocess.check_output(['git', 'cat-file', 'blob', f'HEAD:{path}'])
+                    for path in listed if path}
+          with zipfile.ZipFile('dist/tintolib-1.4.3-py3-none-any.whl') as wheel:
+              entries = [n for n in wheel.namelist() if not n.endswith('/')]
+              code = {n: wheel.read(n) for n in entries if n.startswith('TINTOlib/')}
+              other = [n for n in entries
+                       if not n.startswith(('TINTOlib/', 'tintolib-1.4.3.dist-info/'))]
+          require(not other, f'the wheel holds other packages or files: {other}')
+          require(sorted(code) == sorted(tagged), 'the wheel and the tag list different files')
+          different = [n for n in sorted(code) if code[n] != tagged[n]]
+          require(not different, f'the wheel code differs from the tag: {different}')
+          print('OK: the wheel holds TINTOlib/ exactly as tagged;', len(code), 'files')
+          PY
+      - name: Install the wheel in a clean environment and try it
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/python" -m pip install dist/tintolib-1.4.3-py3-none-any.whl
+          readme="$PWD/README_PYPI.md"
+          mkdir "$RUNNER_TEMP/smoke-run"
+          cd "$RUNNER_TEMP/smoke-run"
+          MPLBACKEND=Agg "$RUNNER_TEMP/smoke/bin/python" -I - "$readme" <<'PY'
+          import importlib
+          import re
+          import sys
+          import warnings
+          from pathlib import Path
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit('Smoke test failed: ' + message)
+
+          readme = Path(sys.argv[1]).read_text(encoding='utf-8')
+
+          import TINTOlib
+          require(TINTOlib.__version__ == '1.4.3', f'__version__ is {TINTOlib.__version__!r}')
+          package = Path(TINTOlib.__file__).resolve().parent
+          require(package.is_relative_to(Path(sys.prefix).resolve()),
+                  f'TINTOlib is imported from {package}')
+
+          classes = {
+              'tinto': 'TINTO', 'igtd': 'IGTD', 'refined': 'REFINED', 'barGraph': 'BarGraph',
+              'distanceMatrix': 'DistanceMatrix', 'combination': 'Combination',
+              'supertml': 'SuperTML', 'featureWrap': 'FeatureWrap', 'bie': 'BIE',
+              'fotomics': 'Fotomics', 'deepInsight': 'DeepInsight', 'clusters': 'Clusters',
+          }
+          for module, name in classes.items():
+              getattr(importlib.import_module('TINTOlib.' + module), name)
+
+          block = re.search(r'^## Quickstart\n.*?^```python\n(.*?)^```', readme, re.S | re.M)
+          require(block, 'no Quickstart code in README_PYPI.md')
+          with warnings.catch_warnings(record=True) as seen:
+              warnings.simplefilter('always')
+              exec(compile(block.group(1), '<quickstart>', 'exec'), {'__name__': '__main__'})
+          own = [str(w.message) for w in seen if issubclass(w.category, FutureWarning)
+                 and (w.filename == '<quickstart>' or Path(w.filename).resolve().is_relative_to(package))]
+          require(not own, f'the Quickstart emits FutureWarning: {own}')
+          for split in ('train', 'val'):
+              require(list(Path('images', split).rglob('*.png')), f'no PNG images in images/{split}')
+
+          import numpy as np
+          import pandas as pd
+          from TINTOlib.tinto import TINTO
+
+          data = pd.DataFrame(np.random.default_rng(0).uniform(size=(10, 6)),
+                              columns=[f'f{i}' for i in range(6)])
+          data['target'] = np.arange(10) % 2
+          TINTO(problem='classification', image_size=(8, 8), format='both').fit_transform(data, 'both')
+          out = Path('both')
+          for kind in ('png', 'npy'):
+              count = len(list((out / kind).rglob('*.' + kind)))
+              require(count == 10, f'{kind}/ holds {count} files, expected 10')
+          for name in ('classification.csv', 'image_exports.csv', 'features_positions.csv'):
+              require((out / name).is_file(), f'missing {name}')
+
+          with warnings.catch_warnings(record=True) as seen:
+              warnings.simplefilter('always')
+              TINTO(problem='classification', pixels=8)
+          require(any(issubclass(w.category, FutureWarning) and '`pixels`' in str(w.message) for w in seen),
+                  'pixels=8 does not emit FutureWarning')
+          print('OK: smoke test')
+          PY
+      - name: Check the images of the PyPI page
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I - <<'PY'
+          import re
+          import urllib.request
+          from pathlib import Path
+
           text = Path('README_PYPI.md').read_text(encoding='utf-8')
           images = sorted(set(re.findall(r'src="(https://[^"]+)"', text)))
+          if not images:
+              raise SystemExit('README_PYPI.md lists no images')
           for url in images:
               with urllib.request.urlopen(url, timeout=30) as answer:
-                  assert answer.status == 200, url
-          print('OK: same code and dependencies;', len(images), 'images available')
+                  if answer.status != 200:
+                      raise SystemExit(f'{url} answered {answer.status}')
+          print('OK:', len(images), 'images available')
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -40,7 +40,7 @@ def evaluate_swap(coord1,coord2,dist_matr,mapping_in_int,original_corr = -2):
     # If out of bound, return NaN. 
     if coord1[0]<0 or coord1[1]<0 or coord2[0]<0 or coord2[1]<0:
         return np.nan
-    if coord1[0]>=the_map.shape[0] or coord1[1]>=the_map.shape[0] or coord2[0]>=the_map.shape[0] or coord2[1]>=the_map.shape[0]:
+    if coord1[0]>=the_map.shape[0] or coord1[1]>=the_map.shape[1] or coord2[0]>=the_map.shape[0] or coord2[1]>=the_map.shape[1]:
         return np.nan
     # If not given, recompute.
     if original_corr<-1 or original_corr>1:
@@ -88,7 +88,7 @@ def execute_coordination_swap(coord1,coord2,mapping_in_int):
     if coord1[0]<0 or coord1[1]<0 or coord2[0]<0 or coord2[1]<0:
         raise Warning("Swapping failed:",coord1,coord2,"-- Negative coordnation.")
         return the_map
-    if coord1[0]>the_map.shape[0] or coord1[1]>the_map.shape[0] or coord2[0]>the_map.shape[0] or coord2[1]>the_map.shape[0]:
+    if coord1[0]>the_map.shape[0] or coord1[1]>the_map.shape[1] or coord2[0]>the_map.shape[0] or coord2[1]>the_map.shape[1]:
         raise Warning("Swapping failed:",coord1,coord2,"-- Coordnation out of bound.")
         return the_map
 

@@ -245,7 +245,7 @@ class TestLogScalerUatFix01(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="tinto_logscaler_fix01_") as tmp:
             out_dir = pathlib.Path(tmp) / "fotomics_both"
-            model = Fotomics(image_dim=6, problem="classification", random_seed=205, format="both")
+            model = Fotomics(image_dim=6, problem="classification", random_seed=205, format="both", relocate=None)
             model.fit(df_tr)
             with warnings.catch_warnings(record=True) as caught_f:
                 warnings.simplefilter("always", RuntimeWarning)

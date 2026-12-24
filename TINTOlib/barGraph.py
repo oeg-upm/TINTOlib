@@ -28,6 +28,9 @@ class BarGraph(AbstractImageMethod):
     This method visualizes data as a bar graph, where each variable is represented as a bar with a configurable 
     width and gap between bars.
 
+    There is no ``image_size`` parameter: the number of variables, ``pixel_width`` and
+    ``gap`` fix the image shape.
+
     Parameters:
     ----------
     problem : str, optional
@@ -79,7 +82,7 @@ class BarGraph(AbstractImageMethod):
         format: str = default_format,
         clip_bars: bool = False,
     ):
-        from TINTOlib.utils.image_io import _strict_bool
+        from TINTOlib.utils.image_io import _int, _strict_bool
 
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
@@ -87,19 +90,10 @@ class BarGraph(AbstractImageMethod):
         super().__init__(problem=problem, verbose=verbose, transformer=transformer, format=format)
         _strict_bool(clip_bars, "clip_bars")
 
-        if not isinstance(pixel_width, int):
-            raise TypeError(f"pixel_width must be of type int (got {type(pixel_width)})")
-        if pixel_width <= 0:
-            raise ValueError(f"pixel_width must be positive (got {pixel_width})")
-        if not isinstance(gap, int):
-            raise TypeError(f"gap must be of type int (got {type(gap)})")
-        if pixel_width < 0:
-            raise ValueError(f"gap cannot be negative (got {gap})")
-        
-        self.pixel_width = pixel_width
-        self.gap = gap
+        self.pixel_width = _int(pixel_width, "pixel_width", 1)
+        self.gap = _int(gap, "gap", 0)
 
-        self.zoom = zoom
+        self.zoom = _int(zoom, "zoom", 1)
         self.clip_bars = clip_bars
         self._coord_feature_names = None
         self._coord_state_available = False
@@ -109,7 +103,21 @@ class BarGraph(AbstractImageMethod):
 
         self._validate_format(self.format)
         _strict_bool(self.clip_bars, "clip_bars")
+        self._validate_int_params()
         return super()._prepare_export_destination(folder)
+
+    def _validate_int_params(self) -> None:
+        """Check the integer parameters again, in case they changed after construction."""
+        from TINTOlib.utils.image_io import _int
+
+        _int(self.pixel_width, "pixel_width", 1)
+        _int(self.gap, "gap", 0)
+        _int(self.zoom, "zoom", 1)
+
+    def fit_transform(self, data, folder):
+        # Reject before the base class invalidates the fitted state.
+        self._validate_int_params()
+        return super().fit_transform(data, folder)
 
     def _reset_private_fit_state(self) -> None:
         super()._reset_private_fit_state()

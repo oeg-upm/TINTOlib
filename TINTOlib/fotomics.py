@@ -6,9 +6,19 @@ from TINTOlib.utils.LogScaler import LogScaler
 from TINTOlib.utils.geometry import get_minimum_rectangle
 from TINTOlib.paramImageMethod import ParamImageMethod
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils.image_size import (
+    UNSET,
+    check_image_size,
+    reject_legacy_conflict,
+    request_for,
+    split_shape,
+    warn_legacy,
+)
 from TINTOlib.utils.relocate import (
     _DEFAULT_ALGORITHM_OPT,
+    _OMITTED_RELOCATE,
     _param_relocate_migration_message,
+    _public_relocate_property,
 )
 
 ###########################################################
@@ -31,8 +41,10 @@ class Fotomics(ParamImageMethod):
 
     Parameters:
     ----------
-    image_dim : int
-        Order size for a square matrix image
+    image_dim : int, optional
+        Deprecated: use ``image_size``. ``image_dim=n`` (also as first positional
+        argument) gives the same result as ``image_size=(n, n)`` and emits a
+        ``FutureWarning``.
     problem : str, optional
         The type of problem, defining how the images are grouped.
         Default is 'classification'. Valid values: ['classification', 'unsupervised', 'regression'].
@@ -54,10 +66,30 @@ class Fotomics(ParamImageMethod):
     assignment_method : str, optional
         Using to apply different techniques to mapping features with pixels. Default is 'bin'.
     relocate : {'lsa', 'greedy'} or None, optional
-        Canonical feature-to-pixel relocation selector. ``None`` (default)
-        disables additional relocation (using internal ``'lsa'`` when the
-        initial assigner optimizes). Boolean values are deprecated since 1.4.2:
-        still accepted for temporary compatibility, with a ``FutureWarning``.
+        By default, TINTO, DeepInsight and Fotomics now relocate features so that no two of them
+        share a pixel, using an exact assignment solver (``relocate='lsa'``), whenever the
+        configuration and the data allow it. Relocation improved development-set performance in
+        most of our comparisons (97 of 132), but not in every dataset or architecture. Use
+        ``relocate=None`` to reproduce the original method. The comparisons used 20x20, PCA and
+        no blur; Fotomics was evaluated with MinMax scaling and
+        ``outliers_treatment='max/min'``, not with its defaults (LogScaler and ``'zero'``).
+        In TINTO the assignment is global, so features that did not share a pixel can also move;
+        in DeepInsight and Fotomics only features that share a pixel move.
+        ``None`` disables additional relocation (using internal ``'lsa'`` when the initial
+        assigner optimizes). Boolean values are deprecated since 1.4.2: still accepted for
+        temporary compatibility, with a ``FutureWarning``.
+        When the argument is omitted, ``'lsa'`` is applied only if it is admissible;
+        otherwise the method behaves as with ``None``, without error or warning. That is
+        the case with ``algorithm_opt`` given, or more features than pixels.
+        ``relocate_metric`` without ``relocate`` asks for ``'lsa'`` and raises if that is
+        impossible. The choice is made at every ``fit`` from TRAIN; ``transform`` does not
+        change it.
+        The attribute ``relocate`` is ``None`` before ``fit`` when the argument is omitted
+        (``'lsa'`` if ``relocate_metric`` is given); after ``fit`` it holds what was
+        applied. Assigning the attribute before ``fit`` makes the value explicit. Saved
+        models keep their value.
+        Assigning it is equivalent to constructing the encoder with that value and
+        without ``algorithm_opt``.
     algorithm_opt : str, optional
         Deprecated since 1.4.2 (passing it emits a ``FutureWarning``); preserved
         for historical calls and not part of the canonical API.
@@ -87,6 +119,9 @@ class Fotomics(ParamImageMethod):
         ``(0.0, 1.0)``.
         A ``(lo, hi)`` tuple sets the bounds explicitly. The NPY raster is never
         clipped; active clipping is rejected with ``format='npy'``.
+        ``None`` and ``"auto"`` gave similar accuracy in our tests. Use ``"auto"`` when
+        absolute intensity matters or isolated outliers are expected. Consider ``None`` when
+        all features may drift together.
     relocate_metric : None, str or ('minkowski', p), keyword-only, optional
         Geometric cost of the displacement made when ``relocate`` is active (only the
         features that share a pixel with a more relevant one move). ``None`` (default)
@@ -100,10 +135,16 @@ class Fotomics(ParamImageMethod):
         ``None`` with ``relocate`` inactive raises ``ValueError``. It is a fit setting,
         not a record of the layout: ``transform`` does not use it, and changing it after
         ``fit`` changes nothing until the next ``fit``.
+    image_size : 'default' or (height, width), keyword-only, optional
+        Canvas in pixels (rows, columns) before ``zoom``. ``'default'`` means
+        ``(20, 20)``. With ``relocate`` active ``height * width`` must be at least the
+        number of features F.
     """
 
+    relocate = _public_relocate_property("_relocate")
+
     def __init__(self,
-            image_dim,
+            image_dim=UNSET,
             problem=None,
             transformer=_DEFAULT_TRANSFORMER,
             verbose=False,
@@ -112,7 +153,7 @@ class Fotomics(ParamImageMethod):
             max_percentile=90,
             outliers_treatment=constants.zero_option,
             assignment_method=constants.bin_digitize_assigner,
-            relocate: Optional[Literal["lsa", "greedy"]] = None,
+            relocate: Optional[Literal["lsa", "greedy"]] = _OMITTED_RELOCATE,
             algorithm_opt=_DEFAULT_ALGORITHM_OPT,
             group_method=constants.avg_option,
             zoom=default_zoom,
@@ -122,13 +163,28 @@ class Fotomics(ParamImageMethod):
             *,
             png_clip: Optional[Union[Literal["auto"], Tuple[float, float]]] = None,
             relocate_metric=None,
+            image_size: Union[Tuple[int, int], Literal["default"]] = "default",
             ):
+
+        checked_size = check_image_size(image_size, "Fotomics")
+        legacy_size = image_dim is not UNSET
+        if legacy_size:
+            reject_legacy_conflict("image_dim", checked_size)
+            side, shape = image_dim, None
+        else:
+            side, shape = split_shape(request_for("Fotomics", checked_size))
 
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = LogScaler()
-                
+
+        # Omitted: decided at fit. A metric is a request for 'lsa'; passing
+        # algorithm_opt keeps the behaviour of earlier versions (no relocation).
+        omitted = relocate is _OMITTED_RELOCATE
+        if omitted:
+            relocate = constants.linear_sum_assigner if relocate_metric is not None else None
+
         super().__init__(
-            image_dim,
+            side,
             problem,
             transformer,
             verbose,
@@ -143,6 +199,8 @@ class Fotomics(ParamImageMethod):
             png_clip=png_clip,
             relocate_metric=relocate_metric,
         )
+        self._set_canvas(side, shape)
+        self._relocate_omitted = omitted and algorithm_opt is _DEFAULT_ALGORITHM_OPT
         self.__min_percentile = min_percentile
         self.__max_percentile = max_percentile
         self.__outliers = outliers
@@ -158,6 +216,8 @@ class Fotomics(ParamImageMethod):
         )
         if message is not None:
             warnings.warn(message, FutureWarning, stacklevel=2)
+        if legacy_size:
+            warn_legacy("image_dim", (image_dim, image_dim))
 
     def __fourier_transform(self,X):
         """

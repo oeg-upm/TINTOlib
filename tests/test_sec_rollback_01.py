@@ -633,7 +633,7 @@ class SecRollback01Tests(unittest.TestCase):
         """MappingMethod (TINTO): ordinary manifest-failure rollback (new & pre-existing root) and tampered subdir rejection."""
         for existed in (False, True):
             with self.subTest(case="tinto_ordinary_manifest_rollback", existed=existed):
-                model = TINTO(problem="classification", pixels=8, blur=False, format="both")
+                model = TINTO(problem="classification", pixels=8, blur=False, format="both", relocate=None)
                 out_dir = self.root / f"case07a_tinto_existed_{existed}"
                 if existed:
                     out_dir.mkdir()
@@ -657,7 +657,7 @@ class SecRollback01Tests(unittest.TestCase):
                     self.assertFalse(os.path.lexists(out_dir))
 
         with self.subTest(case="tinto_tampered_png_00_before_manifest_fail"):
-            model = TINTO(problem="classification", pixels=8, blur=False, format="both")
+            model = TINTO(problem="classification", pixels=8, blur=False, format="both", relocate=None)
             model.fit(self.df_cls)
             out_dir = self.root / "case07b_tinto_tampered"
             backup_00 = self.root / "case07b_orig_png_00"
@@ -787,7 +787,7 @@ class SecRollback01Tests(unittest.TestCase):
             out_ft = self.root / "case08_tinto_ft"
             pkl_path = self.root / "case08_tinto.pkl"
 
-            tinto = TINTO(problem="classification", pixels=8, blur=False, format="both")
+            tinto = TINTO(problem="classification", pixels=8, blur=False, format="both", relocate=None)
             tinto.fit_transform(self.df_cls, str(out_ft))
             self._assert_clean_dual_output(out_ft, "classification.csv", len(self.df_cls), expect_fp=True)
             tinto.saveHyperparameters(str(pkl_path))

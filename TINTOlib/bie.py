@@ -39,6 +39,9 @@ class BIE(AbstractImageMethod):
     Each feature's value is converted to its binary representation, which is then used to create rows in the image. 
     This method preserves precise numeric information but may not effectively capture relationships between features.
 
+    There is no ``image_size`` parameter: the data fix the image shape, which is
+    (variables, precision), one row per variable and one column per bit.
+
     Parameters:
     ----------
     problem : str, optional
@@ -121,6 +124,14 @@ class BIE(AbstractImageMethod):
         "learned_pearson_greedy",
         "original_order",
     )
+
+    def _accepts_feature_order(self, expected, received) -> bool:
+        # cBIE selects its columns by name, so their order is free. A transformer may work
+        # by position, so this holds only without one.
+        if not (self.correlated and len(self.__columns_sorted) > 0 and self.transformer is None):
+            return False
+        # A permutation: unique names, same count, same set.
+        return len(set(expected)) == len(expected) == len(received) and set(expected) == set(received)
 
     def _reset_private_fit_state(self) -> None:
         super()._reset_private_fit_state()
@@ -264,6 +275,12 @@ class BIE(AbstractImageMethod):
         return True
 
     def _supports_dual_export(self) -> bool:
+        return True
+
+    def _strict_npy_destination_guard(self) -> bool:
+        return True
+
+    def _npy_legacy_destination_compat(self) -> bool:
         return True
 
     def __convert_samples_to_binary(self, data: np.ndarray) -> Iterator[List[List[int]]]:

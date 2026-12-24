@@ -30,6 +30,8 @@ class Combination(AbstractImageMethod):
     This method generates a hybrid visualization by combining the outputs of the 
     Distance Matrix and BarGraph methods into a single image representation.
 
+    There is no ``image_size`` parameter: the number of variables fixes the image shape.
+
     Parameters:
     ----------
     problem : str, optional
@@ -73,7 +75,7 @@ class Combination(AbstractImageMethod):
         format: str = default_format,
         clip_bars: bool = False,
     ):
-        from TINTOlib.utils.image_io import _strict_bool
+        from TINTOlib.utils.image_io import _int, _strict_bool
 
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
@@ -81,7 +83,7 @@ class Combination(AbstractImageMethod):
         super().__init__(problem=problem, verbose=verbose, transformer=transformer, format=format)
         _strict_bool(clip_bars, "clip_bars")
 
-        self.zoom = zoom
+        self.zoom = _int(zoom, "zoom", 1)
         self.clip_bars = clip_bars
         self._coord_feature_names = None
         self._coord_state_available = False
@@ -91,7 +93,19 @@ class Combination(AbstractImageMethod):
 
         self._validate_format(self.format)
         _strict_bool(self.clip_bars, "clip_bars")
+        self._validate_int_params()
         return super()._prepare_export_destination(folder)
+
+    def _validate_int_params(self) -> None:
+        """Check the integer parameters again, in case they changed after construction."""
+        from TINTOlib.utils.image_io import _int
+
+        _int(self.zoom, "zoom", 1)
+
+    def fit_transform(self, data, folder):
+        # Reject before the base class invalidates the fitted state.
+        self._validate_int_params()
+        return super().fit_transform(data, folder)
 
     def _reset_private_fit_state(self) -> None:
         super()._reset_private_fit_state()

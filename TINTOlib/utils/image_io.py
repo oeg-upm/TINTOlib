@@ -25,6 +25,7 @@ Design contracts:
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -379,12 +380,85 @@ def _read_npy(path, layout=None):
     return _array(a), layout
 
 
-def _atomic_group(pairs, *, overwrite=False):
+# os.link errors that mean "this filesystem has no hard links" (e.g. exFAT).
+_NO_HARDLINK_ERRNOS = frozenset(
+    getattr(errno, name)
+    for name in ("ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM")
+    if hasattr(errno, name)
+)
+
+
+def _identity(path):
+    st = os.lstat(path)
+    return (st.st_dev, st.st_ino)
+
+
+def _publish_new(tmp, p, published, fsync=True):
+    """Publish staged ``tmp`` as the new file ``p``, never replacing an existing one.
+
+    ``published`` receives ``(p, tmp, None)`` for a hard link, or ``(p, None, identities)``
+    when the filesystem has no hard links. ``p`` is then created exclusively and ``tmp``
+    is copied into that same file: nothing is renamed over ``p``, but ``p`` is visible
+    while it is being written and can be left incomplete if the process dies.
+    """
+    try:
+        os.link(tmp, p)
+    except OSError as exc:
+        if exc.errno not in _NO_HARDLINK_ERRNOS:
+            raise
+    else:
+        published.append((p, tmp, None))
+        return
+
+    # Create the name exclusively (fails if anything is there) and write through that
+    # one descriptor, so no other file can ever be replaced.
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    fd = os.open(p, flags, 0o600)
+    owned = set()
+    published.append((p, None, owned))
+    with os.fdopen(fd, "wb") as out:
+        try:
+            with open(tmp, "rb") as source:
+                shutil.copyfileobj(source, out)
+            out.flush()
+            if fsync:
+                os.fsync(out.fileno())
+            if hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(out.fileno(), stat.S_IMODE(os.stat(tmp).st_mode))
+                except OSError:
+                    pass  # e.g. exFAT has no POSIX permissions
+        finally:
+            # Taken after writing: a filesystem may renumber an empty file. After a
+            # failed copy, buffered bytes are written out first for the same reason.
+            try:
+                out.flush()
+            except OSError:
+                pass
+            st = os.fstat(out.fileno())
+            owned.add((st.st_dev, st.st_ino))
+        try:
+            current = _identity(p)
+        except FileNotFoundError:
+            current = None
+        if current not in owned:
+            raise OSError(f"Destination changed by another process during publication: {p}")
+
+
+def _atomic_group(pairs, *, overwrite=False, fsync=True):
     """Stage all outputs in their target directories, fsync, then publish cleanly.
 
-    When ``overwrite=False`` (default), publication uses ``os.link`` so existing
-    files can never be clobbered. On any Python exception, staged temporary files
-    and links published earlier in the same group are rolled back.
+    ``fsync=False`` skips the flush to disk (standalone NPY exports); staging,
+    atomic replacement, backups and every path check are unchanged.
+
+    When ``overwrite=False`` (default), publication never replaces an existing file:
+    it uses ``os.link``, or, where hard links are not supported, creates each name
+    exclusively and copies the staged file into it. Without hard links the file is
+    written directly under its final name, so another process can see it half
+    written, and it can be left incomplete if the process dies.
+    On any Python exception, staged temporary files and files published by the same
+    group are removed. That cleanup checks each file's identity before deleting it,
+    but does not protect against another process modifying the folder at the same time.
     When ``overwrite=True``, targets must be non-existent or regular non-symlink
     files; existing targets are backed up in their parent directories before
     publication and restored (or newly created targets removed) on ordinary
@@ -427,8 +501,9 @@ def _atomic_group(pairs, *, overwrite=False):
             tmp = Path(tmp_name)
             staged.append((p, tmp))
             writer(tmp)
-            with tmp.open("rb+") as f:
-                os.fsync(f.fileno())
+            if fsync:
+                with tmp.open("rb+") as f:
+                    os.fsync(f.fileno())
 
         if overwrite:
             for p, _ in staged:
@@ -445,8 +520,9 @@ def _atomic_group(pairs, *, overwrite=False):
                     bak_path = Path(bak_name)
                     backups.append(bak_path)
                     shutil.copyfile(p, bak_path)
-                    with bak_path.open("rb+") as bf:
-                        os.fsync(bf.fileno())
+                    if fsync:
+                        with bak_path.open("rb+") as bf:
+                            os.fsync(bf.fileno())
                     os.chmod(bak_path, stat.S_IMODE(st.st_mode))
                     backup_map[p] = bak_path
                 else:
@@ -466,8 +542,7 @@ def _atomic_group(pairs, *, overwrite=False):
                 os.replace(tmp, p)
                 overwritten.append((p, backup_map.get(p)))
             else:
-                os.link(tmp, p)
-                published.append((p, tmp))
+                _publish_new(tmp, p, published, fsync=fsync)
     except BaseException as primary_exc:
         if overwrite:
             rollback_failures = []
@@ -492,9 +567,9 @@ def _atomic_group(pairs, *, overwrite=False):
                     f"{primary_exc}) and rollback failed for: {'; '.join(rollback_failures)}"
                 ) from primary_exc
         else:
-            for p, tmp in reversed(published):
+            for p, tmp, owned in reversed(published):
                 try:
-                    if p.samefile(tmp):
+                    if p.samefile(tmp) if owned is None else _identity(p) in owned:
                         p.unlink()
                 except FileNotFoundError:
                     pass
@@ -512,6 +587,74 @@ def _atomic_group(pairs, *, overwrite=False):
                 bak_path.unlink()
             except FileNotFoundError:
                 pass
+
+
+def _collapse_parent_references(raw_path):
+    """Remove ``..`` from a path only where doing so matches the filesystem.
+
+    A component followed by ``..`` must not be a symlink or a regular file;
+    otherwise the path is refused. Paths without ``..`` are returned unchanged.
+    """
+    path = Path(os.fspath(raw_path))
+    if ".." not in path.parts:
+        return os.fspath(raw_path)
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    current = Path(path.anchor)
+    for part in path.parts[1:]:
+        if part != "..":
+            current = current / part
+            continue
+        if current.is_symlink() or (os.path.lexists(current) and not current.is_dir()):
+            raise _DestinationSecurityError(
+                f"Refusing '..' after a symlink or non-directory in destination path: {raw_path}"
+            )
+        current = current.parent
+    return str(current)
+
+
+def _plain_file_mode_writer(dst, write):
+    """Wrap an ``_atomic_group`` writer so ``dst`` gets the mode a direct write would give.
+
+    Atomic staging files are created owner-only. This keeps the permissions of an
+    existing destination, and the process umask default for a new one.
+    """
+    dst = Path(dst)
+
+    def wrapped(tmp):
+        try:
+            mode = stat.S_IMODE(os.stat(dst).st_mode)
+        except FileNotFoundError:
+            mode = None
+        tmp.unlink()
+        with open(tmp, "xb"):
+            pass
+        if mode is not None:
+            os.chmod(tmp, mode)
+        write(tmp)
+
+    return wrapped
+
+
+def _write_mapping_npy(npy_array, npy_path):
+    """Atomically write a mapping-method NPY raster without following symlinks."""
+    dst = Path(_collapse_parent_references(npy_path))
+    _validate_non_symlink_ancestors(dst, target_kind="file", allow_system_root_links=True)
+    _write_standalone(dst, _npy_writer(npy_array), overwrite=True)
+
+
+def _write_standalone(dst, write, *, overwrite):
+    """Publish one standalone NPY file (or its CSV): usual permissions, no flush to disk."""
+    _atomic_group(
+        [(dst, _plain_file_mode_writer(dst, write))], overwrite=overwrite, fsync=False
+    )
+
+
+def _atomic_new_group(pairs):
+    """Publish a new ``format='both'`` group with the user's usual file permissions."""
+    _atomic_group(
+        [(p, _plain_file_mode_writer(p, write)) for p, write in pairs], overwrite=False
+    )
 
 
 def _different_paths(src, dst):
@@ -649,12 +792,11 @@ def _write_native_pair(image_matrix, png_path, npy_path=None, *, cmap, png_bound
         png_writer = lambda p: plt.imsave(
             p, clipped, cmap=cmap, format="png", vmin=lo, vmax=hi
         )
-    _atomic_group(
+    _atomic_new_group(
         [
             (png_path, png_writer),
             (npy_path, _npy_writer(npy)),
-        ],
-        overwrite=False,
+        ]
     )
 
 
@@ -673,8 +815,9 @@ def _validate_bie_matrix(image_matrix):
 def _write_bie_npy(image_matrix, npy_path, *, overwrite=True):
     """Write a BIE/cBIE binary raster as uint8 NPY preserving exact {0, 255} levels."""
     npy = _validate_bie_matrix(image_matrix)
-    npy_path = _path(npy_path, ".npy")
-    _atomic_group([(npy_path, _npy_writer(npy))], overwrite=overwrite)
+    npy_path = Path(_collapse_parent_references(_path(npy_path, ".npy")))
+    _validate_non_symlink_ancestors(npy_path, target_kind="file", allow_system_root_links=True)
+    _write_standalone(npy_path, _npy_writer(npy), overwrite=overwrite)
 
 
 def _write_bie_pair(image_matrix, png_path, npy_path=None, *, zoom):
@@ -685,7 +828,7 @@ def _write_bie_pair(image_matrix, png_path, npy_path=None, *, zoom):
     npy = _validate_bie_matrix(image_matrix)
     png_path = _path(png_path, ".png")
     npy_path = png_path.with_suffix(".npy") if npy_path is None else _path(npy_path, ".npy")
-    _atomic_group(
+    _atomic_new_group(
         [
             (
                 png_path,
@@ -694,8 +837,7 @@ def _write_bie_pair(image_matrix, png_path, npy_path=None, *, zoom):
                 ),
             ),
             (npy_path, _npy_writer(npy)),
-        ],
-        overwrite=False,
+        ]
     )
 
 
@@ -721,8 +863,9 @@ def _validate_clusters_npy(npy_matrix, expected_dtype):
 def _write_clusters_npy(npy_matrix, npy_path, *, expected_dtype=np.uint8, overwrite=True):
     """Write a Clusters raster (uint8 HW/HWC or opt-in pre-quantization float64) as NPY."""
     npy = _validate_clusters_npy(npy_matrix, expected_dtype)
-    npy_path = _path(npy_path, ".npy")
-    _atomic_group([(npy_path, _npy_writer(npy))], overwrite=overwrite)
+    npy_path = Path(_collapse_parent_references(_path(npy_path, ".npy")))
+    _validate_non_symlink_ancestors(npy_path, target_kind="file", allow_system_root_links=True)
+    _write_standalone(npy_path, _npy_writer(npy), overwrite=overwrite)
 
 
 def _write_clusters_pair(uint8_matrix, npy_matrix, png_path, npy_path=None, *, expected_dtype=np.uint8):
@@ -733,15 +876,18 @@ def _write_clusters_pair(uint8_matrix, npy_matrix, png_path, npy_path=None, *, e
     npy_path = png_path.with_suffix(".npy") if npy_path is None else _path(npy_path, ".npy")
 
     def _write_pil_png(p):
-        img = Image.fromarray(np.uint8(np.squeeze(u8)))
+        raster = np.uint8(u8)
+        # Only a trailing single-channel axis: a height or width of 1 is part of the canvas.
+        if raster.ndim == 3 and raster.shape[-1] == 1:
+            raster = raster[..., 0]
+        img = Image.fromarray(raster)
         img.save(p, format="PNG")
 
-    _atomic_group(
+    _atomic_new_group(
         [
             (png_path, _write_pil_png),
             (npy_path, _npy_writer(npy)),
-        ],
-        overwrite=False,
+        ]
     )
 
 
@@ -829,7 +975,7 @@ def _write_encoder_npy(
     )
     dst = _path(npy_path, ".npy")
     _validate_non_symlink_ancestors(dst, target_kind="file", allow_system_root_links=True)
-    _atomic_group([(dst, _npy_writer(npy))], overwrite=overwrite)
+    _write_standalone(dst, _npy_writer(npy), overwrite=overwrite)
 
 
 def _write_encoder_pair(
@@ -857,12 +1003,11 @@ def _write_encoder_pair(
     npy_dst = _path(npy_path, ".npy")
     _validate_non_symlink_ancestors(png_dst, target_kind="file", allow_system_root_links=True)
     _validate_non_symlink_ancestors(npy_dst, target_kind="file", allow_system_root_links=True)
-    _atomic_group(
+    _atomic_new_group(
         [
             (png_dst, png_writer),
             (npy_dst, _npy_writer(npy)),
-        ],
-        overwrite=False,
+        ]
     )
 
 
@@ -1988,21 +2133,38 @@ def load_image(
     return np.ascontiguousarray(a)
 
 
-def load_images(paths, **kwargs):
+def load_images(paths, *, max_batch_bytes=2 * 1024 ** 3, **kwargs):
     """Load an explicit ordered sequence of PNG/NPY files into a stacked NumPy batch.
 
+    ``paths`` is any iterable; the other keyword arguments are those of
+    :func:`load_image`, and its element limit applies to each image. The batch is
+    limited by memory: ``max_batch_bytes`` (default 2 GiB; ``None`` disables it)
+    is checked after the first image, as converted, and before the rest are read.
     Rejects empty sequences and mismatched shapes or dtypes across images.
     """
-    arrays = []
-    for path in paths:
-        a = load_image(path, **kwargs)
-        if arrays and (a.shape != arrays[0].shape or a.dtype != arrays[0].dtype):
+    if max_batch_bytes is not None:
+        max_batch_bytes = _int(max_batch_bytes, "max_batch_bytes", 1)
+    paths = list(paths)
+    if not paths:
+        raise ValueError("Empty image batch")
+
+    first = load_image(paths[0], **kwargs)
+    total = len(paths) * first.nbytes
+    if max_batch_bytes is not None and total > max_batch_bytes:
+        raise ValueError(
+            f"Batch of {len(paths)} images of shape {first.shape} and dtype {first.dtype} needs "
+            f"{total} bytes, above max_batch_bytes={max_batch_bytes}: at most "
+            f"{max_batch_bytes // first.nbytes} of these images fit. Raise max_batch_bytes "
+            "(None disables the limit) or load smaller batches."
+        )
+    batch = np.empty((len(paths), *first.shape), dtype=first.dtype)  # filled in place
+    batch[0] = first
+    for index in range(1, len(paths)):
+        a = load_image(paths[index], **kwargs)
+        if a.shape != first.shape or a.dtype != first.dtype:
             raise ValueError(
                 f"Batch images must share identical shape and dtype; "
-                f"got {a.shape}/{a.dtype} vs {arrays[0].shape}/{arrays[0].dtype}"
+                f"got {a.shape}/{a.dtype} vs {first.shape}/{first.dtype}"
             )
-        _size((len(arrays) + 1, *a.shape))
-        arrays.append(a)
-    if not arrays:
-        raise ValueError("Empty image batch")
-    return np.stack(arrays, axis=0).astype(arrays[0].dtype, copy=False)
+        batch[index] = a
+    return batch

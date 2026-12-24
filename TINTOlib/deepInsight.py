@@ -7,9 +7,19 @@ from TINTOlib.utils.geometry import get_minimum_rectangle
 from TINTOlib.paramImageMethod import ParamImageMethod
 from sklearn.preprocessing import MinMaxScaler
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils.image_size import (
+    UNSET,
+    check_image_size,
+    reject_legacy_conflict,
+    request_for,
+    split_shape,
+    warn_legacy,
+)
 from TINTOlib.utils.relocate import (
     _DEFAULT_ALGORITHM_OPT,
+    _OMITTED_RELOCATE,
     _param_relocate_migration_message,
+    _public_relocate_property,
     normalize_param_relocate_and_opt,
 )
 
@@ -33,8 +43,10 @@ class DeepInsight(ParamImageMethod):
 
     Parameters:
     ----------
-    image_dim : int
-        Order size for a square matrix image
+    image_dim : int, optional
+        Deprecated: use ``image_size``. ``image_dim=n`` (also as first positional
+        argument) gives the same result as ``image_size=(n, n)`` and emits a
+        ``FutureWarning``.
     problem : str, optional
         The type of problem, defining how the images are grouped.
         Default is 'classification'. Valid values: ['classification', 'unsupervised', 'regression'].
@@ -48,10 +60,30 @@ class DeepInsight(ParamImageMethod):
     assignment_method : str, optional
         Using to apply different techniques to mapping features with pixels. Default is 'bin'.
     relocate : {'lsa', 'greedy'} or None, optional
-        Canonical feature-to-pixel relocation selector. ``None`` (default)
-        disables additional relocation (using internal ``'lsa'`` when the
-        initial assigner optimizes). Boolean values are deprecated since 1.4.2:
-        still accepted for temporary compatibility, with a ``FutureWarning``.
+        By default, TINTO, DeepInsight and Fotomics now relocate features so that no two of them
+        share a pixel, using an exact assignment solver (``relocate='lsa'``), whenever the
+        configuration and the data allow it. Relocation improved development-set performance in
+        most of our comparisons (97 of 132), but not in every dataset or architecture. Use
+        ``relocate=None`` to reproduce the original method. The comparisons used 20x20, PCA and
+        no blur; Fotomics was evaluated with MinMax scaling and
+        ``outliers_treatment='max/min'``, not with its defaults (LogScaler and ``'zero'``).
+        In TINTO the assignment is global, so features that did not share a pixel can also move;
+        in DeepInsight and Fotomics only features that share a pixel move.
+        ``None`` disables additional relocation (using internal ``'lsa'`` when the initial
+        assigner optimizes). Boolean values are deprecated since 1.4.2: still accepted for
+        temporary compatibility, with a ``FutureWarning``.
+        When the argument is omitted, ``'lsa'`` is applied only if it is admissible;
+        otherwise the method behaves as with ``None``, without error or warning. That is
+        the case with ``algorithm_rd`` other than ``'PCA'``, ``algorithm_opt`` given, or more features than pixels.
+        ``relocate_metric`` without ``relocate`` asks for ``'lsa'`` and raises if that is
+        impossible. The choice is made at every ``fit`` from TRAIN; ``transform`` does not
+        change it.
+        The attribute ``relocate`` is ``None`` before ``fit`` when the argument is omitted
+        (``'lsa'`` if ``relocate_metric`` is given); after ``fit`` it holds what was
+        applied. Assigning the attribute before ``fit`` makes the value explicit. Saved
+        models keep their value.
+        Assigning it is equivalent to constructing the encoder with that value and
+        without ``algorithm_opt``.
     algorithm_opt : str, optional
         Deprecated since 1.4.2 (passing it emits a ``FutureWarning``); preserved
         for historical calls and not part of the canonical API.
@@ -81,6 +113,9 @@ class DeepInsight(ParamImageMethod):
         ``(0.0, 1.0)``.
         A ``(lo, hi)`` tuple sets the bounds explicitly. The NPY raster is never
         clipped; active clipping is rejected with ``format='npy'``.
+        ``None`` and ``"auto"`` gave similar accuracy in our tests. Use ``"auto"`` when
+        absolute intensity matters or isolated outliers are expected. Consider ``None`` when
+        all features may drift together.
     relocate_metric : None, str or ('minkowski', p), keyword-only, optional
         Geometric cost of the displacement made when ``relocate`` is active (only the
         features that share a pixel with a more relevant one move). ``None`` (default)
@@ -94,18 +129,26 @@ class DeepInsight(ParamImageMethod):
         ``None`` with ``relocate`` inactive raises ``ValueError``. It is a fit setting,
         not a record of the layout: ``transform`` does not use it, and changing it after
         ``fit`` changes nothing until the next ``fit``.
+    image_size : 'default' or (height, width), keyword-only, optional
+        Canvas in pixels (rows, columns) before ``zoom``. ``'default'`` means
+        ``(20, 20)``. With ``relocate`` active ``height * width`` must be at least the
+        number of features F. With ``algorithm_rd='t-SNE'`` the perplexity is the side
+        of a square canvas, as in earlier versions; on a non-square canvas it is
+        ``min(height, width)`` and F must be greater than that. The perplexity rule
+        is not a layout criterion.
     """
 
+    relocate = _public_relocate_property("_relocate")
 
     def __init__(
             self,
-            image_dim,
+            image_dim=UNSET,
             problem=None,
             transformer=_DEFAULT_TRANSFORMER,
             verbose=None,
             algorithm_rd=constants.pca_algorithm,
             assignment_method=constants.bin_assigner,
-            relocate: Optional[Literal["lsa", "greedy"]] = None,
+            relocate: Optional[Literal["lsa", "greedy"]] = _OMITTED_RELOCATE,
             algorithm_opt=_DEFAULT_ALGORITHM_OPT,
             group_method=constants.avg_option,
             zoom=default_zoom,
@@ -115,9 +158,24 @@ class DeepInsight(ParamImageMethod):
             *,
             png_clip: Optional[Union[Literal["auto"], Tuple[float, float]]] = None,
             relocate_metric=None,
+            image_size: Union[Tuple[int, int], Literal["default"]] = "default",
     ):
+        checked_size = check_image_size(image_size, "DeepInsight")
+        legacy_size = image_dim is not UNSET
+        if legacy_size:
+            reject_legacy_conflict("image_dim", checked_size)
+            side, shape = image_dim, None
+        else:
+            side, shape = split_shape(request_for("DeepInsight", checked_size))
+
         if (algorithm_rd not in [constants.pca_algorithm, constants.tsne_algorithm,constants.kpca_algorithm]):
             raise TypeError(f"Algorithm_rd parameter must be in {[constants.pca_algorithm, constants.tsne_algorithm,constants.kpca_algorithm]}")
+
+        # Omitted: decided at fit. A metric is a request for 'lsa'; passing
+        # algorithm_opt keeps the behaviour of earlier versions (no relocation).
+        omitted = relocate is _OMITTED_RELOCATE
+        if omitted:
+            relocate = constants.linear_sum_assigner if relocate_metric is not None else None
 
         relocate_mode, effective_opt = normalize_param_relocate_and_opt(
             relocate,
@@ -133,7 +191,7 @@ class DeepInsight(ParamImageMethod):
             transformer = MinMaxScaler()
 
         super().__init__(
-            image_dim,
+            side,
             problem,
             transformer,
             verbose,
@@ -150,6 +208,8 @@ class DeepInsight(ParamImageMethod):
         )
 
         self.__algorithm_rd = algorithm_rd
+        self._set_canvas(side, shape)
+        self._relocate_omitted = omitted and algorithm_opt is _DEFAULT_ALGORITHM_OPT
 
         # Last step, so that invalid calls fail without a migration warning.
         message = _param_relocate_migration_message(
@@ -157,10 +217,15 @@ class DeepInsight(ParamImageMethod):
         )
         if message is not None:
             warnings.warn(message, FutureWarning, stacklevel=2)
+        if legacy_size:
+            warn_legacy("image_dim", (image_dim, image_dim))
+
+    def _relocate_admitted(self, x) -> bool:
+        return self.__algorithm_rd == constants.pca_algorithm and super()._relocate_admitted(x)
 
     def _fitAlg(self, x, y):
         relocate_mode, effective_opt = normalize_param_relocate_and_opt(
-            self._relocate,
+            self._relocate_for_fit(x),
             self._algorithm_opt,
             allow_legacy_bool=True,
             context="DeepInsight",
@@ -178,6 +243,17 @@ class DeepInsight(ParamImageMethod):
             )
         # Validate the metric before the assignments below: an invalid selector leaves the state untouched.
         self._resolve_relocate_metric(relocate_mode)
+        if (
+            self.__algorithm_rd == constants.tsne_algorithm
+            and self._image_dim is None
+            and x.shape[1] <= min(self._image_shape)
+        ):
+            perplexity = min(self._image_shape)
+            raise ValueError(
+                f"DeepInsight with algorithm_rd='t-SNE' on a non-square canvas uses "
+                f"perplexity=min(height, width)={perplexity} and needs more than {perplexity} "
+                f"features (got F={x.shape[1]}); use a smaller shorter side or algorithm_rd='PCA'."
+            )
         self._relocate = relocate_mode
         self._algorithm_opt = effective_opt
         super()._fitAlg(x, y)
@@ -219,7 +295,7 @@ class DeepInsight(ParamImageMethod):
                 n_components=2,
                 metric='cosine',
                 random_state=self._random_seed,
-                perplexity=self._image_dim
+                perplexity=min(self._image_shape) if self._image_dim is None else self._image_dim
             ).fit_transform(x)
         elif self.__algorithm_rd == constants.kpca_algorithm:
             return KernelPCA(

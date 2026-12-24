@@ -8,8 +8,18 @@ from TINTOlib.utils.CustomTransformer import CustomTransformer
 
 class LogScaler(CustomTransformer):
     """
-    This class implements a custom transformer following scikit-learn structure. Extends from CustomTransformer class
-    and implements the fit and transform methods. Perform a ln transformation and normalize to range [0,1].
+    Logarithmic scaler with the scikit-learn ``fit``/``transform`` interface.
+
+    ``fit`` learns from TRAIN the minimum of each feature and one maximum of the whole
+    transformed matrix. ``transform`` computes, element by element::
+
+        z = x + abs(min_of_its_feature) + 1
+        result = clip(log(max(z, 1)) / global_max, 0, 1)
+
+    where ``global_max`` is the largest ``log(x + abs(min_of_its_feature) + 1)`` over all
+    TRAIN values of all features. The offset is per feature, but the division is by a
+    single global maximum, not one per feature: features keep their relative log scale
+    and only the largest one is guaranteed to reach 1 on TRAIN.
     """
     def __init__(self):
         self.__min_by_feature=None

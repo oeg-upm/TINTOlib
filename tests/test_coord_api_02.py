@@ -186,6 +186,8 @@ class CoordApi02Cases(unittest.TestCase):
         if cls in (TINTO, DeepInsight, Fotomics, IGTD, REFINED):
             kw.setdefault("transformer", None)
             kw.setdefault("random_seed", SEED)
+        if cls in (TINTO, DeepInsight, Fotomics):
+            kw.setdefault("relocate", None)
         if cls is TINTO:
             kw.setdefault("pixels", 3)
         if cls in (DeepInsight, Fotomics):

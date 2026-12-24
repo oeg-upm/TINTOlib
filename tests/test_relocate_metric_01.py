@@ -59,6 +59,8 @@ import TINTOlib.utils.image_io as image_io_module
 import TINTOlib.tinto as tinto_module
 import TINTOlib.utils.relocate as relocate_module
 import TINTOlib.utils.relocate_metric as metric_module
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from e2_support import without_size_notices  # noqa: E402
 from TINTOlib.abstractImageMethod import AbstractImageMethod
 from TINTOlib.barGraph import BarGraph
 from TINTOlib.bie import BIE
@@ -1291,10 +1293,10 @@ class RelocateMetricEncoderTests(_EncoderFixtures):
         import inspect
 
         expected = {
-            TINTO: ["png_clip", "relocate", "relocate_metric"],
+            TINTO: ["png_clip", "relocate", "relocate_metric", "image_size"],
             ParamImageMethod: ["png_clip", "relocate_metric"],
-            DeepInsight: ["png_clip", "relocate_metric"],
-            Fotomics: ["png_clip", "relocate_metric"],
+            DeepInsight: ["png_clip", "relocate_metric", "image_size"],
+            Fotomics: ["png_clip", "relocate_metric", "image_size"],
         }
         for cls, names in expected.items():
             with self.subTest(cls=cls.__name__):
@@ -1326,14 +1328,14 @@ class RelocateMetricEncoderTests(_EncoderFixtures):
                         with warnings.catch_warnings(record=True) as caught:
                             warnings.simplefilter("always")
                             model = build_model(cls, metric, relocate)
-                        self.assertEqual(caught, [])
+                        self.assertEqual(without_size_notices(caught), [])
                         self.assertEqual(metric_attribute(model), canonical)
         for cls in (DeepInsight, Fotomics):  # the legacy boolean stays accepted where it already was
             with self.subTest(cls=cls.__name__, legacy=True):
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
                     model = make_param_model(cls, "chebyshev", relocate=True)
-                self.assertEqual([w.category for w in caught], [FutureWarning])
+                self.assertEqual([w.category for w in without_size_notices(caught)], [FutureWarning])
                 self.assertEqual(model._relocate, "lsa")
                 self.assertEqual(model._relocate_metric, "chebyshev")
         for cls in (TINTO, DeepInsight, Fotomics):  # the attribute is always present and None by default
@@ -1345,7 +1347,7 @@ class RelocateMetricEncoderTests(_EncoderFixtures):
                     with warnings.catch_warnings(record=True) as caught:
                         warnings.simplefilter("always")
                         model = build_model(cls, EXPLICIT_NONE, relocate)
-                    self.assertEqual(caught, [])
+                    self.assertEqual(without_size_notices(caught), [])
                     self.assertIsNone(metric_attribute(model))
 
     def test_rm_e03_inactive_relocate_with_a_metric_is_rejected(self):

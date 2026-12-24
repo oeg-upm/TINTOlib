@@ -54,9 +54,9 @@ Nn = len(gene_names)
 
 kk = args.num
 
-if init_map.shape[0] != init_map.shape[1]:
-    raise ValueError("For now only square images are considered.")
-nn = init_map.shape[0]
+if init_map.ndim != 2:
+    raise ValueError("The initial map must be a 2D image.")
+height, width = init_map.shape
 # Convert from 'F34' to int 34
 init_map = np.char.strip(init_map.astype(str),'F').astype(int)
 map_in_int = init_map   
@@ -72,8 +72,8 @@ if my_rank == 0:
             broadcast_msg = map_in_int  
             comm.bcast(broadcast_msg,root = 0)
             # generate the centroids
-            xxx = [init_coord[0]+i*3 for i in range(int(nn/3)+1) if (init_coord[0]+i*3)<nn]
-            yyy = [init_coord[1]+i*3 for i in range(int(nn/3)+1) if (init_coord[1]+i*3)<nn]
+            xxx = [init_coord[0]+i*3 for i in range(int(height/3)+1) if (init_coord[0]+i*3)<height]
+            yyy = [init_coord[1]+i*3 for i in range(int(width/3)+1) if (init_coord[1]+i*3)<width]
             centr_list = [x for x in product(xxx,yyy)]
             # Master send and recv
             scatter_list_to_processors(comm,centr_list,n_processors)
