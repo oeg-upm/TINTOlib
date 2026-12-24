@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "TINTOlib"
-version = "1.4.2.post1"
+version = "1.4.3"
 authors = [
     { name="Manuel Castillo-Cara" },
     { name="Raúl García-Castro" },
@@ -93,6 +93,8 @@ include = [
     "/TINTOlib",
     "/tests",
     "/docs/image_io.md",
+    "/docs/MIGRATION_1.4.3.md",
+    "/docs/custom_encoders.md",
     "/examples/export_io_r2_example.py",
     "/LICENSE",
     "/README.md",

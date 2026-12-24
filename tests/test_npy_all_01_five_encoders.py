@@ -546,7 +546,7 @@ class PersistenceSecurityAndRegressionTests(unittest.TestCase):
 
     def test_mapping_features_positions_dual_confinement_and_rollback(self):
         df = _make_non_degenerate_dataset("classification", n_samples=6, n_features=6)
-        model = TINTO(problem="classification", pixels=8, blur=False, format="both")
+        model = TINTO(problem="classification", pixels=8, blur=False, format="both", relocate=None)
         model.fit(df)
 
         # 1. Symlink features_positions.csv inside empty dir is rejected by _validate_dual_relpath.

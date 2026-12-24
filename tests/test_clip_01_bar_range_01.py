@@ -38,6 +38,7 @@ from TINTOlib.mappingMethod import MappingMethod
 from TINTOlib.paramImageMethod import ParamImageMethod
 from TINTOlib.refined import REFINED
 from TINTOlib.supertml import SuperTML
+from TINTOlib.utils.relocate import _OMITTED_RELOCATE
 from TINTOlib.tinto import TINTO
 from TINTOlib.utils.LogScaler import LogScaler
 from TINTOlib.utils import image_io
@@ -214,7 +215,7 @@ class TestClip01BarRange01(unittest.TestCase):
             algorithm="PCA",
             random_seed=1,
             format="both",
-            png_clip="auto",
+            png_clip="auto", relocate=None,
         )
         out_ft = self.root / "t01_fit_transform"
         base_model.fit_transform(train_df, str(out_ft))
@@ -248,7 +249,7 @@ class TestClip01BarRange01(unittest.TestCase):
             return m
 
         m_default_png = TINTO(
-            problem="classification", pixels=20, blur=False, algorithm="PCA", random_seed=1
+            problem="classification", pixels=20, blur=False, algorithm="PCA", random_seed=1, relocate=None
         )
         # Copy fitted state onto freshly constructed default (omitted png_clip) instance
         for k, v in base_model.__dict__.items():
@@ -406,7 +407,7 @@ class TestClip01BarRange01(unittest.TestCase):
                 zoom=2,
                 cmap="plasma",
                 format="both",
-                random_seed=1,
+                random_seed=1, relocate=None,
             )
             m_fit.fit(train_df)
 
@@ -765,32 +766,32 @@ class TestClip01BarRange01(unittest.TestCase):
     def test_clip_01_t05_validation_custom_scaler_and_npy_guard(self):
         # 1. D1: png_clip='auto' + format='npy' forbidden across all 5 MappingMethod encoders
         for factory in (
-            lambda: TINTO(format="npy", png_clip="auto"),
+            lambda: TINTO(format="npy", png_clip="auto", relocate=None),
             lambda: IGTD(format="npy", png_clip="auto"),
             lambda: REFINED(format="npy", n_processors=2, png_clip="auto"),
-            lambda: DeepInsight(image_dim=4, format="npy", png_clip="auto"),
-            lambda: Fotomics(image_dim=4, format="npy", png_clip="auto"),
+            lambda: DeepInsight(image_dim=4, format="npy", png_clip="auto", relocate=None),
+            lambda: Fotomics(image_dim=4, format="npy", png_clip="auto", relocate=None),
         ):
             with self.assertRaises(ValueError):
                 factory()
 
         # 2. D3: the former png_range keyword is rejected by the signature
         with self.assertRaises(TypeError):
-            TINTO(png_range=(0.0, 1.0))
+            TINTO(png_range=(0.0, 1.0), relocate=None)
         with self.assertRaises(TypeError):
             IGTD(png_range=(0.0, 255.0))
 
         # 3. png_clip accepts only None, 'auto' or a tuple
         for bad_type in (0, 1, True, False, np.bool_(True), np.bool_(False)):
             with self.assertRaises(TypeError):
-                TINTO(png_clip=bad_type)
+                TINTO(png_clip=bad_type, relocate=None)
         with self.assertRaises(ValueError):
-            TINTO(png_clip="true")
+            TINTO(png_clip="true", relocate=None)
 
         # 4. Invalid png_clip bounds errors (preserve RasterScale.from_bounds error types)
         for bad_type_range in ((True, 1.0), (0.0, False), ("0", "1"), (None, 1.0)):
             with self.assertRaises(TypeError):
-                TINTO(png_clip=bad_type_range)
+                TINTO(png_clip=bad_type_range, relocate=None)
         for bad_val_range in (
             (1.0, 1.0),
             (2.0, 1.0),
@@ -803,16 +804,16 @@ class TestClip01BarRange01(unittest.TestCase):
             "0,1",
         ):
             with self.assertRaises(ValueError):
-                TINTO(png_clip=bad_val_range)
+                TINTO(png_clip=bad_val_range, relocate=None)
 
         # 5. D2 exact type check (no isinstance inference for custom subclasses)
         for unknown_tr in (None, StandardScaler(), _CustomMinMaxSubclass(), _CustomLogSubclass()):
             with self.assertRaises(ValueError):
-                TINTO(transformer=unknown_tr, png_clip="auto")
+                TINTO(transformer=unknown_tr, png_clip="auto", relocate=None)
             with self.assertRaises(ValueError):
-                DeepInsight(image_dim=4, transformer=unknown_tr, png_clip="auto")
+                DeepInsight(image_dim=4, transformer=unknown_tr, png_clip="auto", relocate=None)
             with self.assertRaises(ValueError):
-                Fotomics(image_dim=4, transformer=unknown_tr, png_clip="auto")
+                Fotomics(image_dim=4, transformer=unknown_tr, png_clip="auto", relocate=None)
             with self.assertRaises(ValueError):
                 REFINED(transformer=unknown_tr, n_processors=2, png_clip="auto")
             # IGTD always infers (0.0, 255.0) regardless of scaler
@@ -827,7 +828,7 @@ class TestClip01BarRange01(unittest.TestCase):
             transformer=None,
             format="both",
             png_clip=(-2, 3),
-            random_seed=1,
+            random_seed=1, relocate=None,
         )
         self.assertEqual(m_custom.png_clip, (-2.0, 3.0))
         self.assertIsInstance(m_custom.png_clip, tuple)
@@ -853,7 +854,7 @@ class TestClip01BarRange01(unittest.TestCase):
             (lambda m: setattr(m, "png_clip", 1), TypeError),
             (lambda m: setattr(m, "png_clip", (5.0, 1.0)), ValueError),
         ):
-            bad_m = TINTO(format="png", png_clip="auto")
+            bad_m = TINTO(format="png", png_clip="auto", relocate=None)
             mutator(bad_m)
             target_dir = self.root / f"t05_must_not_exist_{expected_exc.__name__}_{id(bad_m)}"
             with patch.object(bad_m, "_fitAlg", side_effect=AssertionError("must not fit")):
@@ -914,11 +915,15 @@ class TestClip01BarRange01(unittest.TestCase):
             ]
             self.assertEqual(pos, pos_names, f"Positional drift in {cls.__name__}")
             expected_kw = (
-                ["png_clip", "relocate", "relocate_metric"]
+                ["png_clip", "relocate", "relocate_metric", "image_size"]
                 if cls is TINTO
                 else ["png_clip", "relocate_metric"]
-                if cls in (ParamImageMethod, DeepInsight, Fotomics)
+                if cls is ParamImageMethod
                 else ["png_clip"]
+                if cls is MappingMethod
+                else ["png_clip", "relocate_metric", "image_size"]
+                if cls in (DeepInsight, Fotomics)
+                else ["png_clip", "image_size"]
             )
             self.assertEqual(kw, expected_kw, f"Keyword-only drift in {cls.__name__}")
             if cls is IGTD:
@@ -936,7 +941,7 @@ class TestClip01BarRange01(unittest.TestCase):
                 self.assertIsNone(sig.parameters["png_clip"].default)
             self.assertNotIn("png_range", sig.parameters)
             if cls is TINTO:
-                self.assertIsNone(sig.parameters["relocate"].default)
+                self.assertIs(sig.parameters["relocate"].default, _OMITTED_RELOCATE)
 
     # ------------------------------------------------------------------
     # CLIP-01-T06
@@ -951,7 +956,7 @@ class TestClip01BarRange01(unittest.TestCase):
             blur=False,
             format="both",
             png_clip=(0.0, 1.0),
-            random_seed=1,
+            random_seed=1, relocate=None,
         )
         base_fit.fit(train_df)
 
@@ -1035,7 +1040,7 @@ class TestClip01BarRange01(unittest.TestCase):
             blur=False,
             format="both",
             png_clip=(0.0, 1.0),
-            random_seed=1,
+            random_seed=1, relocate=None,
         )
         out_ft_fail = self.root / "t06_ft_fail"
         orig_ft_files = m_ft_fail._img_to_files
@@ -1070,7 +1075,7 @@ class TestClip01BarRange01(unittest.TestCase):
             blur=False,
             format="both",
             png_clip=(0, 2),  # canonicalized to (0.0, 2.0)
-            random_seed=1,
+            random_seed=1, relocate=None,
         )
         self.assertEqual(tinto_orig.png_clip, (0.0, 2.0))
         tinto_orig.fit(train_df)
@@ -1078,7 +1083,7 @@ class TestClip01BarRange01(unittest.TestCase):
         tinto_orig.saveHyperparameters(str(pkl_new))
 
         # 1. Single pickle.load call + faithful roundtrip on TINTO
-        tinto_loaded = TINTO(format="png", png_clip=None)
+        tinto_loaded = TINTO(format="png", png_clip=None, relocate=None)
         with patch.object(image_io.pickle, "load", wraps=pickle.load) as spy_load:
             tinto_loaded.loadHyperparameters(str(pkl_new))
             self.assertEqual(spy_load.call_count, 1)
@@ -1125,7 +1130,7 @@ class TestClip01BarRange01(unittest.TestCase):
         with open(pkl_legacy_no_fmt, "wb") as f:
             pickle.dump(legacy_no_fmt, f)
 
-        recv1 = TINTO(format="both", png_clip=(0, 2))
+        recv1 = TINTO(format="both", png_clip=(0, 2), relocate=None)
         with patch.object(image_io.pickle, "load", wraps=pickle.load) as spy_load:
             recv1.loadHyperparameters(str(pkl_legacy_no_fmt))
             self.assertEqual(spy_load.call_count, 1)
@@ -1139,7 +1144,7 @@ class TestClip01BarRange01(unittest.TestCase):
         with open(pkl_legacy_npy, "wb") as f:
             pickle.dump(legacy_npy, f)
 
-        recv2 = TINTO(format="both", png_clip=(0, 2))
+        recv2 = TINTO(format="both", png_clip=(0, 2), relocate=None)
         recv2.loadHyperparameters(str(pkl_legacy_npy))
         self.assertEqual(recv2.format, "npy")
         self.assertIsNone(recv2.png_clip)
@@ -1151,7 +1156,7 @@ class TestClip01BarRange01(unittest.TestCase):
         pkl_uncanon = self.root / "uncanon.pkl"
         with open(pkl_uncanon, "wb") as f:
             pickle.dump(uncanon, f)
-        recv_u = TINTO()
+        recv_u = TINTO(relocate=None)
         recv_u.loadHyperparameters(str(pkl_uncanon))
         self.assertEqual(recv_u.png_clip, (0.0, 3.0))
 
@@ -1168,7 +1173,7 @@ class TestClip01BarRange01(unittest.TestCase):
             bad_pkl = self.root / f"invalid_{idx}.pkl"
             with open(bad_pkl, "wb") as f:
                 pickle.dump(payload, f)
-            guarded = TINTO(format="both", png_clip=(0.25, 1.75))
+            guarded = TINTO(format="both", png_clip=(0.25, 1.75), relocate=None)
             guarded._sentinel_marker = "intact"
             with self.assertRaises(exc_type):
                 guarded.loadHyperparameters(str(bad_pkl))

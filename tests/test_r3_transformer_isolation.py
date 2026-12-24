@@ -57,6 +57,7 @@ from TINTOlib.featureWrap import FeatureWrap
 from TINTOlib.igtd import IGTD
 from TINTOlib.refined import REFINED
 from TINTOlib.supertml import SuperTML
+from TINTOlib.utils.image_size import UNSET
 
 # Seeds (declared explicitly for reproducibility)
 SEED_DF1 = 20261112
@@ -72,7 +73,7 @@ PATCHED = [
         ["problem", "transformer", "verbose", "scale", "fea_dist_method", "image_dist_method",
          "error", "max_step", "val_step", "switch_t", "min_gain", "zoom", "format", "cmap",
          "random_seed"],
-        dict(problem=None, verbose=None, scale=[6, 6], fea_dist_method="Pearson",
+        dict(problem=None, verbose=None, scale=UNSET, image_size="default", fea_dist_method="Pearson",
              image_dist_method="Euclidean", error="squared", max_step=1000, val_step=50,
              switch_t=0, min_gain=0.00001, zoom=1, format="png", cmap="gray", random_seed=1),
     ),
@@ -100,20 +101,20 @@ PATCHED = [
         "SuperTML", SuperTML, supertml_module,
         ["problem", "transformer", "verbose", "pixels", "feature_importance", "font_size",
          "random_seed"],
-        dict(problem=None, verbose=None, pixels=224, feature_importance=False, font_size=10,
-             random_seed=1),
+        dict(problem=None, verbose=None, pixels=UNSET, feature_importance=False, font_size=10,
+             random_seed=1, image_size="default"),
     ),
     (
         "FeatureWrap", FeatureWrap, featurewrap_module,
         ["problem", "transformer", "verbose", "size", "bins", "zoom"],
-        dict(problem=None, verbose=None, size=(8, 8), bins=10, zoom=1),
+        dict(problem=None, verbose=None, size=UNSET, bins=10, zoom=1, image_size="default"),
     ),
     (
         "REFINED", REFINED, refined_module,
         ["problem", "transformer", "verbose", "hcIterations", "n_processors", "zoom", "format",
          "cmap", "random_seed"],
         dict(problem=None, verbose=None, hcIterations=5, n_processors=8, zoom=1, format="png",
-             cmap="viridis", random_seed=1),
+             cmap="viridis", random_seed=1, image_size="default"),
     ),
 ]
 
@@ -123,17 +124,18 @@ PATCHED = [
 CURRENT_SIGNATURES = {
     "IGTD": (["problem", "transformer", "verbose", "scale", "fea_dist_method", "image_dist_method",
               "error", "max_step", "val_step", "switch_t", "min_gain", "zoom", "format", "cmap",
-              "random_seed"], ["png_clip"]),
+              "random_seed"], ["png_clip", "image_size"]),
     "BIE": (["problem", "transformer", "verbose", "precision", "zoom", "correlated"], ["format"]),
     "BarGraph": (["problem", "transformer", "verbose", "pixel_width", "gap", "zoom"],
                  ["format", "clip_bars"]),
     "DistanceMatrix": (["problem", "transformer", "verbose", "zoom"], ["format"]),
     "Combination": (["problem", "transformer", "verbose", "zoom"], ["format", "clip_bars"]),
     "SuperTML": (["problem", "transformer", "verbose", "pixels", "feature_importance", "font_size",
-                  "random_seed"], ["format"]),
-    "FeatureWrap": (["problem", "transformer", "verbose", "size", "bins", "zoom"], ["format"]),
+                  "random_seed"], ["format", "image_size"]),
+    "FeatureWrap": (["problem", "transformer", "verbose", "size", "bins", "zoom"],
+                    ["format", "image_size"]),
     "REFINED": (["problem", "transformer", "verbose", "hcIterations", "n_processors", "zoom",
-                 "format", "cmap", "random_seed"], ["png_clip"]),
+                 "format", "cmap", "random_seed"], ["png_clip", "image_size"]),
 }
 
 
@@ -255,9 +257,9 @@ class ApprovedModelsNonRegressionTests(unittest.TestCase):
         from TINTOlib.utils.LogScaler import LogScaler
 
         return [
-            ("TINTO", lambda **kw: TINTO(**kw), MinMaxScaler),
-            ("DeepInsight", lambda **kw: DeepInsight(image_dim=4, **kw), MinMaxScaler),
-            ("Fotomics", lambda **kw: Fotomics(image_dim=4, **kw), LogScaler),
+            ("TINTO", lambda **kw: TINTO(**kw, relocate=None), MinMaxScaler),
+            ("DeepInsight", lambda **kw: DeepInsight(image_dim=4, **kw, relocate=None), MinMaxScaler),
+            ("Fotomics", lambda **kw: Fotomics(image_dim=4, **kw, relocate=None), LogScaler),
         ]
 
     def test_default_instances_do_not_share_scaler(self):

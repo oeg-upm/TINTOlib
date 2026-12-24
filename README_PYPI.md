@@ -45,7 +45,7 @@ X, y = load_breast_cancer(return_X_y=True, as_frame=True)
 data = X.assign(target=y)
 train, val = train_test_split(data, test_size=0.2, stratify=y, random_state=42)
 
-model = TINTO(problem="classification", pixels=32, blur=True)
+model = TINTO(problem="classification", image_size=(32, 32), blur=True)
 model.fit(train)
 model.transform(train, "images/train")
 model.transform(val, "images/val")

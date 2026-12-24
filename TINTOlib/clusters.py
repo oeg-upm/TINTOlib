@@ -6,6 +6,13 @@ from TINTOlib.abstractImageMethod import (
     _FittedStatePreMutationError,
 )
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils.image_size import (
+    check_capacity,
+    check_image_size,
+    check_loaded_shape,
+    request_for,
+    resolve_shape,
+)
 from sklearn.preprocessing import MinMaxScaler, StandardScaler, normalize
 from scipy.spatial.distance import cdist
 from PIL import Image
@@ -56,7 +63,7 @@ class Clusters(AbstractImageMethod):
         
         Default is 'kmeans'. Valid values: ["kmeans", "gaussianMix", "aggloKNN", "mixMethod", "kde", "kmedoids", "factor"].
     n_clusters : int / string / list of str, optional
-        Number of clusters to be found to represent the data. The pixel matrix is defined as the square root of the number of clusters, rounded up to the nearest integer greater than that root, unless the root is exact.
+        Number of clusters to be found to represent the data. The canvas that holds them is set by ``image_size``.
         
         If this parameter is 'auto', it tries to obtain the most optimal number of clusters based on SSIM.
         
@@ -140,6 +147,16 @@ class Clusters(AbstractImageMethod):
         exports the pre-quantization float64 matrix on the [0, 255] training
         MinMaxScaler intensity scale immediately before ``_to_uint8_safe``
         rounding/clipping, without modifying historical PNG outputs.
+    image_size : 'default', 'auto', 'squared' or (height, width), keyword-only, optional
+        Canvas in pixels (rows, columns); ``height * width`` must be at least K, the
+        number of clusters (the number of features for 'kde'). All channels of
+        'mixMethod' share it. ``'default'`` means ``'squared'``: the square of side
+        ``ceil(sqrt(K))``, the only canvas of earlier versions. ``'auto'`` is the
+        most compact layout: the smallest area with ``height <= width <= 2 * height``
+        that holds K, ties to the smallest ``width / height``. The shape is decided in
+        ``fit`` and does not change in ``transform``. It does not change how
+        ``n_clusters='auto'`` or a list of candidates picks K. It is geometry only; no
+        metric is optimised.
     """
     
     ALGORITHMS = {"kmeans", "gaussianMix", "aggloKNN", "mixMethod", "kde", "kmedoids", "factor"}
@@ -185,9 +202,11 @@ class Clusters(AbstractImageMethod):
         RBFMethod = None,
         *,
         format = default_format,
-        npy_dtype = default_npy_dtype
+        npy_dtype = default_npy_dtype,
+        image_size = "default",
         
     ):
+        checked_size = check_image_size(image_size, "Clusters")
         
         # kmeans
         # --------------------------------------------------
@@ -452,6 +471,8 @@ class Clusters(AbstractImageMethod):
                 "npy_dtype='float64' is only valid when format='npy' or format='both'"
             )
         self.npy_dtype = npy_dtype
+        self._image_size_request = request_for("Clusters", checked_size)
+        self._image_shape = None  # fitted canvas (height, width)
         if normalize is not None:
             warnings.warn(
                 "The 'normalize' parameter is deprecated and has no effect. "
@@ -697,6 +718,12 @@ class Clusters(AbstractImageMethod):
     def _supports_dual_export(self) -> bool:
         return True
 
+    def _strict_npy_destination_guard(self) -> bool:
+        return True
+
+    def _npy_legacy_destination_compat(self) -> bool:
+        return True
+
     def _resolve_npy_dtype(self):
         npy_dtype = getattr(self, "npy_dtype", self.default_npy_dtype)
         if npy_dtype == "uint8":
@@ -738,7 +765,11 @@ class Clusters(AbstractImageMethod):
                 arr, file, expected_dtype=expected_dtype, overwrite=True
             )
             return
-        img = Image.fromarray(np.uint8(np.squeeze(image_matrix)))
+        raster = np.uint8(image_matrix)
+        # Only a trailing single-channel axis: a height or width of 1 is part of the canvas.
+        if raster.ndim == 3 and raster.shape[-1] == 1:
+            raster = raster[..., 0]
+        img = Image.fromarray(raster)
         img.save(file)
     
     def __initialValues(self):
@@ -754,7 +785,41 @@ class Clusters(AbstractImageMethod):
         self._coord_feature_names = None
         self._coord_state_available = False
     
-    def _build_image_tensor(self, x, *, quantize: bool):
+    def _canvas_for(self, k):
+        """Canvas ``(height, width)`` holding ``k`` entities.
+
+        States saved before ``image_size`` have no fitted shape and are square.
+        """
+        shape = self.__dict__.get("_image_shape")
+        if shape is None:
+            side = int(np.ceil(np.sqrt(k)))
+            return (side, side)
+        height, width = shape
+        if k > height * width:
+            raise RuntimeError(
+                f"Clusters fitted canvas ({height}, {width}) cannot hold {k} entities."
+            )
+        return (height, width)
+
+    def _check_fit_capacity(self, n_features):
+        """Reject a too small explicit canvas before fit modifies anything."""
+        shape = self.__dict__.get("_image_size_request")
+        if not isinstance(shape, tuple):
+            return
+        items = "clusters"
+        if self.algorithm == "kde":
+            needed, items = n_features, "features"
+        elif isinstance(self.n_clusters, (int, np.integer)):
+            needed = self.n_clusters
+        else:
+            # Automatic search: reject early only if no candidate can fit.
+            candidates = self.n_clusters if isinstance(self.n_clusters, list) else [9]
+            if not candidates or not all(type(val) is int for val in candidates):
+                return
+            needed = min(candidates)
+        check_capacity(shape, needed, items)
+
+    def _build_image_tensor(self, x, *, quantize: bool, shape=None):
         """Build uint8 (channel-wise quantized) or pre-quantization float64 image tensors.
 
         When ``quantize=True`` (default PNG and uint8 NPY paths), each channel is
@@ -765,49 +830,43 @@ class Clusters(AbstractImageMethod):
 
         if isinstance(x, list):
             pad_dtype = np.uint8 if quantize else np.float64
-            emptyChanel = np.zeros(
-                (
-                    x[0].shape[0],
-                    int(np.ceil(np.sqrt(x[0].shape[1])))
-                    * int(np.ceil(np.sqrt(x[0].shape[1]))),
-                ),
-                dtype=pad_dtype,
-            )
+            height, width = shape or self._canvas_for(x[0].shape[1])
+            emptyChanel = np.zeros((x[0].shape[0], height * width), dtype=pad_dtype)
             for i, k in enumerate(x):
                 xTrans = self.minmaxList[i].transform(k)
-                dim = int(np.ceil(np.sqrt(xTrans.shape[1])))
-                arrayIn = np.zeros((xTrans.shape[0], dim * dim), dtype=np.float64)
+                height, width = shape or self._canvas_for(xTrans.shape[1])
+                arrayIn = np.zeros((xTrans.shape[0], height * width), dtype=np.float64)
                 arrayIn[:, : xTrans.shape[1]] = xTrans
                 if not np.all(np.isfinite(arrayIn)):
                     raise ValueError(
                         "Non-finite pixel intensities detected (NaN or infinity)."
                     )
-                channel_arr = arrayIn.reshape(-1, dim, dim)
+                channel_arr = arrayIn.reshape(-1, height, width)
                 if quantize:
                     channel_arr = self._to_uint8_safe(channel_arr)
                 listArrayIn.append(channel_arr)
             for i in range(len(x), 3):
-                listArrayIn.append(emptyChanel.reshape(-1, dim, dim))
+                listArrayIn.append(emptyChanel.reshape(-1, height, width))
             out = np.stack([listArrayIn[0], listArrayIn[1], listArrayIn[2]], axis=-1)
         else:
             x_scaled = self.minmax.transform(x)
             if self.algorithm == "kmeans" or self.algorithm == "kmedoids":
                 order = np.array(self.ordenClusters, dtype=int)
                 x_scaled = x_scaled[:, order]
-            dim = int(np.ceil(np.sqrt(x_scaled.shape[1])))
-            arrayIn = np.zeros((x_scaled.shape[0], dim * dim), dtype=np.float64)
+            height, width = shape or self._canvas_for(x_scaled.shape[1])
+            arrayIn = np.zeros((x_scaled.shape[0], height * width), dtype=np.float64)
             arrayIn[:, : x_scaled.shape[1]] = x_scaled
             if not np.all(np.isfinite(arrayIn)):
                 raise ValueError(
                     "Non-finite pixel intensities detected (NaN or infinity)."
                 )
-            out = arrayIn.reshape(-1, dim, dim)
+            out = arrayIn.reshape(-1, height, width)
             if quantize:
                 out = self._to_uint8_safe(out)
 
         return out
 
-    def __xTransforImage(self,x):
+    def __xTransforImage(self,x,shape=None):
         
         """
         - It handles two possible cases depending on the type of data stored in x.
@@ -829,7 +888,7 @@ class Clusters(AbstractImageMethod):
             - Convert the feature vector into a 2D uint8 grid.
         """
         
-        return self._build_image_tensor(x, quantize=True)
+        return self._build_image_tensor(x, quantize=True, shape=shape)
 
     def __xTransformPreQuant(self, x):
         """Build the float64 image tensor immediately prior to uint8 quantization.
@@ -1411,7 +1470,9 @@ class Clusters(AbstractImageMethod):
                             self.predictMix.append(XEX)
                     XEX = self.predictMix
                 
-                XEX=self.__xTransforImage(XEX)
+                # K is chosen on square images, so image_size does not change the choice.
+                side = int(np.ceil(np.sqrt(K)))
+                XEX=self.__xTransforImage(XEX, shape=(side, side))
                 
                 imgs = XEX
                 # imgs debe ser array: (N,H,W) o (N,H,W,3)
@@ -1490,6 +1551,13 @@ class Clusters(AbstractImageMethod):
                     "Retrain the model using the corrected version."
                 ) from exc
     
+        # As the base class: a state without 'format' gets the default, never the receiver's.
+        if "format" in variables:
+            loaded_format = variables["format"]
+            self._validate_format(loaded_format)
+        else:
+            loaded_format = constants.png_format
+
         # All compatibility checks passed.
         # Validate npy_dtype before mutating the object; legacy states without
         # npy_dtype resolve to default_npy_dtype ('uint8') regardless of the
@@ -1599,13 +1667,21 @@ class Clusters(AbstractImageMethod):
                 if loaded_alg == "kmedoids":
                     loaded_coord_complete = loaded_coord_complete and ("metric" in variables)
 
+        loaded_image_shape = check_loaded_shape(variables.get("_image_shape"), "Clusters")
+
         # Restore state only after successful validation.
         for key, value in variables.items():
             setattr(self, key, value)
+        self.format = loaded_format
         self._fitted = bool(fitted)
         self._fit_transformer_type = norm_s["_fit_transformer_type"] if bool(fitted) else None
+        self._fit_feature_labels = norm_s["_fit_feature_labels"] if bool(fitted) else None
         self._fit_cluster_mode = loaded_fit_cluster_mode if bool(fitted) else None
         self.npy_dtype = loaded_npy_dtype
+        # States saved before image_size are square and must stay so, also on refit.
+        if "_image_size_request" not in variables:
+            self._image_size_request = "squared"
+        self._image_shape = loaded_image_shape
         self._coord_in_search = False
         for key in ("sigma", "sigmaArray"):
             if key not in variables:
@@ -1648,6 +1724,8 @@ class Clusters(AbstractImageMethod):
 
     def _fitAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
         
+        self._check_fit_capacity(x.shape[1])
+        requested_clusters = self.n_clusters
         self.__dict__.pop("sigma", None)
         self.sigmaArray = [0,0,0]
         self._fit_cluster_mode = None
@@ -1677,6 +1755,16 @@ class Clusters(AbstractImageMethod):
             else:
                 print(f"An admission clustering algorithm must be selected: {self.ALGOTITHMS_OPTIMAL}")
             
+        shape = None
+        n_entities = x.shape[1] if self.algorithm == "kde" else self.n_clusters
+        if isinstance(n_entities, (int, np.integer)):
+            request = self.__dict__.get("_image_size_request", "squared")
+            shape = resolve_shape(request, n_entities)
+            try:
+                check_capacity(shape, n_entities, "features" if self.algorithm == "kde" else "clusters")
+            except ValueError:
+                self.n_clusters = requested_clusters
+                raise
         self.__dict__.pop("sigma", None)
         self.__initialValues()
         
@@ -1698,8 +1786,13 @@ class Clusters(AbstractImageMethod):
                     "The number of clusters cannot be greater than the number of features - 1."
                 )
             self.__factor(x,self.n_clusters,self.random_seed)
+            # FactorAnalysis returns at most one component per TRAIN sample: size the canvas for those.
+            components = self.model.components_.shape[0]
+            if components != self.n_clusters:
+                shape = resolve_shape(self.__dict__.get("_image_size_request", "squared"), components)
         else:
             print(f"An admission clustering algorithm must be selected: {self.ALGORITHMS}")
+        self._image_shape = shape
         if self.algorithm in self.ALGORITHMS:
             self._coord_feature_names = fit_feature_names if self.algorithm == "kde" else None
             self._coord_state_available = True
@@ -2194,12 +2287,15 @@ class Clusters(AbstractImageMethod):
                 feature_names, owner="Clusters(kde)", expected_len=k_scaler
             )
 
-        dim = int(np.ceil(np.sqrt(k_scaler)))
+        height, width = self._canvas_for(k_scaler)
+        # Channels must also agree on the square side of K, as before image_size.
+        grid_key = (height, width, int(np.ceil(np.sqrt(k_scaler))))
+        grid_dim = height if height == width else (height, width)
         score_sem = self._coord_score_semantics(alg)
         records = []
         for slot in range(k_scaler):
-            r = slot // dim
-            c = slot % dim
+            r = slot // width
+            c = slot % width
             ent_id = int(slot_entity_ids[slot])
             if alg == "kmedoids" and validated_medoid_pos is not None:
                 train_pos = int(validated_medoid_pos[ent_id])
@@ -2240,8 +2336,8 @@ class Clusters(AbstractImageMethod):
             "status": "active",
             "algorithm": alg,
             "n_entities": k_scaler,
-            "n_padding_pixels": (dim * dim) - k_scaler,
-            "grid_dim": dim,
+            "n_padding_pixels": (height * width) - k_scaler,
+            "grid_dim": grid_dim,
             "ordering": ordering_mode,
             "score_semantics": score_sem,
         }
@@ -2258,8 +2354,8 @@ class Clusters(AbstractImageMethod):
                 n_active_channels=n_active_channels,
             )
             mono_orden = tuple(int(e) for e in slot_entity_ids) if use_orden else None
-            return dim, k_scaler, records, ch_meta, bounds_entry, rbf_bw, mono_orden
-        return dim, k_scaler, records, ch_meta
+            return grid_key, k_scaler, records, ch_meta, bounds_entry, rbf_bw, mono_orden
+        return grid_key, k_scaler, records, ch_meta
 
     def _build_entity_coordinates_payload(
         self,
@@ -2340,7 +2436,7 @@ class Clusters(AbstractImageMethod):
                             f"Clusters mixMethod _coord_medoid_indices has invalid channel key {mk!r} "
                             f"for ensamMethod={list(ensam)!r}."
                         )
-            shared_dim = None
+            shared_key = None
             for ch_idx, sub_alg in enumerate(ensam):
                 if sub_alg not in self.ALGORITHMS_3CHANNELS:
                     raise RuntimeError(f"Invalid mixMethod sub-algorithm at channel {ch_idx}: {sub_alg!r}")
@@ -2359,23 +2455,24 @@ class Clusters(AbstractImageMethod):
                     n_active_channels=len(ensam),
                 )
                 if include_bounds:
-                    dim_c, k_c, ch_recs, ch_meta, b_entry, rbf_bw, _ = inspected
+                    key_c, k_c, ch_recs, ch_meta, b_entry, rbf_bw, _ = inspected
                     channel_bounds.append(b_entry)
                     channel_rbf_bws.append(rbf_bw)
                 else:
-                    dim_c, k_c, ch_recs, ch_meta = inspected
-                if shared_dim is None:
-                    shared_dim = dim_c
-                elif dim_c != shared_dim:
+                    key_c, k_c, ch_recs, ch_meta = inspected
+                if shared_key is None:
+                    shared_key = key_c
+                elif key_c != shared_key:
                     raise RuntimeError(
-                        f"Clusters mixMethod channel {ch_idx} ({sub_alg}) grid_dim ({dim_c}) "
-                        f"differs from channel 0 grid_dim ({shared_dim}); incompatible RGB stack."
+                        f"Clusters mixMethod channel {ch_idx} ({sub_alg}) grid_dim ({key_c[2]}) "
+                        f"differs from channel 0 grid_dim ({shared_key[2]}); incompatible RGB stack."
                     )
                 all_records.extend(ch_recs)
+                height, width = key_c[:2]
                 if include_padding:
-                    for slot in range(k_c, dim_c * dim_c):
-                        r = slot // dim_c
-                        c = slot % dim_c
+                    for slot in range(k_c, height * width):
+                        r = slot // width
+                        c = slot % width
                         all_records.append(
                             {
                                 "channel": ch_idx,
@@ -2400,6 +2497,7 @@ class Clusters(AbstractImageMethod):
                         )
                 channel_metas.append(ch_meta)
 
+            height, width = shared_key[:2]
             for empty_ch in range(len(ensam), 3):
                 channel_metas.append(
                     {
@@ -2408,16 +2506,16 @@ class Clusters(AbstractImageMethod):
                         "status": "empty_channel",
                         "algorithm": None,
                         "n_entities": 0,
-                        "n_padding_pixels": shared_dim * shared_dim,
-                        "grid_dim": shared_dim,
+                        "n_padding_pixels": height * width,
+                        "grid_dim": height if height == width else (height, width),
                         "ordering": "none",
                         "score_semantics": None,
                     }
                 )
                 if include_empty_channels:
-                    for slot in range(shared_dim * shared_dim):
-                        r = slot // shared_dim
-                        c = slot % shared_dim
+                    for slot in range(height * width):
+                        r = slot // width
+                        c = slot % width
                         all_records.append(
                             {
                                 "channel": empty_ch,
@@ -2441,7 +2539,7 @@ class Clusters(AbstractImageMethod):
                             }
                         )
 
-            logical_shape = (shared_dim, shared_dim, 3)
+            logical_shape = (height, width, 3)
             layout = "HWC"
         else:
             use_orden = alg in ("kmeans", "kmedoids")
@@ -2463,16 +2561,17 @@ class Clusters(AbstractImageMethod):
                 is_mix=False,
             )
             if include_bounds:
-                dim, k_c, ch_recs, ch_meta, b_entry, rbf_bw, mono_orden_out = inspected
+                key_c, k_c, ch_recs, ch_meta, b_entry, rbf_bw, mono_orden_out = inspected
                 channel_bounds.append(b_entry)
                 channel_rbf_bws.append(rbf_bw)
             else:
-                dim, k_c, ch_recs, ch_meta = inspected
+                key_c, k_c, ch_recs, ch_meta = inspected
+            height, width = key_c[:2]
             all_records.extend(ch_recs)
             if include_padding:
-                for slot in range(k_c, dim * dim):
-                    r = slot // dim
-                    c = slot % dim
+                for slot in range(k_c, height * width):
+                    r = slot // width
+                    c = slot % width
                     all_records.append(
                         {
                             "channel": 0,
@@ -2496,7 +2595,7 @@ class Clusters(AbstractImageMethod):
                         }
                     )
             channel_metas.append(ch_meta)
-            logical_shape = (dim, dim)
+            logical_shape = (height, width)
             layout = "HW"
 
         df = build_clusters_entity_coordinates_df(all_records)

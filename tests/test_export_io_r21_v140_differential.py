@@ -104,6 +104,8 @@ if mode in ("legacy_exports", "legacy_exports_candidate"):
                     # Explicit png_clip=None isolates historical matplotlib visual autoscale on TRAIN;
                     # v1.4.0 worker is never passed png_clip.
                     extra_kw["png_clip"] = None
+                if is_candidate and name in ("TINTO", "DeepInsight", "Fotomics"):
+                    extra_kw["relocate"] = None
                 m = factory(problem=problem, format=fmt, zoom=2, **extra_kw)
                 m.fit_transform(df, str(d))
                 summary["cases"].append(case_id)

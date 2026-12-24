@@ -20,6 +20,15 @@ from sklearn.preprocessing import MinMaxScaler
 # Local application/library imports
 import TINTOlib.utils.constants as constants
 from TINTOlib.mappingMethod import MappingMethod
+from TINTOlib.utils.image_size import (
+    UNSET,
+    check_capacity,
+    check_image_size,
+    reject_legacy_conflict,
+    request_for,
+    resolve_shape,
+    warn_legacy,
+)
 from TINTOlib.utils.geometry import tropical_distance
 
 
@@ -29,6 +38,7 @@ from TINTOlib.utils.geometry import tropical_distance
 
 _DEFAULT_TRANSFORMER = object()
 _DEFAULT_PNG_CLIP = object()
+_SIZE_ARGUMENTS = "image_size (or the deprecated scale)"  # for the capacity error
 _EXACT_FLOAT64_INT_LIMIT = 1 << 53  # Exact consecutive integer bound in IEEE-754 float64
 
 class IGTD(MappingMethod):
@@ -50,12 +60,18 @@ class IGTD(MappingMethod):
         Show execution details in the terminal. 
         Default is False. Valid values: [True, False].
     scale : List[int], optional
-        The number of pixel rows and columns in the image. The product (rows x columns) must 
-        be greater than or equal to the number of features. 
-        Default is [6,6]. Valid values: list of two positive integers.
+        Deprecated: use ``image_size``. ``scale=[a, b]`` gives the same result as
+        ``image_size=(a, b)`` and emits a ``FutureWarning``. The attribute ``scale``
+        stays readable as ``[rows, columns]``; it is ``None`` until ``fit`` when the
+        canvas is chosen by ``image_size='auto'`` or ``'squared'``. Assigning
+        ``scale`` before ``fit`` overrides the canvas; do not change it after ``fit``.
     fea_dist_method : str, optional
-        Method to calculate pairwise distances between features.
-        Default is 'Pearson'. Valid values: ['Pearson', 'Spearman', 'set', 'Euclidean'].
+        Dissimilarity between features, computed on the TRAIN columns.
+        Default is 'Pearson'. Valid values: ['Pearson', 'Spearman', 'Euclidean', 'set',
+        'Wasserstein', 'Jensen', 'Geodesic', 'Tropical']. 'Pearson' is one minus the
+        signed correlation (also 'Spearman', with rank correlation), so negatively
+        correlated features are the most distant. Any other value raises ``ValueError``
+        in ``fit``.
     image_dist_method : str, optional
         Method to calculate distances between pixels in the image.
         Default is 'Euclidean'. Valid values: ['Euclidean', 'Manhattan'].
@@ -97,6 +113,17 @@ class IGTD(MappingMethod):
         inference. A ``(lo, hi)`` tuple sets explicit PNG bounds. The ``float64``
         NPY raster is never clipped, and active clipping is rejected with
         ``format='npy'``.
+        ``None`` and ``"auto"`` gave similar accuracy in our tests. Use ``"auto"`` when
+        absolute intensity matters or isolated outliers are expected. Consider ``None`` when
+        all features may drift together.
+    image_size : 'default', 'auto', 'squared' or (height, width), keyword-only, optional
+        Canvas in pixels (rows, columns) before ``zoom``; ``height * width`` must be
+        at least the number of features F. ``'default'`` means ``'squared'``: the
+        square of side ``ceil(sqrt(F))``. ``'auto'`` is the most compact layout: the
+        smallest area with ``height <= width <= 2 * height`` that holds F, ties to
+        the smallest ``width / height``. The shape is decided in ``fit`` on the
+        training data and does not change in ``transform``. It is geometry only; no
+        metric is optimised.
 
     Notes
     -----
@@ -133,8 +160,9 @@ class IGTD(MappingMethod):
           during ``fit``).
     """
     #Default hyperparameters
-    default_scale = [6,6]                       # Characteristic pixels of the final image (row x col). [row x col] must be equal or greater than the number of features.
-    
+    _FEA_DIST_METHODS = (
+        "Pearson", "Spearman", "Euclidean", "set", "Wasserstein", "Jensen", "Geodesic", "Tropical",
+    )
     default_fea_dist_method = "Pearson"         # 'Pearson' uses Pearson correlation coefficient to evaluate similarity between features;
                                                 # 'Spearman' uses Spearman correlation coefficient to evaluate similarity between features;
                                                 # 'set' uses Jaccard index to evaluate similarity between features that are binary variables;
@@ -152,12 +180,14 @@ class IGTD(MappingMethod):
     default_cmap='gray'                         # Default cmap image output
     default_format='png'                        # Default output format
 
+    default_scale = [6,6]  # Canvas of earlier versions; the default is now image_size='squared'.
+
     def __init__(
         self,
         problem: Optional[str] = None,
         transformer = _DEFAULT_TRANSFORMER,
         verbose: Optional[bool] = None,
-        scale: Optional[List[int]] = default_scale,
+        scale: Optional[List[int]] = UNSET,
         fea_dist_method: Optional[str] = default_fea_dist_method,
         image_dist_method: Optional[str] = default_image_dist_method,
         error: Optional[str] = default_error,
@@ -171,7 +201,13 @@ class IGTD(MappingMethod):
         random_seed: Optional[int] = default_random_seed,
         *,
         png_clip: Optional[Union[Literal["auto"], Tuple[float, float]]] = _DEFAULT_PNG_CLIP,
+        image_size: Union[Tuple[int, int], Literal["default", "auto", "squared"]] = "default",
     ):
+        checked_size = check_image_size(image_size, "IGTD")
+        legacy_size = scale is not UNSET
+        if legacy_size:
+            reject_legacy_conflict("scale", checked_size)
+
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
@@ -191,7 +227,19 @@ class IGTD(MappingMethod):
             png_clip=png_clip,
         )
 
-        self.scale = scale
+        # ``scale`` is the canvas. Under 'auto'/'squared' it is filled in by fit, and
+        # ``_policy_scale`` remembers what fit wrote so that a user override wins.
+        self._image_size_policy = None
+        self._policy_scale = None
+        if legacy_size:
+            self.scale = scale
+        else:
+            request = request_for("IGTD", checked_size)
+            if isinstance(request, tuple):
+                self.scale = list(request)
+            else:
+                self.scale = None
+                self._image_size_policy = request
         self.fea_dist_method = fea_dist_method
         self.image_dist_method = image_dist_method
         self.zoom = zoom
@@ -203,6 +251,17 @@ class IGTD(MappingMethod):
         self.random_seed = random_seed
         self._intensity_bounds = None
         self._fit_objective_value = None
+
+        # Last step, so that invalid calls fail without a deprecation notice.
+        if legacy_size:
+            warn_legacy("scale", scale)
+
+    def _fit_scale(self, n_features):
+        """Canvas for this fit as ``[rows, columns]``, without modifying the encoder."""
+        policy = getattr(self, "_image_size_policy", None)
+        if policy is not None and self.scale == getattr(self, "_policy_scale", None):
+            return list(resolve_shape(policy, n_features))
+        return self.scale
 
     def _resolve_default_png_nominal_bounds(self, transformer):
         return (0.0, 255.0)
@@ -282,6 +341,11 @@ class IGTD(MappingMethod):
             corr = squareform(pdist(np.transpose(data), metric= tropical_distance))
             corr = np.max(corr) - corr
             corr = corr / np.max(corr)
+        else:
+            raise ValueError(
+                f"Unknown fea_dist_method {self.fea_dist_method!r}. "
+                f"Allowed values are: {', '.join(map(repr, self._FEA_DIST_METHODS))}."
+            )
 
         corr = 1 - corr
         corr = np.around(a=corr, decimals=10)
@@ -1044,6 +1108,12 @@ class IGTD(MappingMethod):
 
         norm = dict(variables)
 
+        policy = norm.get("_image_size_policy")
+        if policy not in (None, "auto", "squared"):
+            raise ValueError(f"Invalid saved IGTD state: '_image_size_policy' is {policy!r}.")
+        norm["_image_size_policy"] = policy
+        norm.setdefault("_policy_scale", None)
+
         if "_fitted" not in norm:
             norm["_fitted"] = False
         else:
@@ -1240,10 +1310,8 @@ class IGTD(MappingMethod):
         self._invalidate_private_fit_state()
 
         # Check if the dimensions are correct ( Attributes => Scale[n,m].size )
-        numPixels = self.scale[0] * self.scale[1]
-        numAttributes = x.shape[1]
-        if numAttributes > numPixels:
-            raise ValueError(f"Error: Attributes can't be wrapped in {self.scale}, scale. Please user higher scale.")
+        scale = self._fit_scale(x.shape[1])
+        check_capacity((scale[0], scale[1]), x.shape[1], argument=_SIZE_ARGUMENTS)
 
         self._validate_dataframe_columns(x, context="fit")
         X = x.values
@@ -1252,7 +1320,7 @@ class IGTD(MappingMethod):
         train_bounds = self._compute_train_intensity_bounds(X)
 
         ranking_feature, corr = self.__generate_feature_distance_ranking(data=X)
-        coordinate, ranking_image = self.__generate_matrix_distance_ranking(num_r=self.scale[0], num_c=self.scale[1], num=X.shape[1])
+        coordinate, ranking_image = self.__generate_matrix_distance_ranking(num_r=scale[0], num_c=scale[1], num=X.shape[1])
         index, err, run_time = self.__training(source=ranking_feature, target=ranking_image)
 
         min_id = int(np.argmin(err))
@@ -1270,12 +1338,15 @@ class IGTD(MappingMethod):
 
         cell_of_feature = np.argsort(index[min_id, :].astype(int))
 
+        if getattr(self, "_image_size_policy", None) is not None and scale is not self.scale:
+            self._policy_scale = list(scale)
+        self.scale = scale
         self.coordinate = coordinate
         self.index = index
         self.min_id = min_id
         self._build_features_mapping(
             x.columns,
-            np.column_stack((cell_of_feature // self.scale[1], cell_of_feature % self.scale[1])),
+            np.column_stack((cell_of_feature // scale[1], cell_of_feature % scale[1])),
         )
         self._intensity_bounds = train_bounds
         self._fit_objective_value = fit_obj
@@ -1286,10 +1357,7 @@ class IGTD(MappingMethod):
         self._require_valid_transform_layout()
 
         # Check if the dimensions are correct ( Attributes => Scale[n,m].size )
-        numPixels = self.scale[0] * self.scale[1]
-        numAttributes = x.shape[1]
-        if numAttributes > numPixels:
-            raise ValueError(f"Error: Attributes can't be wrapped in {self.scale}, scale. Please user higher scale.")
+        check_capacity((self.scale[0], self.scale[1]), x.shape[1], argument=_SIZE_ARGUMENTS)
 
         self._validate_dataframe_columns(x, context="transform")
         X = x.values

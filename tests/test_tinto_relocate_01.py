@@ -57,9 +57,12 @@ from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
 from sklearn.preprocessing import MinMaxScaler
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from e2_support import without_size_notices  # noqa: E402
 from TINTOlib.deepInsight import DeepInsight
 from TINTOlib.fotomics import Fotomics
 from TINTOlib.paramImageMethod import ParamImageMethod
+from TINTOlib.utils.relocate import _OMITTED_RELOCATE
 from TINTOlib.tinto import TINTO
 import TINTOlib.utils.constants as constants
 from TINTOlib.utils.relocate import (
@@ -379,7 +382,7 @@ _DEPR_GUIDANCE = {
     "use_greedy": "Use relocate='greedy' and omit algorithm_opt.",
     "keep_lsa": "Keep relocate='lsa' and remove algorithm_opt.",
     "keep_greedy": "Keep relocate='greedy' and remove algorithm_opt.",
-    "use_none": "Use relocate=None (the default) and omit algorithm_opt.",
+    "use_none": "Use relocate=None explicitly and omit algorithm_opt. Since 1.4.3, omitting relocate as well applies 'lsa' when possible.",
     "independent": (
         "The legacy independent initial-assignment optimizer (algorithm_opt='greedy' "
         "without relocation) is retained for compatibility and has no universally "
@@ -415,7 +418,7 @@ def _depr_expected_warnings(cls_name, guidance):
 
 
 def _depr_seen(caught):
-    return [(w.category, str(w.message)) for w in caught]
+    return [(w.category, str(w.message)) for w in without_size_notices(caught)]
 
 
 # DI-FT-RELOCATE-FIX-01 (Option B): focal RELOC-R02 oracle for the three branches whose historical
@@ -1024,12 +1027,13 @@ class TestTintoRelocate01(unittest.TestCase):
         sig_tinto = inspect.signature(TINTO.__init__)
         self.assertIn("relocate", sig_tinto.parameters)
         self.assertEqual(sig_tinto.parameters["relocate"].kind, inspect.Parameter.KEYWORD_ONLY)
-        self.assertIsNone(sig_tinto.parameters["relocate"].default)
+        self.assertIs(sig_tinto.parameters["relocate"].default, _OMITTED_RELOCATE)
         self.assertNotIn("algorithm_opt", sig_tinto.parameters)
 
         for cls in (ParamImageMethod, DeepInsight, Fotomics):
             sig = inspect.signature(cls.__init__)
-            self.assertIsNone(sig.parameters["relocate"].default)
+            self.assertIs(sig.parameters["relocate"].default,
+                          None if cls is ParamImageMethod else _OMITTED_RELOCATE)
             self.assertIs(sig.parameters["algorithm_opt"].default, _DEFAULT_ALGORITHM_OPT)
 
         # 2. TINTO canonical values accepted cleanly with zero warnings
@@ -1041,7 +1045,7 @@ class TestTintoRelocate01(unittest.TestCase):
             t_greedy = TINTO(pixels=10, algorithm="PCA", blur=False, submatrix=True, relocate="greedy")
             t_blur_mean = TINTO(pixels=10, algorithm="PCA", blur=True, submatrix=True, distance=2, steps=2, option="mean", relocate="lsa")
             t_blur_max = TINTO(pixels=10, algorithm="PCA", blur=True, submatrix=True, distance=2, steps=2, option="maximum", relocate="lsa")
-        self.assertEqual(len(caught), 0, f"Unexpected warnings on TINTO canonical calls: {caught}")
+        self.assertEqual(len(without_size_notices(caught)), 0, f"Unexpected warnings on TINTO canonical calls: {caught}")
         self.assertIsNone(t_none.relocate)
         self.assertIsNone(t_none._relocate_fit_mode)
         self.assertIsNone(t_explicit_none.relocate)
@@ -1204,7 +1208,7 @@ print(json.dumps({"specs": summary, "_base_provenance": _collect_base_provenance
         ev.set_section("base_provenance", base_result["_base_provenance"])
 
         cand_specs = [
-            ("tinto_default_noblur", "tinto_omitted", lambda: TINTO(problem="classification", pixels=20, blur=False, submatrix=True, format="both", random_seed=1), df_30_tr, df_30_pr),
+            ("tinto_default_noblur", "tinto_omitted", lambda: TINTO(problem="classification", pixels=20, blur=False, submatrix=True, format="both", random_seed=1, relocate=None), df_30_tr, df_30_pr),
             ("tinto_default_noblur", "tinto_explicit_none", lambda: TINTO(problem="classification", pixels=20, blur=False, submatrix=True, format="both", random_seed=1, relocate=None), df_30_tr, df_30_pr),
             ("tinto_blur_subm", "tinto_blur_none", lambda: TINTO(problem="classification", pixels=20, blur=True, submatrix=True, distance=2, steps=2, option="maximum", format="both", random_seed=1, relocate=None), df_30_tr, df_30_pr),
             ("tinto_nosubm", "tinto_nosubm_none", lambda: TINTO(problem="classification", pixels=20, blur=False, submatrix=False, train_m=True, format="both", random_seed=1, relocate=None), df_30_tr, df_30_pr),
@@ -1410,7 +1414,7 @@ print(json.dumps({"specs": summary, "_base_provenance": _collect_base_provenance
         # B. 30-feature colliding grid (pixels=20): confirm genuine native collisions resolved (U_native < 30 -> U=30)
         df30_tr = _load_fixture("synth_colliding_30f_train.csv")
         df30_pr = _load_fixture("synth_colliding_30f_probe.csv")
-        m30_leg = TINTO(problem="classification", pixels=20, blur=False, submatrix=True, format="npy", random_seed=1)
+        m30_leg = TINTO(problem="classification", pixels=20, blur=False, submatrix=True, format="npy", random_seed=1, relocate=None)
         m30_leg.fit(df30_tr)
         u_native = int(m30_leg.spatial_metadata_["n_anchor_pixels"])
         self.assertTrue(m30_leg.spatial_metadata_["has_anchor_collisions"], "Fixture must genuinely have native collisions")
@@ -1976,7 +1980,7 @@ print(json.dumps({
             self.assertEqual(ft_r1._relocate, "lsa")
             self.assertEqual(ft_r1._algorithm_opt, "lsa")
             self.assertEqual(_canonicalize_with_types(ft_r1.coordinates_.to_dict(orient="list")), leg_info["ft_true_coords"])
-        self.assertEqual(len(w_di), 0, f"Legacy DI/FT load must emit zero warnings (W-2): {w_di}")
+        self.assertEqual(len(without_size_notices(w_di)), 0, f"Legacy DI/FT load must emit zero warnings (W-2): {w_di}")
 
         # Verify loaded DI/FT receivers reproduce base NPY & CSV outputs bit-for-bit without refit or LSA dispatch
         legacy_di_ft_parity = []
@@ -2052,7 +2056,7 @@ print(json.dumps({
         raw_t["_coord_layout_available"] = False
         veto_pkl = self.root / "veto_tinto.pkl"
         veto_pkl.write_bytes(pickle.dumps(raw_t))
-        t_veto = TINTO(pixels=6)
+        t_veto = TINTO(pixels=6, relocate=None)
         t_veto.loadHyperparameters(str(veto_pkl))
         with self.assertRaises(RuntimeError):
             _ = t_veto.coordinates_
@@ -2423,7 +2427,7 @@ print(json.dumps({
         greedy_pkl = self.root / "synthetic_persistence_only_greedy_fixture.pkl"
         greedy_pkl.write_bytes(pickle.dumps(greedy_state))
 
-        t_g_load = TINTO(pixels=6)
+        t_g_load = TINTO(pixels=6, relocate=None)
         t_g_load.loadHyperparameters(str(greedy_pkl))
         self.assertEqual(t_g_load.relocate, "greedy")
         self.assertEqual(t_g_load._relocate_fit_mode, "greedy")
@@ -2773,6 +2777,7 @@ class TestRelocateDeprecation01(unittest.TestCase):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             instance = cls(*args, **kwargs)
+        caught = without_size_notices(caught)
         migration = [w for w in caught if _depr_is_migration(w.message)]
         others = [w for w in caught if not _depr_is_migration(w.message)]
         self.census["valid_constructions"] += 1
@@ -2881,6 +2886,7 @@ class TestRelocateDeprecation01(unittest.TestCase):
             DeepInsight(image_dim=8, relocate=True)
             ft_line = inspect.currentframe().f_lineno + 1
             Fotomics(image_dim=8, relocate=True)
+        caught = without_size_notices(caught)
         self.assertEqual([(w.filename, w.lineno) for w in caught], [(here, di_line), (here, ft_line)])
         self.census["valid_constructions"] += 2
         self.census["migration_warnings"] += len(caught)
@@ -2894,7 +2900,7 @@ class TestRelocateDeprecation01(unittest.TestCase):
                 self.assertTrue(_depr_is_migration(raised.exception))
                 self.census["expected_errors"] += 1
                 self.census["escalated_warnings"] += 1
-                self.assertEqual(cls(image_dim=8, relocate="lsa")._relocate, "lsa")
+                self.assertEqual(cls(image_size=(8, 8), relocate="lsa")._relocate, "lsa")
                 self.census["valid_constructions"] += 1
         self.assertEqual(list(warnings.filters), filters_before)
         self._finish("RELOC-DEPR-R02")

@@ -249,10 +249,13 @@ def loaded_relevance_provenance(variables):
     marker = variables["_coord02_relevance_provenance"]
     if not provenance_matches(marker, variables["_relocate"], variables["_group_method"]):
         return None
+    from TINTOlib.utils.image_size import joined_shape
+
     try:
         mapping = validate_features_mapping_structure(variables["_features_mapping"], owner="COORD relevance")
         count = len(mapping)
-        dim, _, _ = validate_grid(variables["_image_dim"], variables["_image_dim"], variables["zoom"], count)
+        rows, columns = joined_shape(variables["_image_dim"], variables.get("_image_shape"))
+        rows, columns, _ = validate_grid(rows, columns, variables["zoom"], count)
         positions = variables["_features_positions"]
         _learned_array_storage(positions)
         if positions.shape != (count, 2):
@@ -261,7 +264,8 @@ def loaded_relevance_provenance(variables):
         for axis, key in enumerate(("row", "column")):
             vector = coerce_exact_int_vector(positions[:, axis], key)
             mapped = coerce_exact_int_vector(mapping[key].to_numpy(copy=True), key)
-            if np.any(vector < 0) or np.any(vector >= dim) or not np.array_equal(vector, mapped):
+            limit = (rows, columns)[axis]
+            if np.any(vector < 0) or np.any(vector >= limit) or not np.array_equal(vector, mapped):
                 return None
         relevance_values(variables["_features_relevance"], count, copy=False)
     except (RuntimeError, ValueError, TypeError, OverflowError, AttributeError):

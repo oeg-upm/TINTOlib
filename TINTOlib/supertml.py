@@ -5,6 +5,7 @@ from __future__ import division
 import math
 import os
 from pathlib import Path
+import warnings
 
 # Third-party library imports
 import numpy as np
@@ -13,7 +14,7 @@ from PIL import Image, ImageDraw, ImageFont
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 
 # Typing imports
-from typing import Any, Dict, Union
+from typing import Any, Dict, Literal, Tuple, Union
 
 from sklearn.preprocessing import MinMaxScaler
 
@@ -23,6 +24,16 @@ from TINTOlib.abstractImageMethod import (
     _FittedStatePreMutationError,
 )
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils.image_size import (
+    DEFAULT_IMAGE_SIZE,
+    UNSET,
+    check_image_size,
+    check_loaded_shape,
+    reject_legacy_conflict,
+    request_for,
+    split_shape,
+    warn_legacy,
+)
 
 ###########################################################
 ################    SuperTML    ###########################
@@ -51,9 +62,14 @@ class SuperTML(AbstractImageMethod):
     verbose : bool, optional
         Show execution details in the terminal. 
         Default is False. Valid values: [True, False].
-    image_pixels : int, optional
-        The number of pixels used to create the image (one side). 
-        Total pixels = pixels * pixels. Default is 224. Valid values: integer.
+    pixels : int, optional
+        Deprecated: use ``image_size``. ``pixels=n`` gives the same result as
+        ``image_size=(n, n)`` and emits a ``FutureWarning``. The attribute
+        ``image_pixels`` is the side of a square canvas and is ``None`` on a
+        non-square one (read ``spatial_metadata_['logical_shape']`` there). Do not
+        change it after ``fit``: ``transform`` and the region queries read it, so a
+        new value moves the text cells. Assigning it sets a square canvas, also over
+        a non-square ``image_size``.
     feature_importance : bool, optional
         If False, SuperTML-EF is used (Equal Font), where all features are displayed with equal font sizes. 
         If True, SuperTML-VF is used (Variable Font), where the font size of each feature is proportional to its importance. 
@@ -69,9 +85,13 @@ class SuperTML(AbstractImageMethod):
         RGB array extracted directly from the rendered PIL Image), or 'both'
         (paired legacy PNG in ``png/`` and uint8 HWC NPY in ``npy/`` from a single
         PIL rendering, with ``image_exports.csv``).
+    image_size : 'default' or (height, width), keyword-only, optional
+        Image size in pixels (rows, columns). ``'default'`` means ``(224, 224)``.
+        SuperTML-EF splits the width in columns and the height in rows; SuperTML-VF
+        places text within both sides. Font and font size do not change with it.
     """
     ###### default values ###############
-    default_pixels = 224  # Default image size (width and height in pixels)
+    default_pixels = DEFAULT_IMAGE_SIZE["SuperTML"][0]  # Default image size (width and height in pixels)
 
     default_feature_importance = False  # Use feature importance (False = SuperTML-EF, True = SuperTML-VF)
     default_font_size = 10  # Default font size
@@ -84,22 +104,36 @@ class SuperTML(AbstractImageMethod):
         problem=None,
         transformer=_DEFAULT_TRANSFORMER,
         verbose=None,
-        pixels=default_pixels,
+        pixels=UNSET,
         feature_importance=default_feature_importance,
         font_size=default_font_size,
         random_seed=default_random_seed,
         *,
         format=default_format,
+        image_size: Union[Tuple[int, int], Literal["default"]] = "default",
     ):
+        from TINTOlib.utils.image_io import _int
+
+        checked_size = check_image_size(image_size, "SuperTML")
+        legacy_size = pixels is not UNSET
+        if legacy_size:
+            reject_legacy_conflict("pixels", checked_size)
+
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
         super().__init__(problem=problem, verbose=verbose, transformer=transformer, format=format)
 
-        self.image_pixels = pixels
+        # ``image_pixels`` is the side of a square image; ``_image_shape`` the
+        # (height, width) of a non-square one.
+        if legacy_size:
+            self.image_pixels = _int(pixels, "pixels", 1)
+            self._image_shape = None
+        else:
+            self.image_pixels, self._image_shape = split_shape(request_for("SuperTML", checked_size))
 
         self.feature_importance = feature_importance
-        self.font_size = font_size
+        self.font_size = _int(font_size, "font_size", 1)
 
         self.random_seed = random_seed
         self._coord_feature_names = None
@@ -107,6 +141,17 @@ class SuperTML(AbstractImageMethod):
         self._fit_variant = None
         self._vf_feature_names = None
         self._vf_importance_estimator = None
+
+        if legacy_size:
+            warn_legacy("pixels", (self.image_pixels, self.image_pixels))
+
+    def _canvas(self):
+        """Image ``(height, width)``; ``image_pixels`` is the side of a square one."""
+        if self.image_pixels is None:
+            shape = self.__dict__.get("_image_shape")
+            if shape is not None:
+                return shape
+        return (self.image_pixels, self.image_pixels)
 
     _ALLOWED_VF_IMPORTANCE_ESTIMATORS = (
         "random_forest_classifier",
@@ -185,6 +230,27 @@ class SuperTML(AbstractImageMethod):
                 "SuperTML-VF feature_importances must contain finite non-negative values."
             )
         return out
+
+    def _prepare_export_destination(self, folder):
+        self._validate_int_params()
+        return super()._prepare_export_destination(folder)
+
+    def _validate_int_params(self) -> None:
+        """Check the integer parameters again, in case they changed after construction."""
+        from TINTOlib.utils.image_io import _int
+
+        shape = self.__dict__.get("_image_shape")
+        if self.image_pixels is None and shape is not None:
+            _int(shape[0], "image_size height", 1)
+            _int(shape[1], "image_size width", 1)
+        else:
+            _int(self.image_pixels, "image_size (image_pixels)", 1)
+        _int(self.font_size, "font_size", 1)
+
+    def fit_transform(self, data, folder):
+        # Reject before the base class invalidates the fitted state.
+        self._validate_int_params()
+        return super().fit_transform(data, folder)
 
     def _reset_private_fit_state(self) -> None:
         super()._reset_private_fit_state()
@@ -350,8 +416,15 @@ class SuperTML(AbstractImageMethod):
                     f"conflicts with feature_importance={raw_fi!r}."
                 )
 
+        try:
+            loaded_image_shape = check_loaded_shape(raw_variables.get("_image_shape"), "SuperTML")
+        except ValueError as exc:
+            raise _FittedStatePreMutationError(str(exc)) from exc
+
         for key, val in variables.items():
             setattr(self, key, val)
+        # States saved before image_size are square: never keep the receiver's rectangle.
+        self._image_shape = loaded_image_shape
         self.format = loaded_format
         if not variables["_fitted"]:
             if "columns" not in raw_variables:
@@ -410,8 +483,10 @@ class SuperTML(AbstractImageMethod):
                 return True
         return False
 
-    def __event2img(self,event: np.ndarray):
+    def __event2img(self,event: np.ndarray, unplaced=None):
         # SuperTML-VF
+        # ``unplaced`` collects the positions of the features that did not fit the canvas.
+        height, width = self._canvas()
 
         if self.feature_importance:
             padding = 5     # Padding around the texts
@@ -419,13 +494,13 @@ class SuperTML(AbstractImageMethod):
             feature_importances = self.feature_importances
             max_feature_importances = max(feature_importances.tolist())
 
-            img = Image.fromarray(np.zeros([self.image_pixels, self.image_pixels, 3], dtype=np.uint8), 'RGB')
+            img = Image.fromarray(np.zeros([height, width, 3], dtype=np.uint8), 'RGB')
             draw = ImageDraw.Draw(img)
 
-            sorted_features = sorted(zip(event, feature_importances), key=lambda x: x[1], reverse=True)
+            sorted_features = sorted(zip(event, feature_importances, range(len(event))), key=lambda x: x[1], reverse=True)
             positions = []
 
-            for i,(feature,importance) in enumerate(sorted_features):
+            for i,(feature,importance,feature_index) in enumerate(sorted_features):
                 # The font size of this feature is relative to the ratio of this importante vs the most important feature
                 ratio = (importance / max_feature_importances)
                 font_size = max(int(self.font_size * ratio), 1)
@@ -438,27 +513,29 @@ class SuperTML(AbstractImageMethod):
                 text_height = bbox[3] - bbox[1]
 
                 placed = False
-                for y in range(0, self.image_pixels - text_height, 1):
+                for y in range(0, height - text_height, 1):
                     if placed:
                         break
-                    for x in range(0, self.image_pixels - text_width, 1):
+                    for x in range(0, width - text_width, 1):
                         if not self.check_overlap(x, y, text_width, text_height, positions):
                             positions.append((x, y, text_width+padding, text_height+padding))
                             draw.text((x, y), text, fill=(255, 255, 255), font=font)
                             placed = True
                             break
+                if not placed and unplaced is not None:
+                    unplaced.append(feature_index)
 
             return img
 
         # SuperTML-EF
         else:
 
-            cell_width = self.image_pixels // self.columns
+            cell_width = width // self.columns
             rows = math.ceil(len(event) / self.columns)
-            cell_height = self.image_pixels // rows
+            cell_height = height // rows
             font = ImageFont.truetype("arial.ttf", self.font_size)
             img = Image.fromarray(
-                np.zeros([self.image_pixels, self.image_pixels, 3], dtype=np.uint8),
+                np.zeros([height, width, 3], dtype=np.uint8),
                 'RGB'
             )
             draw = ImageDraw.Draw(img)
@@ -499,7 +576,9 @@ class SuperTML(AbstractImageMethod):
         max_selection = 100_000
 
         indices = np.arange(X.shape[0])
-        np.random.shuffle(indices)
+        # Local generator: same order as the legacy global shuffle after
+        # np.random.seed(random_seed), without reading or changing global state.
+        np.random.RandomState(self.random_seed).shuffle(indices)
 
         # Split the data into training and testing sets
         if self.problem in ['supervised','classification']:
@@ -513,9 +592,27 @@ class SuperTML(AbstractImageMethod):
         # Update the feature importances
         self.feature_importances = model.feature_importances_
 
+    @staticmethod
+    def _ef_cells(height, width, n_features, columns):
+        """SuperTML-EF cell grid ``(rows, cell_width, cell_height)``; every cell needs a pixel."""
+        rows = math.ceil(n_features / columns)
+        cell_width = width // columns
+        cell_height = height // rows
+        if cell_width < 1 or cell_height < 1:
+            raise ValueError(
+                f"SuperTML-EF image_size ({height}, {width}) is too small for {rows}x{columns} nominal grid "
+                f"(cell_width={cell_width}, cell_height={cell_height}). "
+                f"{n_features} features need {rows} rows and {columns} columns."
+            )
+        return rows, cell_width, cell_height
+
     def _fitAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
         X = x.values
         Y = y.values if y is not None else None
+
+        if not self.feature_importance:
+            # Before any state is stored: the cells would otherwise be empty and overlap.
+            self._ef_cells(*self._canvas(), X.shape[1], math.ceil(math.sqrt(X.shape[1])))
 
         if self.feature_importance:
             # SuperTML-VF needs the targets to fit the Random Forest that provides the feature importances
@@ -572,7 +669,9 @@ class SuperTML(AbstractImageMethod):
             )
         features = validate_feature_names(self._coord_feature_names, owner="SuperTML-EF")
         d = len(features)
-        pixels = strict_int(self.image_pixels, "image_pixels", minimum=1)
+        canvas = self._canvas()
+        height = strict_int(canvas[0], "image_pixels", minimum=1)
+        width = strict_int(canvas[1], "image_pixels", minimum=1)
         cols_attr = getattr(self, "columns", None)
         cols = strict_int(cols_attr, "columns", minimum=1)
         expected_cols = math.ceil(math.sqrt(d))
@@ -580,14 +679,7 @@ class SuperTML(AbstractImageMethod):
             raise RuntimeError(
                 f"SuperTML-EF self.columns ({cols}) disagrees with ceil(sqrt({d}))={expected_cols}."
             )
-        rows = math.ceil(d / cols)
-        cell_width = pixels // cols
-        cell_height = pixels // rows
-        if cell_width < 1 or cell_height < 1:
-            raise ValueError(
-                f"SuperTML-EF image_pixels={pixels} is too small for {rows}x{cols} nominal grid "
-                f"(cell_width={cell_width}, cell_height={cell_height})."
-            )
+        rows, cell_width, cell_height = self._ef_cells(height, width, d, cols)
         support_sem = "nominal_cell_font_and_value_dependent_may_overflow"
         records = []
         for i, feat in enumerate(features):
@@ -618,8 +710,8 @@ class SuperTML(AbstractImageMethod):
         df = build_feature_regions_df(records)
         meta = build_region_spatial_metadata(
             encoder_name="SuperTML",
-            logical_shape=(pixels, pixels, 3),
-            exported_shape=(pixels, pixels, 3),
+            logical_shape=(height, width, 3),
+            exported_shape=(height, width, 3),
             layout="HWC",
             zoom=1,
             n_features=d,
@@ -639,8 +731,8 @@ class SuperTML(AbstractImageMethod):
                 "cell_width": cell_width,
                 "cell_height": cell_height,
                 "empty_grid_cells": (rows * cols) - d,
-                "remainder_right_pixels": pixels - (cols * cell_width),
-                "remainder_bottom_pixels": pixels - (rows * cell_height),
+                "remainder_right_pixels": width - (cols * cell_width),
+                "remainder_bottom_pixels": height - (rows * cell_height),
                 "font_size": self.font_size,
                 "nominal_cells_only": True,
                 "glyph_bbox_not_guaranteed": True,
@@ -803,10 +895,47 @@ class SuperTML(AbstractImageMethod):
         X = x.values
         Y = y.values if y is not None else None
 
+        if self.feature_importance:
+            importances = np.asarray(self.feature_importances)
+            if importances.size and np.all(importances == 0):
+                raise ValueError(
+                    "SuperTML-VF cannot size the text because every feature importance is zero "
+                    "(for example, a constant target or constant features in TRAIN). Refit on "
+                    "informative data or use feature_importance=False (SuperTML-EF)."
+                )
+        else:
+            # The canvas may have changed since fit: check before the first image is written.
+            self._ef_cells(*self._canvas(), X.shape[1], self.columns)
+
+        affected_samples = 0
+        omitted = set()
         for i in range(X.shape[0]):
-            image = self.__event2img(X[i])
+            unplaced = []
+            image = self.__event2img(X[i], unplaced)
+            if unplaced:
+                affected_samples += 1
+                omitted.update(unplaced)
             target = None if Y is None else Y[i]
             self._save_image(image,target,i)
+
+        if affected_samples:
+            self._warn_unplaced_features(x.columns, sorted(omitted), affected_samples, X.shape[0])
+
+    def _warn_unplaced_features(self, columns, positions, affected_samples, n_samples):
+        """Emit one bounded diagnostic per transform; it lists names, never values."""
+        limit = 10
+        names = ", ".join(str(columns[j]) for j in positions[:limit])
+        if len(positions) > limit:
+            names += f" and {len(positions) - limit} more"
+        height, width = self._canvas()
+        warnings.warn(
+            f"SuperTML-VF: {affected_samples} of {n_samples} samples have values that do not fit "
+            f"the {height}x{width} (height x width) image and were not drawn. Affected "
+            f"features ({len(positions)}): {names}. Consider a larger `image_size` (height "
+            "and width) or a smaller `font_size`.",
+            UserWarning,
+            stacklevel=4,
+        )
 
     def _supports_npy_export(self) -> bool:
         return True

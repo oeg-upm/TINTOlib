@@ -78,15 +78,17 @@ def two_d_eq(xy,Nn):
         eq_xy[yy_idx,1] = ii * 1/Nn
     return eq_xy
 
-def Assign_features_to_pixels(xy,nn,verbose = False):
+def Assign_features_to_pixels(xy,shape,verbose = False):
     # For each unassigned feature, find its nearest pixel, repeat until every ft is assigned
-    # xy is the 2-d coordinates (normalized to [0,1]); nn is the image width. Img size = n x n
+    # xy is the 2-d coordinates (normalized to [0,1]); shape is the image (height, width)
     # generate the result summary table, xy pixels; 3rd is nan for filling the idx
     Nn = xy.shape[0]
     
     from itertools import product
-    pixel_iter = product([x for x in range(nn)],repeat = 2)
-    result_table = np.full((nn*nn,3),np.nan)
+    height, width = shape
+    n_pixels = height * width
+    pixel_iter = product(range(height), range(width))  # row-major
+    result_table = np.full((n_pixels,3),np.nan)
     ii = 0
     for each_pixel in pixel_iter:
         result_table[ii,:2] = np.array(each_pixel)
@@ -96,8 +98,9 @@ def Assign_features_to_pixels(xy,nn,verbose = False):
     from sklearn.metrics import pairwise_distances
     
 #    xy = eq_xy
-    centroids = result_table[:,:2] / nn + 0.5/nn
-    pixel_avail = np.ones(nn*nn).astype(bool)
+    sides = np.array([height, width])
+    centroids = result_table[:,:2] / sides + 0.5/sides
+    pixel_avail = np.ones(n_pixels).astype(bool)
     feature_assigned = np.zeros(Nn).astype(bool)
     
     dist_xy_centroids = pairwise_distances(centroids,xy,metric='euclidean')
@@ -113,7 +116,7 @@ def Assign_features_to_pixels(xy,nn,verbose = False):
                 continue
             else:
                 # if not assigned:
-                for ii in range(nn*nn):
+                for ii in range(n_pixels):
                     # find the nearest avail pixel
                     nearest_pixel_idx = np.argsort(dist_xy_centroids[:,each_feature])[ii]
                     if pixel_avail[nearest_pixel_idx] == True:
@@ -122,7 +125,7 @@ def Assign_features_to_pixels(xy,nn,verbose = False):
                         continue
                 pick_xy_centroids[nearest_pixel_idx,each_feature] = True
             
-        for each_pixel in range(nn*nn):
+        for each_pixel in range(n_pixels):
             # Assign the feature No to pixels
             if pixel_avail[each_pixel] == False:
                 continue
@@ -142,8 +145,8 @@ def Assign_features_to_pixels(xy,nn,verbose = False):
                     feature_assigned[best_feature] = True
     result_table[np.isnan(result_table[:, 2]), 2] = -1
 
-    img = np.full((nn,nn),'NaN').astype(object)
-    for each_pixel in range(nn*nn):
+    img = np.full((height,width),'NaN').astype(object)
+    for each_pixel in range(n_pixels):
         xx = int(result_table[each_pixel,0])
         yy = int(result_table[each_pixel,1])
         ft = 'F' + str(int(result_table[each_pixel,2]))
@@ -192,7 +195,8 @@ def floattoint(Y_Test_Encoded):
 	return Y_Class
 def REFINED_Im_Gen(X,nn, map_in_int, gene_names,coords):
 	[N_sam,P_Feat] = X.shape
-	X_Gen = np.zeros((N_sam,nn**2))
+	n_pixels = map_in_int.size  # the canvas is the learned grid, square or not
+	X_Gen = np.zeros((N_sam,n_pixels))
 	for i in range(N_sam):
 		data = X[i,:] 
 		X_REFINED = pd.DataFrame(data = data.reshape(1,len(data)), columns = gene_names)
@@ -200,7 +204,7 @@ def REFINED_Im_Gen(X,nn, map_in_int, gene_names,coords):
 		for j in range(len(coords)):
 			val = X_REFINED[gene_names[j]].iloc[0]
 			Image[coords[j,0],coords[j,1]] = val
-		Image = Image.reshape(nn**2)
+		Image = Image.reshape(n_pixels)
 		X_Gen[i,:] = Image
 	return X_Gen
 #%% GDSC

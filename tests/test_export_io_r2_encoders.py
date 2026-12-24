@@ -73,10 +73,10 @@ def _make_dataset(problem, n_samples=12, n_features=6, seed=20261206):
 
 def _mapping_factories():
     return [
-        ("TINTO", lambda **kw: TINTO(pixels=8, blur=False, **kw)),
+        ("TINTO", lambda **kw: TINTO(pixels=8, blur=False, **kw, relocate=None)),
         ("IGTD", lambda **kw: IGTD(scale=[2, 3], max_step=20, val_step=5, **kw)),
-        ("DeepInsight", lambda **kw: DeepInsight(image_dim=8, **kw)),
-        ("Fotomics", lambda **kw: Fotomics(image_dim=8, **kw)),
+        ("DeepInsight", lambda **kw: DeepInsight(image_dim=8, **kw, relocate=None)),
+        ("Fotomics", lambda **kw: Fotomics(image_dim=8, **kw, relocate=None)),
         ("REFINED", lambda **kw: REFINED(hcIterations=1, n_processors=2, **kw)),
     ]
 
@@ -227,7 +227,7 @@ class SeparatedDualExportAndParityTests(unittest.TestCase):
     def test_dual_partial_failure_rolls_back_created_files(self):
         df = _make_dataset("classification", n_samples=6, n_features=6)
         out_dir = self.root / "partial_fail_dir"
-        model = TINTO(problem="classification", pixels=8, blur=False, format="both")
+        model = TINTO(problem="classification", pixels=8, blur=False, format="both", relocate=None)
         model.fit(df)
 
         original_write = model._img_to_files
@@ -251,7 +251,7 @@ class SeparatedDualExportAndParityTests(unittest.TestCase):
         existing.mkdir()
         keep = existing / "sentinel.txt"
         keep.write_text("preserve", encoding="utf-8")
-        model = TINTO(problem="unsupervised", pixels=8, blur=False, format="both")
+        model = TINTO(problem="unsupervised", pixels=8, blur=False, format="both", relocate=None)
         with patch.object(
             model, "_fitAlg", side_effect=AssertionError("fit before destination guard")
         ):

@@ -120,33 +120,36 @@ EXPECTED_INIT_PARAM_NAMES = {
         "problem", "transformer", "verbose", "pixels", "algorithm", "blur",
         "submatrix", "amplification", "distance", "steps", "option", "times",
         "train_m", "zoom", "format", "cmap", "random_seed", "png_clip",
-        "relocate", "relocate_metric",
+        "relocate", "relocate_metric", "image_size",
     ),
     "IGTD": (
         "problem", "transformer", "verbose", "scale", "fea_dist_method",
         "image_dist_method", "error", "max_step", "val_step", "switch_t",
         "min_gain", "zoom", "format", "cmap", "random_seed", "png_clip",
+        "image_size",
     ),
     "REFINED": (
         "problem", "transformer", "verbose", "hcIterations", "n_processors",
-        "zoom", "format", "cmap", "random_seed", "png_clip",
+        "zoom", "format", "cmap", "random_seed", "png_clip", "image_size",
     ),
     "DeepInsight": (
         "image_dim", "problem", "transformer", "verbose", "algorithm_rd",
         "assignment_method", "relocate", "algorithm_opt", "group_method",
         "zoom", "format", "cmap", "random_seed", "png_clip", "relocate_metric",
+        "image_size",
     ),
     "Fotomics": (
         "image_dim", "problem", "transformer", "verbose", "outliers",
         "min_percentile", "max_percentile", "outliers_treatment",
         "assignment_method", "relocate", "algorithm_opt", "group_method",
         "zoom", "format", "cmap", "random_seed", "png_clip", "relocate_metric",
+        "image_size",
     ),
     "Clusters": (
         "problem", "normalize", "verbose", "algorithm", "n_clusters",
         "random_seed", "n_init", "max_iter", "algorithmMethod",
         "covariance_type", "ensamMethod", "bandwidth", "kernel", "metric",
-        "RBFMethod", "format", "npy_dtype",
+        "RBFMethod", "format", "npy_dtype", "image_size",
     ),
     "BarGraph": (
         "problem", "transformer", "verbose", "pixel_width", "gap", "zoom",
@@ -162,10 +165,11 @@ EXPECTED_INIT_PARAM_NAMES = {
     ),
     "SuperTML": (
         "problem", "transformer", "verbose", "pixels", "feature_importance",
-        "font_size", "random_seed", "format",
+        "font_size", "random_seed", "format", "image_size",
     ),
     "FeatureWrap": (
         "problem", "transformer", "verbose", "size", "bins", "zoom", "format",
+        "image_size",
     ),
 }
 
@@ -476,7 +480,7 @@ def _make_fitted_refined_synth(
 
 def _build_default_instance(cls, *, problem: str = "unsupervised", seed: int = 1):
     if cls is TINTO:
-        return TINTO(problem=problem, pixels=4, blur=False, random_seed=seed)
+        return TINTO(problem=problem, pixels=4, blur=False, random_seed=seed, relocate=None)
     if cls is IGTD:
         return IGTD(
             problem=problem,
@@ -489,9 +493,9 @@ def _build_default_instance(cls, *, problem: str = "unsupervised", seed: int = 1
     if cls is REFINED:
         return REFINED(problem=problem, hcIterations=1, n_processors=2, random_seed=seed)
     if cls is DeepInsight:
-        return DeepInsight(image_dim=4, problem=problem, random_seed=seed)
+        return DeepInsight(image_dim=4, problem=problem, random_seed=seed, relocate=None)
     if cls is Fotomics:
-        return Fotomics(image_dim=4, problem=problem, outliers=False, random_seed=seed)
+        return Fotomics(image_dim=4, problem=problem, outliers=False, random_seed=seed, relocate=None)
     if cls is Clusters:
         return Clusters(problem=problem, algorithm="kmeans", n_clusters=4, random_seed=seed)
     if cls is BarGraph:
@@ -716,7 +720,7 @@ class TestS1ApiLifecycleAndTransformerType(unittest.TestCase):
 
         # DeepInsight & Fotomics: rev -> avg preserves _features_relevance attr while status='unavailable'
         for cls in (DeepInsight, Fotomics):
-            m = cls(image_dim=4, problem="unsupervised", group_method="rev", random_seed=1)
+            m = cls(image_dim=4, problem="unsupervised", group_method="rev", random_seed=1, relocate=None)
             m.fit(df_u)
             s_rev = m.fitted_state_
             self.assertEqual(s_rev["feature_relevance_status"], "available")
@@ -826,10 +830,10 @@ class TestS1ApiLifecycleAndTransformerType(unittest.TestCase):
         df_cls = _make_cls_df(12, 4, seed=82)
 
         base_specs = (
-            ("TINTO", TINTO, {"problem": "unsupervised", "pixels": 4, "blur": False, "format": "both", "random_seed": 1}, df_u, True),
+            ("TINTO", TINTO, {"problem": "unsupervised", "pixels": 4, "blur": False, "format": "both", "random_seed": 1, "relocate": None}, df_u, True),
             ("TINTO_lsa", TINTO, {"problem": "unsupervised", "pixels": 4, "blur": False, "submatrix": True, "relocate": "lsa", "format": "both", "random_seed": 1}, df_u, True),
             ("IGTD", IGTD, {"problem": "unsupervised", "scale": [2, 2], "fea_dist_method": "Euclidean", "max_step": 6, "val_step": 3, "format": "both", "random_seed": 1}, df_u, True),
-            ("DeepInsight", DeepInsight, {"image_dim": 4, "problem": "unsupervised", "group_method": "rev", "format": "both", "random_seed": 1}, df_u, True),
+            ("DeepInsight", DeepInsight, {"image_dim": 4, "problem": "unsupervised", "group_method": "rev", "format": "both", "random_seed": 1, "relocate": None}, df_u, True),
             ("Fotomics", Fotomics, {"image_dim": 4, "problem": "unsupervised", "outliers": False, "relocate": "lsa", "format": "both", "random_seed": 1}, df_u, True),
             ("Clusters", Clusters, {"problem": "unsupervised", "algorithm": "kmeans", "n_clusters": 4, "RBFMethod": True, "format": "both", "random_seed": 1}, df_u, False),
             ("BarGraph", BarGraph, {"problem": "unsupervised", "pixel_width": 2, "gap": 1, "clip_bars": True, "format": "both"}, df_u, False),
@@ -990,7 +994,7 @@ class TestS2MethodSchemasAndIndependentOracles(unittest.TestCase):
         pd.testing.assert_frame_equal(sr["coordinates"], ref.coordinates_)
 
         # 4. DeepInsight: independent SVD oracle on post-transformer TRAIN
-        di = DeepInsight(image_dim=4, problem="unsupervised", group_method="rev", random_seed=1)
+        di = DeepInsight(image_dim=4, problem="unsupervised", group_method="rev", random_seed=1, relocate=None)
         di.fit(df_u)
         sdi = di.fitted_state_
         self.assertEqual(len(sdi), 13)
@@ -1256,7 +1260,7 @@ class TestS2MethodSchemasAndIndependentOracles(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     _ = vf_mut.fitted_state_
 
-        # 6. FeatureWrap (exact 9 keys, stateless fit)
+        # 6. FeatureWrap (exact 9 keys, TRAIN-fitted columns, layout not exposed)
         fw = FeatureWrap(problem="unsupervised", size=(8, 8), bins=4, zoom=1)
         fw.fit(df_u)
         sfw = fw.fitted_state_
@@ -1266,7 +1270,7 @@ class TestS2MethodSchemasAndIndependentOracles(unittest.TestCase):
         self.assertIsNone(sfw["spatial_metadata"])
         self.assertIsNone(sfw["grid_shape"])
         self.assertEqual(sfw["layout_status"], "not_applicable")
-        self.assertEqual(sfw["layout_unavailable_reason"], "dynamic_batch_dependent_layout")
+        self.assertEqual(sfw["layout_unavailable_reason"], "bit_packed_layout_not_exposed")
         self.assertIsNone(sfw["intensity_bounds"])
         self.assertEqual(sfw["intensity_bounds_status"], "not_applicable")
         self.assertIsNone(fw.intensity_bounds_)
@@ -1926,9 +1930,9 @@ class TestS6PersistenceLegacyAndM1Compatibility(unittest.TestCase):
             (
                 "DeepInsight_rev_into_avg",
                 DeepInsight,
-                _fit_inst(DeepInsight(image_dim=4, problem="unsupervised", group_method="rev", random_seed=1), df_a),
+                _fit_inst(DeepInsight(image_dim=4, problem="unsupervised", group_method="rev", random_seed=1, relocate=None), df_a),
                 (
-                    ("prefit_avg", _fit_inst(DeepInsight(image_dim=4, problem="unsupervised", group_method="avg", random_seed=2), df_b)),
+                    ("prefit_avg", _fit_inst(DeepInsight(image_dim=4, problem="unsupervised", group_method="avg", random_seed=2, relocate=None), df_b)),
                     ("prefit_lsa_b", _fit_inst(DeepInsight(image_dim=4, problem="unsupervised", relocate="lsa", random_seed=2), df_b)),
                 ),
             ),
@@ -1937,7 +1941,7 @@ class TestS6PersistenceLegacyAndM1Compatibility(unittest.TestCase):
                 Fotomics,
                 _fit_inst(Fotomics(image_dim=4, problem="unsupervised", outliers=False, relocate="lsa", random_seed=1), df_a),
                 (
-                    ("prefit_avg", _fit_inst(Fotomics(image_dim=4, problem="unsupervised", outliers=False, group_method="avg", random_seed=2), df_b)),
+                    ("prefit_avg", _fit_inst(Fotomics(image_dim=4, problem="unsupervised", outliers=False, group_method="avg", random_seed=2, relocate=None), df_b)),
                 ),
             ),
             (
@@ -1970,7 +1974,7 @@ class TestS6PersistenceLegacyAndM1Compatibility(unittest.TestCase):
 
         # 1. Malformed persisted _coord_layout_available="true" accepts load + persistent veto even after resave;
         #    direct in-memory corruption raises RuntimeError on fitted_state_.
-        t_a = TINTO(problem="unsupervised", pixels=4, blur=False, random_seed=1)
+        t_a = TINTO(problem="unsupervised", pixels=4, blur=False, random_seed=1, relocate=None)
         t_a.fit(df_u)
         p_t = str(self.root / "tinto_a.pkl")
         t_a.saveHyperparameters(p_t)
@@ -1978,7 +1982,7 @@ class TestS6PersistenceLegacyAndM1Compatibility(unittest.TestCase):
 
         raw_mal_flag = dict(raw_t, _coord_layout_available="true")
         p_mal = self._write_pkl("tinto_mal_flag.pkl", raw_mal_flag)
-        rx_t = TINTO(problem="unsupervised", pixels=4, blur=False)
+        rx_t = TINTO(problem="unsupervised", pixels=4, blur=False, relocate=None)
         rx_t.loadHyperparameters(p_mal)
         self.assertFalse(rx_t._coord_layout_available)
         self.assertEqual(rx_t.fitted_state_["layout_status"], "unavailable")
@@ -1987,7 +1991,7 @@ class TestS6PersistenceLegacyAndM1Compatibility(unittest.TestCase):
         # Resave preserves persistent veto
         p_resave = str(self.root / "tinto_mal_resave.pkl")
         rx_t.saveHyperparameters(p_resave)
-        rx_t2 = TINTO(problem="unsupervised", pixels=4, blur=False)
+        rx_t2 = TINTO(problem="unsupervised", pixels=4, blur=False, relocate=None)
         rx_t2.loadHyperparameters(p_resave)
         self.assertEqual(rx_t2.fitted_state_["layout_status"], "unavailable")
         # Direct in-memory corrupted flag raises RuntimeError
@@ -2022,7 +2026,7 @@ class TestS6PersistenceLegacyAndM1Compatibility(unittest.TestCase):
 
         # 3. ParamImageMethod: late overlay failure STILL invalidates relevance provenance,
         #    while pre-mutation S/_fitted error does NOT invalidate receiver provenance!
-        di = DeepInsight(image_dim=4, problem="unsupervised", group_method="rev", random_seed=1)
+        di = DeepInsight(image_dim=4, problem="unsupervised", group_method="rev", random_seed=1, relocate=None)
         di.fit(df_u)
         p_di = str(self.root / "di_valid.pkl")
         di.saveHyperparameters(p_di)
@@ -2045,7 +2049,7 @@ class TestS6PersistenceLegacyAndM1Compatibility(unittest.TestCase):
         self.assertEqual(di_late.fitted_state_["feature_relevance_status"], "unavailable")
 
         # 4. png_clip unfitted receiver fallback preserved + legacy missing transformer -> None (even after resave!)
-        t_unfit = TINTO(problem="unsupervised", pixels=4, blur=False, png_clip=None)
+        t_unfit = TINTO(problem="unsupervised", pixels=4, blur=False, png_clip=None, relocate=None)
         p_unfit = str(self.root / "tinto_unfit.pkl")
         t_unfit.saveHyperparameters(p_unfit)
         raw_unfit = pickle.loads(Path(p_unfit).read_bytes())
@@ -2053,18 +2057,18 @@ class TestS6PersistenceLegacyAndM1Compatibility(unittest.TestCase):
         raw_unfit.pop("_fit_transformer_type", None)
         raw_unfit["png_clip"] = True
         p_no_tr_unfit = self._write_pkl("tinto_unfit_notr.pkl", raw_unfit)
-        rx_ok = TINTO(problem="unsupervised", pixels=4, blur=False)
+        rx_ok = TINTO(problem="unsupervised", pixels=4, blur=False, relocate=None)
         own_tr = rx_ok.transformer
         rx_ok.loadHyperparameters(p_no_tr_unfit)
         self.assertIs(rx_ok.transformer, own_tr)
         self.assertEqual(rx_ok.png_clip, "auto")
-        rx_rej = TINTO(problem="unsupervised", pixels=4, blur=False, transformer=StandardScaler())
+        rx_rej = TINTO(problem="unsupervised", pixels=4, blur=False, transformer=StandardScaler(), relocate=None)
         with self.assertRaises(ValueError):
             rx_rej.loadHyperparameters(p_no_tr_unfit)
 
         # Fitted legacy pickle without transformer loaded onto prefitted B -> transformer_type=None,
         # and stays None after resave (no revival of B's StandardScaler!)
-        t_b = TINTO(problem="unsupervised", pixels=4, blur=False, transformer=StandardScaler(), random_seed=2)
+        t_b = TINTO(problem="unsupervised", pixels=4, blur=False, transformer=StandardScaler(), random_seed=2, relocate=None)
         t_b.fit(df_b)
         raw_leg_notr = dict(raw_t)
         raw_leg_notr.pop("transformer", None)
@@ -2073,7 +2077,7 @@ class TestS6PersistenceLegacyAndM1Compatibility(unittest.TestCase):
         self.assertIsNone(t_b.fitted_state_["transformer_type"])
         p_resave_notr = str(self.root / "tinto_fit_notr_resave.pkl")
         t_b.saveHyperparameters(p_resave_notr)
-        t_c = TINTO(problem="unsupervised", pixels=4, blur=False)
+        t_c = TINTO(problem="unsupervised", pixels=4, blur=False, relocate=None)
         t_c.loadHyperparameters(p_resave_notr)
         self.assertIsNone(t_c.fitted_state_["transformer_type"])
 
@@ -2217,8 +2221,8 @@ class TestS6PersistenceLegacyAndM1Compatibility(unittest.TestCase):
                 # Recovery via valid refit restores complete valid snapshot
                 rx_rec = mk_donor()
                 rx_rec.loadHyperparameters(p_failed)
-                # SuperTML-VF shuffles its importance samples with NumPy's global generator (historical
-                # behaviour, STML-REPRO-01), so both compared fits start from the same documented state.
+                # Since STML-REPRO-01 SuperTML-VF shuffles with a local generator; the global seed below
+                # only pins whatever else might read NumPy's global state.
                 refit_seed = 20261223
                 rng_state = np.random.get_state()
                 try:
@@ -2905,10 +2909,10 @@ S7_ALLOWED_ENCODER_CLASSES = {
 # Fixed non-empty roster for external authenticated candidate_R vs candidate_S_corr parity (P2-S-06).
 # Profiles: "base" (13 cases, zero optional deps), "arial" (+2 SuperTML EF/VF), "mpi" (+1 REFINED MPI).
 S7_EXTERNAL_PARITY_ROSTER = (
-    {"name": "tinto_unsup_both", "profile": "base", "class_name": "TINTO", "dataset": "df_u", "problem": "unsupervised", "has_features_positions": True, "global_seed": None, "kwargs": {"problem": "unsupervised", "pixels": 4, "blur": False, "format": "both", "random_seed": 1}},
+    {"name": "tinto_unsup_both", "profile": "base", "class_name": "TINTO", "dataset": "df_u", "problem": "unsupervised", "has_features_positions": True, "global_seed": None, "kwargs": {"problem": "unsupervised", "pixels": 4, "blur": False, "format": "both", "random_seed": 1, "relocate": None}},
     {"name": "tinto_lsa_both", "profile": "base", "class_name": "TINTO", "dataset": "df_u", "problem": "unsupervised", "has_features_positions": True, "global_seed": None, "kwargs": {"problem": "unsupervised", "pixels": 4, "blur": False, "submatrix": True, "relocate": "lsa", "format": "both", "random_seed": 1}},
     {"name": "igtd_unsup_both", "profile": "base", "class_name": "IGTD", "dataset": "df_u", "problem": "unsupervised", "has_features_positions": True, "global_seed": None, "kwargs": {"problem": "unsupervised", "scale": [2, 2], "fea_dist_method": "Euclidean", "max_step": 6, "val_step": 3, "format": "both", "random_seed": 1}},
-    {"name": "deepinsight_rev_both", "profile": "base", "class_name": "DeepInsight", "dataset": "df_u", "problem": "unsupervised", "has_features_positions": True, "global_seed": None, "kwargs": {"image_dim": 4, "problem": "unsupervised", "group_method": "rev", "format": "both", "random_seed": 1}},
+    {"name": "deepinsight_rev_both", "profile": "base", "class_name": "DeepInsight", "dataset": "df_u", "problem": "unsupervised", "has_features_positions": True, "global_seed": None, "kwargs": {"image_dim": 4, "problem": "unsupervised", "group_method": "rev", "format": "both", "random_seed": 1, "relocate": None}},
     {"name": "fotomics_lsa_both", "profile": "base", "class_name": "Fotomics", "dataset": "df_u", "problem": "unsupervised", "has_features_positions": True, "global_seed": None, "kwargs": {"image_dim": 4, "problem": "unsupervised", "outliers": False, "relocate": "lsa", "format": "both", "random_seed": 1}},
     {"name": "clusters_kmeans_rbf_both", "profile": "base", "class_name": "Clusters", "dataset": "df_u", "problem": "unsupervised", "has_features_positions": False, "global_seed": None, "kwargs": {"problem": "unsupervised", "algorithm": "kmeans", "n_clusters": 4, "RBFMethod": True, "format": "both", "random_seed": 1}},
     {"name": "clusters_mix_both", "profile": "base", "class_name": "Clusters", "dataset": "df_u", "problem": "unsupervised", "has_features_positions": False, "global_seed": None, "kwargs": {"problem": "unsupervised", "algorithm": "mixMethod", "ensamMethod": ["kmeans", "gaussianMix"], "n_clusters": 4, "RBFMethod": False, "format": "both", "random_seed": 1}},
@@ -2967,10 +2971,10 @@ class TestS7FocalRasterParity(unittest.TestCase):
         df_cls = _make_cls_df(12, 4, seed=611)
 
         specs = (
-            ("TINTO", TINTO, {"problem": "unsupervised", "pixels": 4, "blur": False, "format": "both", "random_seed": 1}, df_u, True),
+            ("TINTO", TINTO, {"problem": "unsupervised", "pixels": 4, "blur": False, "format": "both", "random_seed": 1, "relocate": None}, df_u, True),
             ("TINTO_lsa", TINTO, {"problem": "unsupervised", "pixels": 4, "blur": False, "submatrix": True, "relocate": "lsa", "format": "both", "random_seed": 1}, df_u, True),
             ("IGTD", IGTD, {"problem": "unsupervised", "scale": [2, 2], "fea_dist_method": "Euclidean", "max_step": 6, "val_step": 3, "format": "both", "random_seed": 1}, df_u, True),
-            ("DeepInsight", DeepInsight, {"image_dim": 4, "problem": "unsupervised", "group_method": "rev", "format": "both", "random_seed": 1}, df_u, True),
+            ("DeepInsight", DeepInsight, {"image_dim": 4, "problem": "unsupervised", "group_method": "rev", "format": "both", "random_seed": 1, "relocate": None}, df_u, True),
             ("Fotomics", Fotomics, {"image_dim": 4, "problem": "unsupervised", "outliers": False, "relocate": "lsa", "format": "both", "random_seed": 1}, df_u, True),
             ("Clusters", Clusters, {"problem": "unsupervised", "algorithm": "kmeans", "n_clusters": 4, "RBFMethod": True, "format": "both", "random_seed": 1}, df_u, False),
             ("BarGraph", BarGraph, {"problem": "unsupervised", "pixel_width": 2, "gap": 1, "clip_bars": True, "format": "both"}, df_u, False),

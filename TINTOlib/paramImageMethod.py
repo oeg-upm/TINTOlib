@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 from TINTOlib.utils.assigner import AssignerFactory
 import TINTOlib.utils.constants as constants
+from TINTOlib.utils.image_size import check_loaded_shape, joined_shape
 from TINTOlib.utils.relocate_metric import (
     normalize_relocate_metric,
     require_active_relocate_for_metric,
@@ -35,7 +36,8 @@ class ParamImageMethod(MappingMethod):
        Parameters:
        ----------
        dim : int
-           Order size for a square matrix image
+           Order size for a square matrix image. Encoders with a rectangular canvas
+           pass None and then set ``_image_shape`` to (height, width).
        problem : str, optional
            The type of problem, defining how the images are grouped.
            Default is 'classification'. Valid values: ['classification', 'unsupervised', 'regression'].
@@ -141,6 +143,7 @@ class ParamImageMethod(MappingMethod):
         )
         require_active_relocate_for_metric(relocate_mode, canonical_metric, context=type(self).__name__)
         self._image_dim = dim
+        self._image_shape = None  # (height, width), only for a non-square canvas
         self._algorithm_opt = effective_opt
         self._random_seed = random_seed
         self._assignment_method = assignment_method
@@ -148,6 +151,42 @@ class ParamImageMethod(MappingMethod):
         self._relocate_metric = canonical_metric
         self._group_method=group_method
 
+
+    def _set_canvas(self, side, shape) -> None:
+        """Store the canvas: a square ``side`` (as before image_size) or a rectangle."""
+        self._image_dim = side
+        self._image_shape = shape
+
+    def _canvas_dim(self):
+        """The canvas as the assigners take it: an int (square) or (height, width)."""
+        if self._image_dim is None:
+            shape = self.__dict__.get("_image_shape")
+            if shape is not None:
+                return shape
+        return self._image_dim
+
+    def _relocate_for_fit(self, x):
+        """``relocate`` to apply to this TRAIN set, without changing the encoder.
+
+        An explicit value is returned as stored. When the caller omitted it, the choice
+        is made again on every fit: ``'lsa'`` if the configuration and data admit it,
+        otherwise ``None``. A ``relocate_metric`` asks for ``'lsa'`` in any case.
+        """
+        if not self.__dict__.get("_relocate_omitted", False):
+            return self._relocate
+        if getattr(self, "_relocate_metric", None) is not None:
+            return constants.linear_sum_assigner
+        return constants.linear_sum_assigner if self._relocate_admitted(x) else None
+
+    def _relocate_admitted(self, x) -> bool:
+        """Whether omitted relocation can be applied: at most one feature per pixel."""
+        dim = self._canvas_dim()
+        sides = dim if isinstance(dim, tuple) else (dim, dim)
+        try:
+            height, width = (int(side) for side in sides)
+        except (TypeError, ValueError):
+            return False
+        return x.shape[1] <= height * width
 
     def _resolve_relocate_metric(self, relocate_mode):
         """Validate the stored ``relocate_metric`` against the canonical ``relocate`` mode, without mutating."""
@@ -169,7 +208,7 @@ class ParamImageMethod(MappingMethod):
 
                """
         relocate_mode, effective_opt = normalize_param_relocate_and_opt(
-            self._relocate,
+            self._relocate_for_fit(x),
             self._algorithm_opt,
             allow_legacy_bool=True,
             context=type(self).__name__,
@@ -182,13 +221,14 @@ class ParamImageMethod(MappingMethod):
 
         # Relocation needs one pixel per feature: fail before any feature extraction or solver.
         if self._relocate is not None:
-            dim = self._image_dim
+            dim = self._canvas_dim()
             if isinstance(dim, np.integer):
                 dim = int(dim)  # a narrow NumPy integer would overflow when squared
-            if x.shape[1] > dim * dim:
+            height, width = dim if isinstance(dim, tuple) else (dim, dim)
+            if x.shape[1] > height * width:
                 raise ValueError(
                     f"CAPACITY_EXCEEDED: F={x.shape[1]} features exceed "
-                    f"P={dim * dim} pixels (dim={dim}) "
+                    f"P={height * width} pixels (dim={dim}) "
                     f"with relocate={self._relocate!r}."
                 )
 
@@ -224,7 +264,7 @@ class ParamImageMethod(MappingMethod):
             and self._assignment_method == constants.pixel_centroids_assigner
         ):
             self._bind_native_greedy_seed(assigner)
-        self._features_positions = assigner.assign(self._features_coord, self._image_dim)
+        self._features_positions = assigner.assign(self._features_coord, self._canvas_dim())
         if (self._relocate is not None):
             if (self._duplicated(self._features_positions)):
                 optimizer = AssignerFactory.get_assigner(
@@ -235,7 +275,7 @@ class ParamImageMethod(MappingMethod):
                 if effective_opt == constants.greedy_assigner:
                     self._bind_native_greedy_seed(optimizer)
                 optimizer._bind_feature_order(_canonical_feature_order(x))
-                self._features_positions = optimizer.assign(np.hstack((self._features_positions,self._features_relevance)), self._image_dim)
+                self._features_positions = optimizer.assign(np.hstack((self._features_positions,self._features_relevance)), self._canvas_dim())
 
     def _bind_native_greedy_seed(self, assigner):
         # Fotomics' FFT path historically accepted and ignored undocumented seed values.
@@ -266,9 +306,15 @@ class ParamImageMethod(MappingMethod):
         )
         require_active_relocate_for_metric(relocate_mode, loaded_metric, context=type(self).__name__)
         out["_relocate_metric"] = loaded_metric
+        # States saved before image_size are square: never inherit the receiver's rectangle.
+        out["_image_shape"] = check_loaded_shape(out.get("_image_shape"), type(self).__name__)
         from TINTOlib.utils._coord_queries import loaded_relevance_provenance
 
         out["_coord02_relevance_provenance"] = loaded_relevance_provenance(variables)
+        if isinstance(getattr(type(self), "relocate", None), property):
+            out.pop("relocate", None)  # '_relocate' is the persisted value
+        # States saved before 1.4.3 carry no flag: their value stays explicit on refit.
+        out["_relocate_omitted"] = bool(out.pop("_relocate_omitted", False))
         return out
 
     def _reset_private_fit_state(self) -> None:
@@ -438,9 +484,10 @@ class ParamImageMethod(MappingMethod):
         Returns:
 
         """
+        canvas = joined_shape(self._image_dim, self.__dict__.get("_image_shape"))
         for m in range(2,imgs_coord.shape[1]):
             i=m-2
-            img=np.zeros((self._image_dim,self._image_dim))
+            img=np.zeros(canvas)
             img[imgs_coord[0].astype(int),imgs_coord[1].astype(int)]=imgs_coord[m]
             
             # Support unsupervised problems
@@ -476,6 +523,10 @@ class ParamImageMethod(MappingMethod):
     def _get_logical_grid_shape(self) -> Tuple[int, int]:
         from TINTOlib.utils.coordinates import strict_int
 
+        shape = self.__dict__.get("_image_shape")
+        if self._image_dim is None and shape is not None:
+            height = strict_int(shape[0], "_image_shape[0]", minimum=1)
+            return (height, strict_int(shape[1], "_image_shape[1]", minimum=1))
         dim = strict_int(self._image_dim, "_image_dim", minimum=1)
         return (dim, dim)
 

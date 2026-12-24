@@ -51,6 +51,8 @@ from matplotlib.colors import Normalize
 from PIL import Image
 
 import TINTOlib.utils.assigner as assigner_module
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from e2_support import without_size_notices  # noqa: E402
 from TINTOlib.abstractImageMethod import AbstractImageMethod
 from TINTOlib.deepInsight import DeepInsight
 from TINTOlib.fotomics import Fotomics
@@ -1176,7 +1178,7 @@ class TestDiFtRelocateFix01(unittest.TestCase):
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
                     model = build(dim, selector)
-                at_constructor = [w for w in caught if issubclass(w.category, FutureWarning)]
+                at_constructor = [w for w in without_size_notices(caught) if issubclass(w.category, FutureWarning)]
                 self.assertEqual(len(at_constructor), expected_warnings, label)
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")

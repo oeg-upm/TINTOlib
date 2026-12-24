@@ -61,6 +61,7 @@ class AbstractImageMethod(ABC):
         self.verbose = verbose
         self._fitted = False # Tracks if fit has been called
         self._fit_transformer_type = None
+        self._fit_feature_labels = None  # TRAIN feature names, in order
         self.format=format
 
     @staticmethod
@@ -83,6 +84,65 @@ class AbstractImageMethod(ABC):
 
     def _reset_private_fit_state(self) -> None:
         self._fit_transformer_type = None
+        self._fit_feature_labels = None
+
+    def _legacy_fit_feature_labels(self):
+        """Feature names, in fit order, that a state saved before 1.4.3 already holds; or None."""
+        for key in ("_coord_feature_names", "_vf_feature_names"):
+            names = getattr(self, key, None)
+            if isinstance(names, (tuple, list)) and len(names) > 0:
+                return tuple(names)
+        return None
+
+    def _train_feature_labels(self):
+        """Names ``transform`` must receive; None when unknown or checked by the encoder itself."""
+        labels = getattr(self, "_fit_feature_labels", None)
+        return labels if labels is not None else self._legacy_fit_feature_labels()
+
+    def _accepts_feature_order(self, expected, received) -> bool:
+        """Whether columns in another order are still mapped correctly (by name)."""
+        return False
+
+    def _check_transform_features(self, x: pd.DataFrame) -> None:
+        """Reject columns that differ from those of ``fit`` in number, name or order."""
+        expected = self._train_feature_labels()
+        if expected is None:
+            return
+        expected = list(expected)
+        received = list(x.columns)
+        if pd.Index(expected).equals(pd.Index(received)):
+            return
+        if self._accepts_feature_order(expected, received):
+            return
+
+        def listed(names):
+            text = ", ".join(repr(name) for name in names[:10])
+            return text + (f" and {len(names) - 10} more" if len(names) > 10 else "")
+
+        expected_set, received_set = set(expected), set(received)
+        missing = [name for name in expected if name not in received_set]
+        unexpected = [name for name in received if name not in expected_set]
+        differences = []
+        if missing:
+            differences.append(f"missing {listed(missing)}")
+        if unexpected:
+            differences.append(f"unexpected {listed(unexpected)}")
+        if not differences:
+            if len(received) != len(expected):
+                differences.append("columns are repeated a different number of times")
+            else:
+                position = next(
+                    (i for i, (a, b) in enumerate(zip(expected, received)) if a != b), 0
+                )
+                differences.append(
+                    "same names in a different order (first at position "
+                    f"{position}: expected {expected[position]!r}, got {received[position]!r})"
+                )
+        raise ValueError(
+            f"{type(self).__name__} transform: the feature columns differ from those of fit "
+            f"({len(expected)} in fit, {len(received)} now): {'; '.join(differences)}. "
+            "Pass the TRAIN feature columns, with the same names and in the same order."
+        )
 
     def _resolve_post_fit_transformer_type(self, base_transformer_type: Optional[str]) -> Optional[str]:
         return base_transformer_type
@@ -128,6 +188,10 @@ class AbstractImageMethod(ABC):
         else:
             out["_fit_transformer_type"] = None
 
+        # Always set, so a fitted receiver never keeps its own names for a loaded state.
+        labels = raw.get("_fit_feature_labels")
+        out["_fit_feature_labels"] = tuple(labels) if isinstance(labels, (tuple, list)) else None
+
         return out
 
     def _require_public_fitted(self) -> None:
@@ -162,6 +226,13 @@ class AbstractImageMethod(ABC):
 
     def _strict_npy_destination_guard(self) -> bool:
         """Whether standalone ``format='npy'`` enforces ancestor/confinement guards."""
+        return False
+
+    def _npy_legacy_destination_compat(self) -> bool:
+        """Whether guarded ``format='npy'`` keeps ``..`` folders and default file modes.
+
+        True for the encoders that wrote standalone NPY without the guard before.
+        """
         return False
 
     def _validate_format(self, fmt):
@@ -203,6 +274,7 @@ class AbstractImageMethod(ABC):
             self.__dual_created_identities = {}
             self.__dual_created_dirs = []
             self.__dual_created_dir_identities = {}
+            self.__dual_created_parents = []
             self.__dual_root_created_by_op = False
             self.__dual_root_identity = None
             self.__dual_folder_raw = abs_lex
@@ -227,8 +299,14 @@ class AbstractImageMethod(ABC):
             from TINTOlib.utils.image_io import _validate_non_symlink_ancestors
 
             folder = os.fspath(folder)
+            if folder == "" and self._npy_legacy_destination_compat():
+                folder = os.curdir
             if not isinstance(folder, str) or not folder:
                 raise TypeError("folder must be a non-empty text path")
+            if self._npy_legacy_destination_compat():
+                from TINTOlib.utils.image_io import _collapse_parent_references
+
+                folder = _collapse_parent_references(folder)
             abs_lex = _validate_non_symlink_ancestors(
                 Path(folder), target_kind="dir", allow_system_root_links=True
             )
@@ -313,12 +391,7 @@ class AbstractImageMethod(ABC):
                 f"Dual export destination root appeared unexpectedly before creation: {root}"
             )
 
-        parent = root.parent
-        if not os.path.lexists(parent):
-            _validate_non_symlink_ancestors(
-                parent, target_kind="dir", allow_system_root_links=False
-            )
-            os.makedirs(parent, exist_ok=True)
+        self.__create_dual_parents(root.parent)
         try:
             os.mkdir(root)
         except FileExistsError as exc:
@@ -333,6 +406,63 @@ class AbstractImageMethod(ABC):
         self.__dual_root_created_by_op = True
         self.__dual_root_identity = (root_st.st_dev, root_st.st_ino)
         return root
+
+    def __create_dual_parents(self, parent):
+        """Create the missing ancestors of the export root one at a time, recording each one."""
+        from TINTOlib.utils.image_io import (
+            _DestinationSecurityError,
+            _validate_non_symlink_ancestors,
+        )
+
+        if os.path.lexists(parent):
+            return
+        _validate_non_symlink_ancestors(
+            parent, target_kind="dir", allow_system_root_links=False
+        )
+        missing = []
+        current = parent
+        while current != current.parent and not os.path.lexists(current):
+            missing.append(current)
+            current = current.parent
+        for directory in reversed(missing):
+            try:
+                os.mkdir(directory)
+            except FileExistsError as exc:
+                if os.path.islink(directory) or not os.path.isdir(directory):
+                    raise _DestinationSecurityError(
+                        f"Export parent is not a regular directory: {directory}"
+                    ) from exc
+                continue  # made by someone else: not ours to remove
+            st = os.lstat(directory)
+            self.__dual_created_parents.append((str(directory), (st.st_dev, st.st_ino)))
+
+    def __remove_dual_parents(self, rollback_failures):
+        """Remove, deepest first, the parents this export created that are still empty."""
+        from TINTOlib.utils.image_io import (
+            _DestinationSecurityError,
+            _validate_non_symlink_ancestors,
+        )
+
+        created = getattr(self, "_AbstractImageMethod__dual_created_parents", [])
+        for dir_str, identity in reversed(created):
+            try:
+                directory = Path(dir_str)
+                _validate_non_symlink_ancestors(
+                    directory, target_kind="dir", allow_system_root_links=False
+                )
+                if not os.path.lexists(directory):
+                    continue
+                st = os.lstat(directory)
+                if (
+                    stat.S_ISDIR(st.st_mode)
+                    and (st.st_dev, st.st_ino) == identity
+                    and not os.listdir(directory)
+                ):
+                    os.rmdir(directory)
+            except FileNotFoundError:
+                pass
+            except (_DestinationSecurityError, OSError) as exc:
+                rollback_failures.append(f"{dir_str}: {type(exc).__name__}: {exc}")
 
     def _validate_dual_relpath(self, relpath, *, require_regular_file=False):
         from TINTOlib.utils.image_io import _validate_dest_relpath
@@ -686,6 +816,8 @@ class AbstractImageMethod(ABC):
                         f"{dual_root}: {type(exc).__name__}: {exc}"
                     )
 
+        self.__remove_dual_parents(rollback_failures)
+
         if rollback_failures:
             detail = "; ".join(rollback_failures)
             if primary_exc is not None:
@@ -711,6 +843,7 @@ class AbstractImageMethod(ABC):
             "_AbstractImageMethod__dual_created_identities",
             "_AbstractImageMethod__dual_created_dirs",
             "_AbstractImageMethod__dual_created_dir_identities",
+            "_AbstractImageMethod__dual_created_parents",
             "_AbstractImageMethod__dual_folder_existed",
             "_AbstractImageMethod__dual_folder_raw",
             "_AbstractImageMethod__dual_root",
@@ -774,6 +907,7 @@ class AbstractImageMethod(ABC):
             self.__progress=0
             dataset = self._load_data(data)
             x, y = self._split_features_targets(dataset)
+            feature_labels = tuple(x.columns)
             # Transform features if required
             fit_tr_type = None
             if self.transformer!=None:
@@ -784,6 +918,7 @@ class AbstractImageMethod(ABC):
             # Call the training function
             self._fitAlg(x, y)
             self._fit_transformer_type = self._resolve_post_fit_transformer_type(fit_tr_type)
+            self._fit_feature_labels = feature_labels
             self._fitted = True  # Mark as fitted
             self.__update_progress_bar(progress=80, text='Fit process completed')
             if self.verbose:
@@ -795,6 +930,8 @@ class AbstractImageMethod(ABC):
         
         Parameters:
         - data: Path to CSV file or a pandas DataFrame containing data and targets.
+          Its feature columns must be those of ``fit``, with the same names and order;
+          otherwise ``ValueError`` is raised before anything is written.
         - folder: Path to folder where the images will be saved.
         """
         if not self._fitted:
@@ -811,6 +948,7 @@ class AbstractImageMethod(ABC):
 
             dataset = self._load_data(data)
             x, y = self._split_features_targets(dataset)
+            self._check_transform_features(x)  # before the transformer and any output folder
             x_original = x
             self.bar_transform_step = (90 / x.shape[0])
 
@@ -859,6 +997,7 @@ class AbstractImageMethod(ABC):
             dataset = self._load_data(data)
             x, y = self._split_features_targets(dataset)
             x_original = x
+            feature_labels = tuple(x.columns)
             self.bar_transform_step=(70/x.shape[0])
 
             # Transform features if required
@@ -881,6 +1020,7 @@ class AbstractImageMethod(ABC):
                     self.__rollback_dual_export(primary_exc)
                 raise
             self._fit_transformer_type = self._resolve_post_fit_transformer_type(fit_tr_type)
+            self._fit_feature_labels = feature_labels
             self._fitted = True  # Mark as fitted after both operations
             self.__update_progress_bar(progress=(100-self.__progress), text=constants.images_generated_message)
             self._write_message("Fit-Transform process completed.")
@@ -1005,7 +1145,7 @@ class AbstractImageMethod(ABC):
         filepath = os.path.join(self.folder, self.problem + ".csv")
         df = pd.concat([df_routes,X], axis=1)
         if self.format == constants.both_format:
-            from TINTOlib.utils.image_io import _atomic_group
+            from TINTOlib.utils.image_io import _atomic_new_group
 
             if len(df_routes) != len(X) or len(self.__dual_export_routes) != len(X):
                 raise RuntimeError("Dual export route count differs from sample count")
@@ -1038,25 +1178,21 @@ class AbstractImageMethod(ABC):
                 constants.dual_exports_manifest_filename, require_regular_file=True
             )
             self._ensure_dual_dir(os.path.dirname(filepath))
-            _atomic_group(
+            _atomic_new_group(
                 [
                     (filepath, lambda p: df.to_csv(p, index=False)),
                     (manifest_path, lambda p: exports.to_csv(p, index=False)),
-                ],
-                overwrite=False,
+                ]
             )
             self._register_dual_artifacts((filepath, manifest_path))
         elif self.format == constants.npy_format and self._strict_npy_destination_guard():
-            from TINTOlib.utils.image_io import _atomic_group
+            from TINTOlib.utils.image_io import _write_standalone
 
             filepath = self._validate_npy_relpath(
                 self.problem + ".csv", require_regular_file=True
             )
             os.makedirs(os.path.dirname(filepath), exist_ok=True)
-            _atomic_group(
-                [(filepath, lambda p: df.to_csv(p, index=False))],
-                overwrite=True,
-            )
+            _write_standalone(filepath, lambda p: df.to_csv(p, index=False), overwrite=True)
         else:
             df.to_csv(filepath, index=False)
 

@@ -725,7 +725,7 @@ class TestCoordApi01(unittest.TestCase):
         probe_df = _load_fixture_df("synth_mapping_probe_4x6.csv")
 
         # 1. submatrix=True, blur=False, zoom=2, png_clip='auto'
-        m1 = TINTO(problem="classification", pixels=12, blur=False, submatrix=True, zoom=2, format="both", png_clip="auto", random_seed=1)
+        m1 = TINTO(problem="classification", pixels=12, blur=False, submatrix=True, zoom=2, format="both", png_clip="auto", random_seed=1, relocate=None)
         m1.fit(train_df)
         coords = m1.coordinates_
         meta = m1.spatial_metadata_
@@ -749,7 +749,7 @@ class TestCoordApi01(unittest.TestCase):
                 np.testing.assert_allclose(block, scaled_probe[0, rec["feature_index"]], atol=1e-12)
 
         # 2. Forced collisions (pixels=2 on 6 features): last-write-wins oracle
-        m2 = TINTO(problem="unsupervised", pixels=2, blur=False, submatrix=True, zoom=1, format="npy", random_seed=1)
+        m2 = TINTO(problem="unsupervised", pixels=2, blur=False, submatrix=True, zoom=1, format="npy", random_seed=1, relocate=None)
         m2.fit(train_df.drop(columns=["target"]))
         c2 = m2.coordinates_
         meta2 = m2.spatial_metadata_
@@ -767,7 +767,7 @@ class TestCoordApi01(unittest.TestCase):
 
         # 3. submatrix=True, blur=True (mean & maximum)
         for opt, expected_rule in (("mean", "blur_mean"), ("maximum", "blur_maximum")):
-            mb = TINTO(problem="classification", pixels=12, blur=True, submatrix=True, distance=1, steps=2, option=opt, zoom=1, format="npy", random_seed=1)
+            mb = TINTO(problem="classification", pixels=12, blur=True, submatrix=True, distance=1, steps=2, option=opt, zoom=1, format="npy", random_seed=1, relocate=None)
             mb.fit(train_df)
             cb = mb.coordinates_
             metab = mb.spatial_metadata_
@@ -784,7 +784,7 @@ class TestCoordApi01(unittest.TestCase):
             self.assertGreater(int(np.count_nonzero(arrb)), metab["n_anchor_pixels"])
 
         # 4. submatrix=False, blur=False, train_m=True (transposed orientation oracle)
-        m4 = TINTO(problem="classification", pixels=12, blur=False, submatrix=False, train_m=True, zoom=1, format="npy", random_seed=1)
+        m4 = TINTO(problem="classification", pixels=12, blur=False, submatrix=False, train_m=True, zoom=1, format="npy", random_seed=1, relocate=None)
         m4.fit(train_df)
         c4 = m4.coordinates_
         out4 = self.root / "t01_nosubm"
@@ -1576,7 +1576,7 @@ class TestCoordApi01(unittest.TestCase):
                 fn()
 
         # 2. Failed refit invalidates prior fitted state; failed transform preserves prior fit
-        m = TINTO(problem="classification", pixels=10, blur=False, random_seed=1)
+        m = TINTO(problem="classification", pixels=10, blur=False, random_seed=1, relocate=None)
         m.fit(df)
         c_before = m.coordinates_.copy()
         # Failed transform (NaN input) preserves _fitted=True and coordinates_
@@ -1637,14 +1637,14 @@ class TestCoordApi01(unittest.TestCase):
         # 6. Non-string (int, tuple) & duplicate column labels preserved verbatim without coercion
         df_int = df.drop(columns=["target"]).copy()
         df_int.columns = [10, 20, 30, 40, 50, 60]
-        m_int = TINTO(problem="unsupervised", pixels=10, blur=False, random_seed=1)
+        m_int = TINTO(problem="unsupervised", pixels=10, blur=False, random_seed=1, relocate=None)
         m_int.fit(df_int)
         self.assertEqual(m_int.coordinates_["feature"].tolist(), [10, 20, 30, 40, 50, 60])
         self.assertEqual(m_int.coordinates_["feature_index"].tolist(), [0, 1, 2, 3, 4, 5])
 
         df_dup = df.drop(columns=["target"]).copy()
         df_dup.columns = [("g", 0), ("g", 0), "z", "z", 7, 8]
-        m_dup = DeepInsight(image_dim=4, problem="unsupervised", transformer=None, random_seed=1)
+        m_dup = DeepInsight(image_dim=4, problem="unsupervised", transformer=None, random_seed=1, relocate=None)
         m_dup.fit(df_dup)
         self.assertEqual(m_dup.coordinates_["feature"].tolist(), [("g", 0), ("g", 0), "z", "z", 7, 8])
         self.assertEqual(m_dup.coordinates_["feature_index"].tolist(), [0, 1, 2, 3, 4, 5])
@@ -1679,11 +1679,11 @@ class TestCoordApi01(unittest.TestCase):
             self.assertEqual(calls["n"], 1, "loadHyperparameters must deserialize pickle exactly once")
 
         # 1. A1 roundtrip + incomplete pickle overlay on ALREADY-FITTED receiver
-        m1 = TINTO(problem="classification", pixels=10, blur=False, random_seed=1)
+        m1 = TINTO(problem="classification", pixels=10, blur=False, random_seed=1, relocate=None)
         m1.fit(df)
         p1 = self.root / "t11_tinto.pkl"
         m1.saveHyperparameters(str(p1))
-        m1_re = TINTO(problem="classification", pixels=10)
+        m1_re = TINTO(problem="classification", pixels=10, relocate=None)
         _count_single_load(lambda: m1_re.loadHyperparameters(str(p1)))
         pd.testing.assert_frame_equal(m1.coordinates_, m1_re.coordinates_)
 
@@ -1692,7 +1692,7 @@ class TestCoordApi01(unittest.TestCase):
         raw1.pop("_coord_layout_available", None)
         p1_leg = self.root / "t11_tinto_legacy_complete.pkl"
         p1_leg.write_bytes(pickle.dumps(raw1))
-        m1_leg = TINTO(problem="classification", pixels=10)
+        m1_leg = TINTO(problem="classification", pixels=10, relocate=None)
         _count_single_load(lambda: m1_leg.loadHyperparameters(str(p1_leg)))
         pd.testing.assert_frame_equal(m1.coordinates_, m1_leg.coordinates_)
 
@@ -1708,7 +1708,7 @@ class TestCoordApi01(unittest.TestCase):
         # R1-F01 persistent veto chain (A1): save overlay with _coord_layout_available=False -> reload -> STILL blocked!
         p1_veto = self.root / "t11_tinto_veto_saved.pkl"
         m1_re.saveHyperparameters(str(p1_veto))
-        m1_veto_re = TINTO(problem="classification", pixels=10)
+        m1_veto_re = TINTO(problem="classification", pixels=10, relocate=None)
         _count_single_load(lambda: m1_veto_re.loadHyperparameters(str(p1_veto)))
         with self.assertRaises(RuntimeError):
             _ = m1_veto_re.coordinates_
@@ -1735,7 +1735,7 @@ class TestCoordApi01(unittest.TestCase):
             _ = m1_veto_re.coordinates_
 
         # R1-F01 distinct-state previously fitted receiver (pixels=8, 4 features) overlaid with incomplete pixels=10 pickle
-        m1_distinct = TINTO(problem="classification", pixels=8, blur=False, random_seed=7)
+        m1_distinct = TINTO(problem="classification", pixels=8, blur=False, random_seed=7, relocate=None)
         m1_distinct.fit(df[["f0", "f1", "f2", "f3", "target"]])
         self.assertEqual(len(m1_distinct.coordinates_), 4)
         _count_single_load(lambda: m1_distinct.loadHyperparameters(str(p1_inc)))
@@ -1743,7 +1743,7 @@ class TestCoordApi01(unittest.TestCase):
             _ = m1_distinct.coordinates_
         p1_dist_veto = self.root / "t11_tinto_distinct_veto.pkl"
         m1_distinct.saveHyperparameters(str(p1_dist_veto))
-        m1_dist_re = TINTO(problem="classification", pixels=10)
+        m1_dist_re = TINTO(problem="classification", pixels=10, relocate=None)
         _count_single_load(lambda: m1_dist_re.loadHyperparameters(str(p1_dist_veto)))
         with self.assertRaises(RuntimeError):
             _ = m1_dist_re.coordinates_
