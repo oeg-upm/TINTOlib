@@ -1,23 +1,21 @@
-# Review notebooks for TINTOlib 1.5.0
+# Try TINTOlib 1.5.0
 
-These six notebooks explain what is new in TINTOlib 1.5.0 and check it on your computer. They are written for developers who review the release candidate `1.5.0rc3`, which is not on PyPI: it is in the branch `release/v1.5.0`.
+Four short notebooks to try the new version on your computer, before it is published. It is the release candidate `1.5.0rc3`, in the branch `release/v1.5.0`. It is not on PyPI yet.
 
-| Notebook | What it explains |
+| Notebook | What you will do |
 |---|---|
-| [1. Target column and gray PNG](01_target_and_gray_png.ipynb) | `target`, PNG files with one channel, a new warning and the comparison with 1.4.3 |
-| [2. Synthetic images in memory](02_synthetic_images_in_memory.ipynb) | `transform_to_arrays()`: the synthetic images as an array, without files |
-| [3. Your first morphology report](03_first_morphology_report.ipynb) | `analyze_morphology()`: the report, its figures and its formats |
-| [4. Reading the measures](04_reading_the_measures.ipynb) | what each measure means, computed again by hand |
-| [5. From a note to a change](05_from_notes_to_fixes.ipynb) | the advice of the report, run and checked, and the audits of order and seed |
-| [6. The twelve methods and your own](06_twelve_methods_and_your_own.ipynb) | every method side by side, a custom encoder and the known limits |
+| [1. Your first report](01_your_first_report.ipynb) | generate the complete report of your synthetic images, in HTML and PDF |
+| [2. Understand the report](02_understand_the_report.ipynb) | see what each part means, with simple examples |
+| [3. Fix a problem and compare methods](03_fix_and_compare.ipynb) | follow the advice of the report and generate the report of ten methods |
+| [4. New options of the encoders](04_new_options_of_the_encoders.ipynb) | choose the column to predict, get synthetic images in memory and save lighter PNG files |
 
-If you have little time, read notebook 3 and the last two sections of notebook 6.
+Start with the first one. If you only have ten minutes, it is enough.
 
-The notebooks include their output and a comment on it, so you can read them on GitHub without running anything.
+## 1. Install
 
-## 1. Install the release candidate
+You need Python 3.9 or later and Git. Copy these lines in a terminal.
 
-Use Python 3.9 or later. On macOS or Linux:
+**macOS or Linux**
 
 ```bash
 git clone --depth 1 --branch release/v1.5.0 https://github.com/oeg-upm/TINTOlib.git TINTOlib-1.5.0
@@ -27,18 +25,15 @@ source .venv/bin/activate
 python -m pip install . jupyterlab
 ```
 
-On Windows, with PowerShell, the third and fourth lines are `py -m venv .venv` and `.venv\Scripts\Activate.ps1`.
+**Windows (PowerShell)**
 
-To use the release candidate in a project of yours, without the notebooks:
-
-```bash
-python -m pip install "TINTOlib @ git+https://github.com/oeg-upm/TINTOlib.git@release/v1.5.0"
+```powershell
+git clone --depth 1 --branch release/v1.5.0 https://github.com/oeg-upm/TINTOlib.git TINTOlib-1.5.0
+cd TINTOlib-1.5.0
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install . jupyterlab
 ```
-
-Two methods need something else, only in notebook 6, which leaves them out if it is missing:
-
-- `REFINED` needs MPI. Install it first (on macOS, `brew install open-mpi`) and then run `python -m pip install ".[refined]"`.
-- `SuperTML` needs the Arial font.
 
 ## 2. Run the notebooks
 
@@ -46,37 +41,27 @@ Two methods need something else, only in notebook 6, which leaves them out if it
 jupyter lab examples/v1.5.0
 ```
 
-Open one and choose *Run > Run All Cells*. The first cell stops if the installed version is not the release candidate. The notebooks are independent, and each one takes seconds or a few minutes. Everything that they write goes to `runs/`, which Git ignores.
+Open a notebook and choose *Run > Run All Cells*. The reports are saved in the folder `examples/v1.5.0/reports`: open them with your browser or your PDF reader.
 
-## 3. Compare with 1.4.3 (optional)
+You can also use Visual Studio Code. Open the folder `TINTOlib-1.5.0` and choose the Python of `.venv` as the kernel.
 
-Notebook 1 compares the output of the two versions if you run this script first. The second environment uses the same versions of the other packages. From the root of the repository, with the environment of the release candidate active:
+## 3. Tell us what you think
 
-```bash
-cd examples/v1.5.0
-python fingerprints.py runs/fingerprints_1.5.0.json
-python -m pip freeze --exclude TINTOlib > runs/packages.txt
+Each notebook ends with two or three questions. Write your answers in the [pull request](https://github.com/oeg-upm/TINTOlib/pull/42), and tell us:
 
-python -m venv runs/env_143
-runs/env_143/bin/python -m pip install TINTOlib==1.4.3 -c runs/packages.txt
-runs/env_143/bin/python fingerprints.py runs/fingerprints_1.4.3.json
-```
+- your operating system and your version of Python;
+- any error, complete;
+- anything that is wrong or hard to understand.
 
-## 4. What to send back
+We have tested it only on macOS, so it is especially useful if you use Linux or Windows.
 
-Comment on the pull request with:
+## Optional
 
-1. your operating system and your Python version, which the second cell of every notebook prints;
-2. the notebooks that you ran and any error, complete;
-3. your answers to the questions at the end of each notebook, above all what is wrong or hard to understand.
+- To include `REFINED` in notebook 3, install MPI (on macOS, `brew install open-mpi`) and then run `python -m pip install ".[refined]"`.
+- To use this version in a project of yours: `python -m pip install "TINTOlib @ git+https://github.com/oeg-upm/TINTOlib.git@release/v1.5.0"`
 
-The release candidate has been tested only on macOS, so a run on Linux or Windows is especially useful.
+---
 
-## Reference
+[Examples and tutorials](https://www.manuelcastillo.eu/blog/) · [Documentation](https://tintolib.readthedocs.io/en/latest/) · [Source code](https://github.com/oeg-upm/TINTOlib) · [Python package](https://pypi.org/project/TINTOlib/)
 
-Liu, Gonzalez-Fernandez, Castillo-Cara and Garcia-Castro (2025). TINTOlib: A Python library for transforming tabular data into synthetic images for deep neural networks. *SoftwareX* 32, 102444. <https://doi.org/10.1016/j.softx.2025.102444>
-
-- Examples and tutorials: <https://www.manuelcastillo.eu/blog/>
-- Documentation: <https://tintolib.readthedocs.io/en/latest/>
-- Source code: <https://github.com/oeg-upm/TINTOlib>
-- Python package: <https://pypi.org/project/TINTOlib/>
+Reference: Liu, Gonzalez-Fernandez, Castillo-Cara and Garcia-Castro (2025). TINTOlib: A Python library for transforming tabular data into synthetic images for deep neural networks. *SoftwareX* 32, 102444. <https://doi.org/10.1016/j.softx.2025.102444>
