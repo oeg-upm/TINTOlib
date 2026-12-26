@@ -89,6 +89,13 @@ class SuperTML(AbstractImageMethod):
         Image size in pixels (rows, columns). ``'default'`` means ``(224, 224)``.
         SuperTML-EF splits the width in columns and the height in rows; SuperTML-VF
         places text within both sides. Font and font size do not change with it.
+    target : int or str, keyword-only, optional
+        Column to predict: its position (Python indexing, so ``0`` is the first
+        column and ``-1`` the last) or its exact name. Default is ``-1``, the last
+        column. An integer is always a position, also when the column names are
+        integers. The column is removed from the features before preprocessing.
+        Not used with ``problem='unsupervised'``, where every column is a feature.
+        Changing it after ``fit`` requires fitting again.
     """
     ###### default values ###############
     default_pixels = DEFAULT_IMAGE_SIZE["SuperTML"][0]  # Default image size (width and height in pixels)
@@ -111,6 +118,7 @@ class SuperTML(AbstractImageMethod):
         *,
         format=default_format,
         image_size: Union[Tuple[int, int], Literal["default"]] = "default",
+        target: Union[int, str] = -1,
     ):
         from TINTOlib.utils.image_io import _int
 
@@ -122,7 +130,9 @@ class SuperTML(AbstractImageMethod):
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer, format=format)
+        super().__init__(
+            problem=problem, verbose=verbose, transformer=transformer, format=format, target=target
+        )
 
         # ``image_pixels`` is the side of a square image; ``_image_shape`` the
         # (height, width) of a non-square one.

@@ -51,6 +51,13 @@ class DistanceMatrix(AbstractImageMethod):
         and float64 NPY in ``npy/`` from a single rasterization, with ``image_exports.csv``).
         Non-finite rasters (e.g., constant zero-range observations) raise ``ValueError``
         in ``'npy'`` and ``'both'`` modes without imputing values.
+    target : int or str, keyword-only, optional
+        Column to predict: its position (Python indexing, so ``0`` is the first
+        column and ``-1`` the last) or its exact name. Default is ``-1``, the last
+        column. An integer is always a position, also when the column names are
+        integers. The column is removed from the features before preprocessing.
+        Not used with ``problem='unsupervised'``, where every column is a feature.
+        Changing it after ``fit`` requires fitting again.
     """
     default_zoom = 1  # Rescale factor for saving the image              
     default_format = constants.png_format  # Output format ('png', 'npy', 'both')
@@ -63,13 +70,16 @@ class DistanceMatrix(AbstractImageMethod):
         zoom: int = default_zoom,
         *,
         format: str = default_format,
+        target: Union[int, str] = -1,
     ):
         from TINTOlib.utils.image_io import _int
 
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer, format=format)
+        super().__init__(
+            problem=problem, verbose=verbose, transformer=transformer, format=format, target=target
+        )
 
         self.zoom = _int(zoom, "zoom", 1)
         self._coord_feature_names = None

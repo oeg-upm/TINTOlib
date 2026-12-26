@@ -93,6 +93,21 @@ class REFINED(MappingMethod):
         ``height <= width <= 2 * height`` that holds F, ties to the smallest
         ``width / height``. The shape is decided in ``fit`` on the training data and
         does not change in ``transform``. It is geometry only; no metric is optimised.
+    png_channels : None or 1, keyword-only, optional
+        Channels of the PNG files. ``None`` (default) writes the usual RGBA PNG. ``1``
+        writes an 8-bit single-channel PNG (mode ``L``) whose pixels are the R channel
+        of the usual one with the same settings. It needs a gray ``cmap`` such as
+        ``'gray'``; other colormaps, including the default ``'viridis'``, and
+        ``cmap=None`` raise ``ValueError``. It also applies to the PNG of
+        ``format='both'``; the NPY does not change. With ``format='npy'`` it raises
+        ``ValueError``.
+    target : int or str, keyword-only, optional
+        Column to predict: its position (Python indexing, so ``0`` is the first
+        column and ``-1`` the last) or its exact name. Default is ``-1``, the last
+        column. An integer is always a position, also when the column names are
+        integers. The column is removed from the features before preprocessing.
+        Not used with ``problem='unsupervised'``, where every column is a feature.
+        Changing it after ``fit`` requires fitting again.
     """
     ###### default values ###############
     default_hc_iterations = 5  # Number of iterations for the hill climbing algorithm
@@ -117,6 +132,8 @@ class REFINED(MappingMethod):
         *,
         png_clip: Optional[Union[Literal["auto"], Tuple[float, float]]] = None,
         image_size: Union[Tuple[int, int], Literal["default", "auto", "squared"]] = "default",
+        png_channels: Optional[int] = None,
+        target: Union[int, str] = -1,
     ):   
         checked_size = check_image_size(image_size, "REFINED")
 
@@ -131,6 +148,8 @@ class REFINED(MappingMethod):
             format=format,
             cmap=cmap,
             png_clip=png_clip,
+            png_channels=png_channels,
+            target=target,
         )
         if n_processors < 2:
             raise ValueError(f"n_processors must be greater than 1 (got {n_processors})")

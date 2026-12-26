@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.5.0rc3 - Unreleased
+
+With the same arguments, the files on disk are identical to those of 1.4.3. No default changes.
+
+### Added
+
+- **`target`**, keyword-only, in the twelve encoders and in `AbstractImageMethod`, `MappingMethod` and `ParamImageMethod`: the column to predict, as a position (Python indexing) or as its exact name. The default, `-1`, is the last column, as before. An integer is always a position, also when the column names are integers. It is not used with `problem="unsupervised"`. New data may have the target column under another name or position if `target` still selects it; changing `target` after `fit` requires fitting again (`transform` raises `RuntimeError`). It is saved with the model; models saved by earlier versions load with `-1`.
+- **`png_channels`**, keyword-only, in `TINTO`, `IGTD`, `REFINED`, `DeepInsight`, `Fotomics`, `BIE` and `FeatureWrap`: `None` (default) writes the usual RGBA PNG and `1` an 8-bit single-channel PNG (mode `L`) with the same pixels as its R channel. It needs a gray colormap (`REFINED` uses `viridis` by default, so pass `cmap="gray"`) and also applies to the PNG of `format="both"`; the NPY does not change. With `format="npy"` it raises `ValueError`. Models saved by earlier versions load with `None`.
+- **`gray_from_rgba`** (keyword-only, default `False`) in `load_image` and `load_images`: reduces an opaque gray RGBA image to its single channel, as if the mode `L` PNG had been loaded. Single-channel images do not change, so folders with both kinds can be read together.
+- **`transform_to_arrays(X, *, representation="native", max_batch_bytes=2 * 1024 ** 3)`** in the twelve encoders: returns the synthetic images of a DataFrame in one NumPy array, in row order, without writing files or changing the encoder, apart from a transformer that changes itself when it transforms. `"native"` gives the values, dtype and shape of the NPY files and `"exported"` those read by `load_image` from the PNG files. `X` holds only the features of `fit`, without the target; infinite values and images with NaN raise `ValueError`. Custom encoders need `format="both"` support.
+- **`TINTOlib.morphology`**: `analyze_morphology(encoder, X_train)` describes what a fitted encoder does with each feature of your tabular data and each pixel of its synthetic images. It draws through `transform_to_arrays`, writes nothing and does not change the encoder, apart from a transformer that changes itself. It is a diagnostic tool: it does not score or rank methods and does not predict the performance of a model.
+  - **What it describes:** the state of every feature, shared pixels, what each pixel holds, the structural, variable and background supports (each with its quality), Moran's I and Geary's C on G, J and S, the average synthetic image and its deviation, whether similar features sit together, a semivariogram, the samples of each cluster of `CLUSTERS`, canvas sizes to compare, what the PNG does with the values and whether a synthetic image depends on the rows drawn with it. That last check, `order_audit()` and `seed_audit()` compare pixel by pixel: a difference counts as rounding only if no pixel changes by more than about a millionth of its value. A step that would need too much memory is skipped and listed by `not_checked()`.
+  - **The report:** `save("report.html")`, `.md` or `.pdf` writes it with its figures; `to_text()`, `to_dict()`, `pixel_map()`, `plot()`, `plot_pixels()`, `plot_average()`, `plot_similarity()`, `plot_semivariogram()`, `plot_clusters()` and `canvas_sizes()` give its parts. `detail="basic"`, in `save()` and `to_text()`, keeps only the essentials, in two or three pages; `"full"`, the default, is the whole report.
+  - **Notes:** `good_practices()` says what to look at, how it happens, why it matters, the code to change it and what has been published about it; `not_checked()` lists what was left out.
+  - `order_audit()` and `seed_audit()` fit new encoders to see how much the synthetic images change with the order of the columns or with the random seed, and `semivariogram()` describes synthetic images on a domain by distance; it raises `ValueError` for NaN or infinite values inside the domain.
+
+### Changed
+
+- **Warning when relocation is not applied for lack of pixels.** `TINTO`, `DeepInsight` and `Fotomics` now emit one `UserWarning` per `fit` or `fit_transform` when `relocate` is omitted and having more features than pixels is the only reason why features are not relocated. The images do not change. Use a larger `image_size`, or `relocate=None` to keep the layout without the warning.
+- **The target column needs a unique name.** If another column has the same name, `fit`, `transform` and `fit_transform` raise `ValueError`. Until 1.4.3, when the name of the last column was repeated, the feature with that name was also removed, and with regression this could finish without an error. TINTOlib still accepts repeated names among features, but the transformer may reject them, as scikit-learn 1.9.1 does.
+- **Data with only the target column** raise `ValueError` ("at least one feature column") before the transformer runs.
+
+### Fixed
+
+- Documentation of `cmap` in `TINTO`: `cmap=None` uses Matplotlib's default colormap, which is in color, and does not write single-channel images; use `png_channels=1`.
+- Documentation of `relocate` in `TINTO`, `DeepInsight` and `Fotomics`: PCA was used in the comparisons of TINTO and DeepInsight, not in those of Fotomics.
+
 ## 1.4.3 - 2026-12-24
 
 See the [migration guide](docs/MIGRATION_1.4.3.md) for how to reproduce 1.4.2.

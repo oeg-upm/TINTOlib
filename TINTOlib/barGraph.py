@@ -62,6 +62,13 @@ class BarGraph(AbstractImageMethod):
         clip a non-mutating copy to ``[0, 1]`` (preserving input numeric dtype)
         before computing ``floor(s * max_bar_height)``; no bars are lit when
         ``max_bar_height <= 0``. Default is False (exact legacy behavior).
+    target : int or str, keyword-only, optional
+        Column to predict: its position (Python indexing, so ``0`` is the first
+        column and ``-1`` the last) or its exact name. Default is ``-1``, the last
+        column. An integer is always a position, also when the column names are
+        integers. The column is removed from the features before preprocessing.
+        Not used with ``problem='unsupervised'``, where every column is a feature.
+        Changing it after ``fit`` requires fitting again.
     """
     ###### Default values ###############
     default_pixel_width = 1  # Width of the bars in pixels
@@ -81,13 +88,16 @@ class BarGraph(AbstractImageMethod):
         *,
         format: str = default_format,
         clip_bars: bool = False,
+        target: Union[int, str] = -1,
     ):
         from TINTOlib.utils.image_io import _int, _strict_bool
 
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer, format=format)
+        super().__init__(
+            problem=problem, verbose=verbose, transformer=transformer, format=format, target=target
+        )
         _strict_bool(clip_bars, "clip_bars")
 
         self.pixel_width = _int(pixel_width, "pixel_width", 1)

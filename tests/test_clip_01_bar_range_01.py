@@ -924,7 +924,7 @@ class TestClip01BarRange01(unittest.TestCase):
                 else ["png_clip", "relocate_metric", "image_size"]
                 if cls in (DeepInsight, Fotomics)
                 else ["png_clip", "image_size"]
-            )
+            ) + ["png_channels", "target"]
             self.assertEqual(kw, expected_kw, f"Keyword-only drift in {cls.__name__}")
             if cls is IGTD:
                 # Phase I: IGTD uses a private non-persisted sentinel default for png_clip
@@ -1641,7 +1641,7 @@ class TestClip01BarRange01(unittest.TestCase):
         )
         self.assertEqual(
             [p.name for p in sig_bg.parameters.values() if p.kind == inspect.Parameter.KEYWORD_ONLY],
-            ["format", "clip_bars"],
+            ["format", "clip_bars", "target"],
         )
         self.assertIs(sig_bg.parameters["clip_bars"].default, False)
 
@@ -1652,7 +1652,7 @@ class TestClip01BarRange01(unittest.TestCase):
         )
         self.assertEqual(
             [p.name for p in sig_cb.parameters.values() if p.kind == inspect.Parameter.KEYWORD_ONLY],
-            ["format", "clip_bars"],
+            ["format", "clip_bars", "target"],
         )
         self.assertIs(sig_cb.parameters["clip_bars"].default, False)
 

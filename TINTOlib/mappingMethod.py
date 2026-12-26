@@ -47,6 +47,20 @@ class MappingMethod(AbstractImageMethod):
            ``(0.0, 1.0)``, and ``(0.0, 255.0)`` for ``IGTD``.
            A ``(lo, hi)`` tuple sets the bounds explicitly. The NPY raster is never
            clipped; active clipping is rejected with ``format='npy'``.
+       png_channels : None or 1, keyword-only, optional
+           Channels of the PNG files. ``None`` (default) writes the usual RGBA PNG. ``1``
+           writes an 8-bit single-channel PNG (mode ``L``) whose pixels are the R channel
+           of the usual one with the same settings. It needs a gray ``cmap`` such as
+           ``'gray'``; other colormaps and ``cmap=None`` raise ``ValueError``. It also
+           applies to the PNG of ``format='both'``; the NPY does not change. With
+           ``format='npy'`` it raises ``ValueError``.
+       target : int or str, keyword-only, optional
+           Column to predict: its position (Python indexing, so ``0`` is the first
+           column and ``-1`` the last) or its exact name. Default is ``-1``, the last
+           column. An integer is always a position, also when the column names are
+           integers. The column is removed from the features before preprocessing.
+           Not used with ``problem='unsupervised'``, where every column is a feature.
+           Changing it after ``fit`` requires fitting again.
 
        Attributes:
        ----------
@@ -63,8 +77,12 @@ class MappingMethod(AbstractImageMethod):
         cmap=None,
         *,
         png_clip: Optional[Union[Literal["auto"], Tuple[float, float]]] = None,
+        png_channels: Optional[int] = None,
+        target: Union[int, str] = -1,
     ):
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer,format=format)
+        super().__init__(
+            problem=problem, verbose=verbose, transformer=transformer, format=format, target=target
+        )
         self._features_mapping = None
         self._coord_layout_available = False
         self.cmap=cmap
@@ -76,6 +94,17 @@ class MappingMethod(AbstractImageMethod):
             png_clip=png_clip,
             transformer=self.transformer,
         )
+        self.png_channels = self._validate_png_channels_config(self.format, png_channels, self.cmap)
+
+    @staticmethod
+    def _validate_png_channels_config(format_val, png_channels, cmap):
+        """Canonical ``png_channels`` (``None`` or ``1``); ``1`` needs a gray ``cmap``."""
+        from TINTOlib.utils.image_io import _check_png_channels, _require_gray_cmap
+
+        channels = _check_png_channels(png_channels, format_val)
+        if channels is not None:
+            _require_gray_cmap(cmap)
+        return channels
 
     def _resolve_default_png_nominal_bounds(self, transformer):
         from sklearn.preprocessing import MinMaxScaler
@@ -186,6 +215,9 @@ class MappingMethod(AbstractImageMethod):
             png_clip=self.png_clip,
             transformer=self.transformer,
         )
+        self._validate_png_channels_config(
+            self.format, getattr(self, "png_channels", None), self.cmap
+        )
         return super()._prepare_export_destination(folder)
 
     def _reset_private_fit_state(self) -> None:
@@ -230,6 +262,12 @@ class MappingMethod(AbstractImageMethod):
             png_clip=self._png_clip_from_state(raw_variables),
             transformer=loaded_transformer,
         )
+        # A state without the field gets None, never the receiver's value.
+        loaded_png_channels = self._validate_png_channels_config(
+            loaded_format,
+            raw_variables.get("png_channels"),
+            raw_variables["cmap"] if "cmap" in raw_variables else self.cmap,
+        )
 
         variables = dict(self._normalize_loaded_hyperparameters(raw_variables))
         variables = self._normalize_loaded_s_metadata(
@@ -237,6 +275,7 @@ class MappingMethod(AbstractImageMethod):
         )
         variables.pop("png_range", None)
         variables["png_clip"] = loaded_png_clip
+        variables["png_channels"] = loaded_png_channels
 
         # Everything above only reads the receiver. From here on it is being overwritten.
         try:
@@ -522,6 +561,8 @@ class MappingMethod(AbstractImageMethod):
         Returns:
 
         """
+        if self._active_capture() is not None:
+            return  # transform_to_arrays() writes nothing
         if self.format == constants.both_format:
             from TINTOlib.utils.image_io import _atomic_new_group
 
@@ -576,7 +617,8 @@ class MappingMethod(AbstractImageMethod):
                 np.repeat(image_matrix, self.zoom, axis=0), self.zoom, axis=1
             )
         _write_native_pair(
-            image_matrix, png_file, npy_file, cmap=self.cmap, png_bounds=bounds
+            image_matrix, png_file, npy_file, cmap=self.cmap, png_bounds=bounds,
+            png_channels=getattr(self, "png_channels", None),
         )
 
     def _img_to_file(self,image_matrix,file):
@@ -593,10 +635,13 @@ class MappingMethod(AbstractImageMethod):
             from TINTOlib.utils.image_io import _write_mapping_npy
 
             _write_mapping_npy(image_matrix.astype(np.float64), file)
-        elif self.png_clip is not None:
+        elif self.png_clip is not None or getattr(self, "png_channels", None) is not None:
             from TINTOlib.utils.image_io import _write_native_png
 
             bounds = self._resolve_png_bounds()
-            _write_native_png(image_matrix, file, cmap=self.cmap, png_bounds=bounds)
+            _write_native_png(
+                image_matrix, file, cmap=self.cmap, png_bounds=bounds,
+                png_channels=getattr(self, "png_channels", None),
+            )
         else:
             plt.imsave(file, image_matrix, cmap=self.cmap, format=self.format)

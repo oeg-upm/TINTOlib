@@ -150,7 +150,10 @@ class ResolutionTests(Base):
             parameter = inspect.signature(cls.__init__).parameters["image_size"]
             self.assertEqual(parameter.default, "default", cls.__name__)
             self.assertEqual(parameter.kind, inspect.Parameter.KEYWORD_ONLY, cls.__name__)
-            self.assertEqual(list(inspect.signature(cls.__init__).parameters)[-1], "image_size")
+            # 1.5.0 adds png_channels (encoders with a colormapped or bit PNG) and target after it.
+            added = ["target"] if cls in (Clusters, SuperTML) else ["png_channels", "target"]
+            self.assertEqual(list(inspect.signature(cls.__init__).parameters)[-len(added) - 1:],
+                             ["image_size"] + added, cls.__name__)
 
     def test_fitted_shape_follows_the_number_of_features(self):
         for cls in (IGTD, REFINED):

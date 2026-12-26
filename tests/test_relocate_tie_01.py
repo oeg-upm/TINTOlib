@@ -1111,12 +1111,13 @@ class TestR4EncoderIntegration(unittest.TestCase):
         # Public API signatures unchanged (no new public parameters).
         self.assertEqual(
             [p.name for p in inspect.signature(TINTO.__init__).parameters.values() if p.kind == p.KEYWORD_ONLY],
-            ["png_clip", "relocate", "relocate_metric", "image_size"],
+            ["png_clip", "relocate", "relocate_metric", "image_size", "png_channels", "target"],
         )
         for cls in (ParamImageMethod, DeepInsight, Fotomics):
             self.assertEqual(
                 [p.name for p in inspect.signature(cls.__init__).parameters.values() if p.kind == p.KEYWORD_ONLY],
-                ["png_clip", "relocate_metric"] + ([] if cls is ParamImageMethod else ["image_size"]),
+                ["png_clip", "relocate_metric"] + ([] if cls is ParamImageMethod else ["image_size"])
+                + ["png_channels", "target"],
             )
         self.assertEqual(
             list(inspect.signature(AssignerFactory.get_assigner).parameters),
