@@ -1,4 +1,5 @@
 # Standard library imports
+import contextvars
 import copy
 import os
 from pathlib import Path
@@ -6,7 +7,7 @@ import pickle
 import stat
 from abc import ABC, abstractmethod
 import warnings
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 
 # Third-party library imports
 import numpy as np
@@ -27,6 +28,22 @@ default_verbose = False         # Verbose: if True, shows the compilation text
 default_hyperparameters_filename = 'objs.pkl'
 default_format=constants.png_format
 default_target = -1  # Column to predict: the last one
+
+# Whether the fits being made must not print their summary (see _silent_fits).
+_SUMMARY_SILENCED = contextvars.ContextVar("tintolib_summary_silenced", default=False)
+
+
+@contextmanager
+def _silent_fits():
+    """Fits made inside print no summary: for the encoders that TINTOlib fits on its own.
+
+    A context and not ``report=False``: an encoder can override ``fit(self, data)``.
+    """
+    token = _SUMMARY_SILENCED.set(True)
+    try:
+        yield
+    finally:
+        _SUMMARY_SILENCED.reset(token)
 
 
 def _listed(names) -> str:
@@ -1004,13 +1021,49 @@ class AbstractImageMethod(ABC):
         if self.verbose:
             print(f"Hyperparameters successfully loaded from {filename}.")
         
-    def fit(self, data):
+    @staticmethod
+    def _check_report(report):
+        if not isinstance(report, bool):
+            raise TypeError(f"report must be True or False (got {type(report).__name__})")
+
+    def _summary_rows(self, report, x):
+        """What the summary of this fit needs of ``x``, or None when none is printed."""
+        if (not report or os.environ.get("TINTOLIB_REPORT") == "0" or _SUMMARY_SILENCED.get()
+                or not self._supports_dual_export()):
+            return None
+        try:
+            from TINTOlib.morphology._summary import TrainingRows
+
+            # With a transformer the copy is made now; without one, when it is read.
+            return TrainingRows(x, copy_now=self.transformer is not None)
+        except Exception:  # a summary never interrupts a fit
+            return None
+
+    def _print_summary(self, rows):
+        """Print the summary of the fit that has just ended. ``rows``: of ``_summary_rows``."""
+        if rows is None:
+            return
+        try:
+            from TINTOlib.morphology._summary import print_summary
+
+            print_summary(self, rows)
+        except Exception:
+            pass
+
+    def fit(self, data, *, report=True):
         """
         Fits the model to the tabular data.
 
         Parameters:
         - data: Path to CSV file or a pandas DataFrame containing data and targets.
+        - report: bool, default True. When the fit ends, a summary of the morphology report
+          of the TRAIN features is printed: what your synthetic images hold, what to look at
+          before you train and the code of the complete report. It has a limit of about 30
+          seconds; a step that has already started is not cut short, so it can take somewhat
+          longer. It changes neither the encoder nor any file. ``report=False``, or the
+          environment variable ``TINTOLIB_REPORT=0``, removes it.
         """
+        self._check_report(report)
         # A failed refit must never leave an earlier learned mapping usable.
         self._fitted = False
         self._reset_private_fit_state()
@@ -1020,6 +1073,7 @@ class AbstractImageMethod(ABC):
             x, y = self._split_features_targets(dataset)
             feature_labels = tuple(x.columns)
             fit_target, fit_target_label = self._target_record(y)
+            rows = self._summary_rows(report, x)  # before the transformer can change them
             # Transform features if required
             fit_tr_type = None
             if self.transformer!=None:
@@ -1036,6 +1090,7 @@ class AbstractImageMethod(ABC):
             self.__update_progress_bar(progress=80, text='Fit process completed')
             if self.verbose:
                 self._write_message("Fit process completed.")
+        self._print_summary(rows)
 
     def transform(self, data, folder):
         """
@@ -1086,15 +1141,21 @@ class AbstractImageMethod(ABC):
             self.__update_progress_bar(progress=(100-self.__progress), text=constants.images_generated_message)
             self._write_message("Transform process completed.")
 
-    def fit_transform(self, data, folder):
+    def fit_transform(self, data, folder, *, report=True):
         """
         Fits the model to the tabular data and then generate and saves the synthetic images in the specified folder.
         
         Parameters:
         - data: Path to CSV file or a pandas DataFrame containing data and targets.
         - folder: Path to folder where the images will be saved.
+        - report: bool, default True. When the images are written, a summary of the
+          morphology report of the TRAIN features is printed: what your synthetic images
+          hold, what to look at before you train and the code of the complete report. It has
+          a limit of about 30 seconds; a step that has already started is not cut short, so
+          it can take somewhat longer. It changes neither the encoder nor any file.
+          ``report=False``, or the environment variable ``TINTOLIB_REPORT=0``, removes it.
         """
-
+        self._check_report(report)
 
         # Invalidate previous fitted state before any new fit-transform attempt.
         self._fitted = False
@@ -1116,6 +1177,7 @@ class AbstractImageMethod(ABC):
             feature_labels = tuple(x.columns)
             fit_target, fit_target_label = self._target_record(y)
             self.bar_transform_step=(70/x.shape[0])
+            rows = self._summary_rows(report, x)  # before the transformer can change them
 
             # Transform features if required
             fit_tr_type = None
@@ -1142,6 +1204,7 @@ class AbstractImageMethod(ABC):
             self._fitted = True  # Mark as fitted after both operations
             self.__update_progress_bar(progress=(100-self.__progress), text=constants.images_generated_message)
             self._write_message("Fit-Transform process completed.")
+        self._print_summary(rows)
 
     def transform_to_arrays(self, X, *, representation="native", max_batch_bytes=2 * 1024 ** 3):
         """

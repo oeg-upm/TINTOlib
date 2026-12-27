@@ -77,6 +77,12 @@ def decimals(value):
     return "0.00" if found == "-0.00" else found
 
 
+def at_random(nodes):
+    """Moran's I of values placed at random, ``-1/(nodes - 1)``, never written as zero."""
+    found = decimals(-1 / (int(nodes) - 1))
+    return "about 0" if found == "0.00" else found
+
+
 def shares(fractions):
     """Percentages of the parts of one whole, all with the decimals that the smallest needs."""
     smallest = min((share for share in fractions if share > 0), default=0)
@@ -279,6 +285,11 @@ def _mechanisms(report, method, collides, reasons):
     return " ".join(found) or text.BP1_HOW_OTHER
 
 
+def _relocation_limits(method):
+    own = text.BP1_LIMITS_FOTOMICS if method == "Fotomics" else ""
+    return text.BP1_LIMITS_RELOCATION + own
+
+
 def _lost_or_shared(report, method):
     features, assignment, contract = report.features, report.assignment, report.contract
     lost = features[features["state"] == "confirmed_lost"]
@@ -353,7 +364,7 @@ def _lost_or_shared(report, method):
         "BP1", "problem", text.BP1_TITLE_LOST if len(lost) else text.BP1_TITLE_SHARED,
         " ".join(problem), " ".join(why), " ".join(attempts) or None,
         text.EVIDENCE_EXPERIMENTS if relocating else text.EVIDENCE_CODE,
-        text.BP1_LIMITS_RELOCATION if relocating else text.BP1_LIMITS_OTHER,
+        _relocation_limits(method) if relocating else text.BP1_LIMITS_OTHER,
         how_it=_mechanisms(report, method, collides, reasons), helps=helps, pub=pub,
         code=code, how=text.BP1_CHECK if rate else text.BP1_CHECK_NO_RATE,
         check="\n".join(check),
@@ -382,6 +393,15 @@ def _observed_limits(report):
     return (low, high) if math.isfinite(low) and math.isfinite(high) and high > low else None
 
 
+def png_limits(report):
+    """The source of the fixed limits to propose for the PNG: ``"auto"``, those observed in
+    the rows, or None."""
+    if report._layout["auto_bounds"]:
+        return '"auto"'
+    observed = _observed_limits(report)
+    return None if observed is None else _literal(observed)
+
+
 def level_word(export):
     """What a value becomes in the PNG: a gray level or, with a color map, a color."""
     return "color" if export["polarity"] is None else "gray level"
@@ -396,13 +416,7 @@ def _intensity(report, method):
         outside = report.numeric["coupling"]["n_features_outside_footprint"]
         if outside:
             problem += text.BP2_PER_IMAGE_COUPLED.format(n_out=outside, F=len(report.features))
-        limits = None
-        if report._layout["auto_bounds"]:
-            limits = '"auto"'
-        else:
-            observed = _observed_limits(report)
-            if observed is not None:
-                limits = _literal(observed)
+        limits = png_limits(report)
         helps = text.BP2_PER_IMAGE_HELPS.format(level=level)
         if limits is None:
             what = text.BP2_PER_IMAGE_TRY_B
@@ -475,6 +489,40 @@ def _color_map(report, method):
     )
 
 
+# ------------------------------------------------------------------ the pixels of CLUSTERS
+# Also used by the summary of fit.
+
+
+def _clusters(report):
+    """Whether each pixel is a cluster or a factor of CLUSTERS, not a feature."""
+    return report._method == "Clusters" and report.contract["variant"] != "kde"
+
+
+def _mixed(report):
+    """``[(channel, algorithm)]`` of mixMethod, in the order of ensamMethod; else nothing.
+
+    The other channels of its synthetic images stay empty.
+    """
+    if report.contract["variant"] != "mixMethod":
+        return []
+    algorithms = report.contract["parameters"].get("ensamMethod") or ()
+    return list(zip(report._layout["channels"], algorithms))
+
+
+def _factor_channels(report):
+    return [channel for channel, algorithm in _mixed(report) if algorithm == "factor"]
+
+
+def _cluster_words(report):
+    """What the pixels of CLUSTERS stand for: ``(one, several)``."""
+    factors = _factor_channels(report)
+    if report.contract["variant"] == "factor" or (factors and len(factors) == len(_mixed(report))):
+        return "latent factor", "latent factors"
+    if factors:
+        return "cluster or factor", "clusters or factors"
+    return "cluster", "clusters"
+
+
 # ------------------------------------------------------------------ BP3 to BP5
 
 
@@ -501,6 +549,8 @@ def _blur(report):
 
 
 def _separate_groups(report):
+    if _clusters(report):  # the pixels are not features that a method spreads out
+        return None
     summary = report.supports["summary"]
     of_j = summary[(summary["domain"] == "J") & summary["cells"].notna()]
     found = [
@@ -535,10 +585,17 @@ def _canvas(report, method):
         "height": height, "width": width, "cells": cells, "n": number, "items": items,
         "empty": empty,
     }
+    blur = report.contract["blur"]
+    blurred = blur is not None and blur["active"]  # the empty pixels are then only no center
     problem = (text.BP5_PROBLEM if empty else text.BP5_PROBLEM_FULL).format(**values)
+    if blurred:
+        problem = text.BP5_PROBLEM_BLUR.format(**values)
     fixed = method in _RELOCATING
     default = text.BP5_DEFAULTS["fixed" if fixed else "square"].format(items=items)
     why = f"{text.BP5_WHY} {text.BP5_WHY_FREE}" if fixed else text.BP5_WHY
+    helps = text.BP5_HELPS_ONE_EACH if method in _ONE_EACH else text.BP5_HELPS
+    if blurred:  # nothing is said about empty space
+        why, helps = text.BP5_WHY_BLUR, text.BP5_HELPS_BLUR
     options = joined(
         f"{size[0]}x{size[1]} ({_SIZE_WORDS[name]})"
         for name, size in zip(sizes["canvas"], sizes["image_size"])
@@ -568,16 +625,15 @@ def _canvas(report, method):
            f"    print(size, {shown})"]
     )
 
-    blur = report.contract["blur"]
     pub = text.BP5_PUB.get(method)
-    if method == "TINTO" and blur is not None and blur["active"]:
+    if method == "TINTO" and blurred:
         pub = None
     return _note(
         "BP5", "worth_knowing",
-        text.BP5_TITLE_EMPTY if cells >= 2 * number else text.BP5_TITLE_FITS,
+        text.BP5_TITLE_EMPTY if cells >= 2 * number and not blurred else text.BP5_TITLE_FITS,
         problem, why, what, text.EVIDENCE_GENERAL, text.BP5_LIMITS_SHAPE,
         how_it=text.BP5_HOW.format(default=default),
-        helps=text.BP5_HELPS_ONE_EACH if method in _ONE_EACH else text.BP5_HELPS,
+        helps=helps,
         code=code, pub=pub,
     )
 
@@ -651,15 +707,21 @@ def _order_and_seed(report, method):
         else:
             seeded = False  # the seed only reaches the random forest of VF
     if from_target:
-        what = text.BP6_TRY_TARGET
+        what = text.BP6_TRY_CORRELATED if method == "BIE" else text.BP6_TRY_TARGET
     else:
         what = text.BP6_TRY if seeded else text.BP6_TRY_NO_SEED
+    how_it = None if mechanism is None else text.BP6_HOW[mechanism]
+    helps = text.BP6_HELPS_SAVE if from_target else text.BP6_HELPS
+    if _clusters(report):
+        thing = _cluster_words(report)[0]
+        helps = text.BP6_HELPS_CLUSTERS.format(thing=thing)
+        if thing == "latent factor":  # every pixel is one
+            how_it = text.BP6_HOW_FACTORS
     return _note(
         "BP6", "worth_knowing", text.BP6_TITLE,
         text.BP6_PROBLEM.format(method=text.DISPLAY_NAMES.get(method, method), cause=cause),
         text.BP6_WHY, what, text.EVIDENCE_CODE, text.BP6_LIMITS,
-        how_it=None if mechanism is None else text.BP6_HOW[mechanism],
-        helps=text.BP6_HELPS_SAVE if from_target else text.BP6_HELPS,
+        how_it=how_it, helps=helps,
         code=_audit_code(report, seeded, from_target), pub=text.BP6_PUB.get(mechanism),
     )
 
@@ -804,6 +866,7 @@ def _causes(report, method):
         ("blur", blur is not None and blur["active"]),
         ("shared", bool(report.assignment["collision_rate"])),
         ("region", method in _REGION_METHODS),
+        ("row_scale", method in _PAIR_METHODS),  # DistanceMatrix and Combination
         ("pair", method in _PAIR_METHODS),
         ("bits", method == "FeatureWrap"),
         ("cluster", method == "Clusters" and variant != "kde"),
@@ -835,12 +898,23 @@ def _attributions(report, method):
     )
 
 
-def _augmentation(method):
+def _augmentation(report, method):
     if method is None:
         return None
+    title, problem, why, how = (
+        text.BP11_TITLE, text.BP11_PROBLEM, text.BP11_WHY, text.BP11_HOW
+    )
+    if _clusters(report):
+        thing, things = _cluster_words(report)
+        title, problem, why, how = (
+            template.format(thing=thing, things=things) for template in (
+                text.BP11_TITLE_CLUSTERS, text.BP11_PROBLEM_CLUSTERS,
+                text.BP11_WHY_CLUSTERS, text.BP11_HOW_CLUSTERS,
+            )
+        )
     return _note(
-        "BP11", "worth_knowing", text.BP11_TITLE, text.BP11_PROBLEM, text.BP11_WHY,
-        text.BP11_TRY, text.EVIDENCE_PUBLISHED, text.BP11_LIMITS, how_it=text.BP11_HOW,
+        "BP11", "worth_knowing", title, problem, why,
+        text.BP11_TRY, text.EVIDENCE_PUBLISHED, text.BP11_LIMITS, how_it=how,
         helps=text.BP11_HELPS, code=text.BP11_CODE, pub=text.BP11_PUB,
     )
 
@@ -871,7 +945,7 @@ def notes(report, method):
         _batch(report),
         _cluster_cells(report, method),
         _attributions(report, method),
-        _augmentation(method),
+        _augmentation(report, method),
         _always(method),
     ]
     return [note for note in found if note is not None]

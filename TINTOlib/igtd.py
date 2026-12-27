@@ -619,15 +619,24 @@ class IGTD(MappingMethod):
         self._coord_layout_available = False
         self._fit_transformer_type = None
 
-    def fit(self, data):
-        """Fit IGTD feature layout and single global TRAIN intensity bounds."""
-        self._invalidate_private_fit_state()
-        return super().fit(data)
+    def fit(self, data, *, report=True):
+        """Fit IGTD feature layout and single global TRAIN intensity bounds.
 
-    def fit_transform(self, data, folder):
-        """Fit IGTD on TRAIN data and export images using the learned TRAIN intensity bounds."""
+        ``report``: see :meth:`AbstractImageMethod.fit`; ``False`` removes the printed summary.
+        """
+        self._check_report(report)
         self._invalidate_private_fit_state()
-        return super().fit_transform(data, folder)
+        return super().fit(data, report=report)
+
+    def fit_transform(self, data, folder, *, report=True):
+        """Fit IGTD on TRAIN data and export images using the learned TRAIN intensity bounds.
+
+        ``report``: see :meth:`AbstractImageMethod.fit_transform`; ``False`` removes the printed
+        summary.
+        """
+        self._check_report(report)
+        self._invalidate_private_fit_state()
+        return super().fit_transform(data, folder, report=report)
 
     def _split_features_targets(self, dataset: pd.DataFrame):
         if dataset.shape[0] == 0:

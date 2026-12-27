@@ -1,13 +1,13 @@
 # Try TINTOlib 1.5.0
 
-Four short notebooks to try the new version on your computer, before it is published. It is the release candidate `1.5.0rc3`, in the branch `release/v1.5.0`. It is not on PyPI yet.
+Four short notebooks to try the new version on your computer, before it is published. It is the release candidate `1.5.0rc4`, in the branch `release/v1.5.0`. It is not on PyPI yet.
 
 | Notebook | What you will do |
 |---|---|
-| [1. Your first report](01_your_first_report.ipynb) | generate the complete report of your synthetic images, in HTML and PDF |
+| [1. Your first report](01_your_first_report.ipynb) | read the summary that TINTOlib prints and generate the complete report of your synthetic images, in HTML and PDF |
 | [2. Understand the report](02_understand_the_report.ipynb) | see what each part means, with simple examples |
 | [3. Fix a problem and compare methods](03_fix_and_compare.ipynb) | follow the advice of the report and generate the report of ten methods |
-| [4. New options of the encoders](04_new_options_of_the_encoders.ipynb) | choose the column to predict, get synthetic images in memory and save lighter PNG files |
+| [4. New options of the encoders](04_new_options_of_the_encoders.ipynb) | hide the summary, choose the column to predict, get synthetic images in memory and save lighter PNG files |
 
 Start with the first one. If you only have ten minutes, it is enough.
 
@@ -35,6 +35,14 @@ py -m venv .venv
 python -m pip install . jupyterlab
 ```
 
+**If you already installed `1.5.0rc3`**, open a terminal in the folder `TINTOlib-1.5.0`, activate its environment as above and run the lines below. The first one discards the changes that you made in these notebooks, so copy them first if you want to keep them.
+
+```bash
+git checkout -- examples/v1.5.0
+git pull
+python -m pip install .
+```
+
 ## 2. Run the notebooks
 
 ```bash
@@ -47,7 +55,7 @@ You can also use Visual Studio Code. Open the folder `TINTOlib-1.5.0` and choose
 
 ## 3. Tell us what you think
 
-Each notebook ends with two or three questions. Write your answers in the [pull request](https://github.com/oeg-upm/TINTOlib/pull/42), and tell us:
+Each notebook ends with a few questions. Write your answers in the [pull request](https://github.com/oeg-upm/TINTOlib/pull/42), and tell us:
 
 - your operating system and your version of Python;
 - any error, complete;

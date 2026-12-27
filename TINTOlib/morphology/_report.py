@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import time
 import warnings
 from collections import Counter
 
@@ -42,6 +43,13 @@ _VALUE_COLUMNS = (
 )
 _VARIOGRAM_COLUMNS = ("channel", "lag", "pairs", "gamma", "gamma_normalized")
 _PLACED = MAPPING_METHODS + ("Clusters",)  # one pixel per feature or group: semivariogram
+
+# The summary that fit prints (``_analyze(..., brief=True)``).
+_BRIEF_ROWS, _BRIEF_SEED = 200, 0
+_BRIEF_STAGE_SECONDS = 10  # max_seconds: the estimate of each stage
+_BRIEF_TOTAL_SECONDS = 30  # of real time: after them no stage starts
+_BRIEF_BYTES = 1024 ** 3  # features of TRAIN above it are not copied nor analyzed
+_clock = time.perf_counter
 
 
 class MorphologyReport:
@@ -181,7 +189,7 @@ class MorphologyReport:
         return _figures.clusters(self, _figures.pyplot_figure, channel=channel)
 
     def canvas_sizes(self):
-        """Canvas sizes that would be worth comparing, from counting pixels only.
+        """Image sizes that would be worth comparing, from counting pixels only.
 
         Nothing is fitted or drawn, and no default changes. Only for the five mapping methods
         and CLUSTERS; in the others, an empty DataFrame.
@@ -207,7 +215,7 @@ class MorphologyReport:
         - path: str or path of the file.
         - images: up to 8 native synthetic images to include, as in :meth:`plot`.
         - detail: ``"full"``, the whole report, or ``"basic"``, the essentials in two or
-          three pages: what each pixel holds, Moran's I and Geary's C, the canvas sizes, each
+          three pages: what each pixel holds, Moran's I and Geary's C, the image sizes, each
           problem with what to do and its code, one line for each other note, what was not
           checked and the links. Any other value raises ValueError.
 
@@ -329,7 +337,7 @@ class MorphologyReport:
         contract = self.contract
         return (
             f"MorphologyReport(method={contract['method']!r}, variant={contract['variant']!r}, "
-            f"n_features={contract['n_features']}, canvas={contract['canvas']}, "
+            f"n_features={contract['n_features']}, image_size={contract['canvas']}, "
             f"probe={self.probe['status']!r}, rows={self.rows['status']!r})"
         )
 
@@ -452,13 +460,33 @@ def analyze_morphology(encoder, X_train, *, max_rows=1000, random_state=0, max_s
     ``max_seconds``, and the rest of the analysis goes on; :meth:`MorphologyReport.not_checked`
     lists them. They are estimates that keep the module from asking for too much at once, not a
     limit on the memory of the process: the probe of the features, when its records and masks
-    would need more than 1 GiB (with more than 8191 features, or fewer with large canvases),
+    would need more than 1 GiB (with more than 8191 features, or fewer with large image sizes),
     with a warning; the batch check, when two synthetic images do not fit in 256 MiB; and the
     semivariogram, when its indices would need more than 1 GiB.
 
     Returns:
     - MorphologyReport.
     """
+    return _analyze(
+        encoder, X_train, max_rows=max_rows, random_state=random_state, max_seconds=max_seconds,
+    )
+
+
+def _analyze(encoder, X_train, *, max_rows=1000, random_state=0, max_seconds=120, brief=False):
+    """:func:`analyze_morphology`, or with ``brief`` what the summary of ``fit`` needs.
+
+    ``brief`` has its own limits, does not copy ``X_train``, which is already a private copy,
+    computes nothing that only the figures use and starts no stage once its time is over.
+    ``report.average``, ``report.variogram`` and ``report.similarity`` are then None.
+    """
+    start = _clock()
+    if brief:
+        max_rows, random_state = _BRIEF_ROWS, _BRIEF_SEED
+        max_seconds = _BRIEF_STAGE_SECONDS
+
+    def late():
+        return brief and _clock() - start >= _BRIEF_TOTAL_SECONDS
+
     if not isinstance(encoder, AbstractImageMethod):
         raise TypeError(f"encoder must be a TINTOlib encoder (got {type(encoder).__name__})")
     if not encoder._fitted:
@@ -494,39 +522,40 @@ def analyze_morphology(encoder, X_train, *, max_rows=1000, random_state=0, max_s
     if names is not None and not pd.Index(list(names)).equals(pd.Index(list(X_train.columns))):
         frame = X_train[list(names)].copy()
     else:
-        frame = X_train.copy()
+        frame = X_train if brief else X_train.copy()
 
     contract = Contract(encoder, frame)
     probe = run_probe(
         encoder, frame, method=contract.method, batch_dependent=contract.batch_dependent,
-        max_seconds=max_seconds,
+        max_seconds=max_seconds, out_of_time=late(),
     )
-    if probe.reason == _TOO_MANY_SKIP:
+    if not brief and probe.reason == _TOO_MANY_SKIP:
         warnings.warn(
             "analyze_morphology: the probe of the features was skipped: with this many "
             "features and pixels, the probe would need more than 1 GiB of memory.",
             UserWarning,
-            stacklevel=2,
+            stacklevel=3,
         )
-    if probe.reason == _TIME_SKIP:
+    if not brief and probe.reason == _TIME_SKIP:
         warnings.warn(
             "analyze_morphology: the probe of the features was skipped, its drawing time is "
             f"estimated at {probe.estimated_seconds:.3g} s and max_seconds={max_seconds:g}. "
             "Use max_seconds=None or a larger value.",
             UserWarning,
-            stacklevel=2,
+            stacklevel=3,
         )
 
     exported = run_export_probe(
         encoder, probe, batch_dependent=contract.batch_dependent, max_seconds=max_seconds,
+        out_of_time=late(),
     )
-    if exported.reason == _TIME_SKIP:
+    if not brief and exported.reason == _TIME_SKIP:
         warnings.warn(
             "analyze_morphology: the probe of the exported images was skipped, its time is "
             f"estimated at {exported.estimated_seconds:.3g} s and max_seconds={max_seconds:g}. "
             "Use max_seconds=None or a larger value.",
             UserWarning,
-            stacklevel=2,
+            stacklevel=3,
         )
     export = _export_of(encoder, contract.method, exported)
 
@@ -535,55 +564,60 @@ def analyze_morphology(encoder, X_train, *, max_rows=1000, random_state=0, max_s
         generator = np.random.default_rng(random_state)
         positions = np.sort(generator.choice(len(frame), size=max_rows, replace=False))
     joined = _joined(probe)
-    placed = contract.method in _PLACED and (joined is None or variogram_fits(joined))
+    placed = not brief and contract.method in _PLACED and (
+        joined is None or variogram_fits(joined)
+    )
     chosen = None
     if placed and joined is not None:
         chosen = variogram_rows(joined, len(positions))
     drawn = run_rows(
         encoder, frame, positions, method=contract.method, geometry=probe.geometry,
         statistics=functools.partial(
-            RowStatistics, joined, export["limits"], variogram=placed, chosen=chosen
+            RowStatistics, joined, export["limits"], variogram=placed, chosen=chosen,
+            average=not brief,
         ),
         rate=probe.rate,
         batch_dependent=contract.batch_dependent or probe.independent is False,
-        max_seconds=max_seconds,
+        max_seconds=max_seconds, out_of_time=late(),
     )
-    if drawn.reason == _TIME_SKIP:
+    if not brief and drawn.reason == _TIME_SKIP:
         warnings.warn(
             "analyze_morphology: the TRAIN rows were not drawn, their drawing time is "
             f"estimated at {drawn.estimated_seconds:.3g} s and max_seconds={max_seconds:g}. "
             "Use max_seconds=None, a larger value or a smaller max_rows.",
             UserWarning,
-            stacklevel=2,
+            stacklevel=3,
         )
 
     batch = run_batch(
         encoder, frame, positions, contract_dependent=contract.batch_dependent,
         geometry=probe.geometry if probe.geometry is not None else drawn.geometry,
         rate=drawn.rate if drawn.rate is not None else probe.rate,
-        max_seconds=max_seconds,
+        max_seconds=max_seconds, out_of_time=late(),
     )
 
     # before _build: it may add to unavailable
-    layout = _pixels.build(encoder, contract, frame, max_seconds)
+    layout = _pixels.build(encoder, contract, frame, max_seconds, late())
 
     report = _build(
-        encoder, frame, contract, probe, drawn, random_state, exported, export, batch
+        encoder, frame, contract, probe, drawn, random_state, exported, export, batch, brief
     )
     report._layout = layout
-    report.similarity = _measures.similarity(encoder, contract, frame.iloc[positions])
+    report.similarity = None if brief else _measures.similarity(
+        encoder, contract, frame.iloc[positions]
+    )
     lost_but_seen = [
         item for item in report.probe["inconsistencies"] if item["kind"] == "loss_with_influence"
         # With a transformer that mixes columns it is what can be expected.
         and (contract.separable or item["reason"] == "zero_bar_height")
     ]
-    if lost_but_seen:
+    if not brief and lost_but_seen:
         warnings.warn(
             f"analyze_morphology: {len(lost_but_seen)} feature(s) that the fitted state gives as "
             "lost change the synthetic images in the probe; they are reported as represented. See "
             "report.probe['inconsistencies'].",
             UserWarning,
-            stacklevel=2,
+            stacklevel=3,
         )
     return report
 
@@ -750,7 +784,8 @@ def _coupling(probe, exported, n_features):
     return sizes, ratios, found
 
 
-def _build(encoder, frame, contract, probe, drawn, random_state, exported, export, batch):
+def _build(encoder, frame, contract, probe, drawn, random_state, exported, export, batch,
+           brief=False):
     n_features = contract.n_features
     geometry = probe.geometry if probe.geometry is not None else drawn.geometry
     shape = None if geometry is None else (*geometry.shape, geometry.channels)
@@ -972,8 +1007,12 @@ def _build(encoder, frame, contract, probe, drawn, random_state, exported, expor
         batch,
     )
     report._method = contract.method
-    report.average = _average(drawn, rows_info)
-    report.variogram = _variogram(contract.method, supports, probe_info, rows_info, drawn, names)
+    report.average = report.variogram = None
+    if not brief:  # only the figures use them
+        report.average = _average(drawn, rows_info)
+        report.variogram = _variogram(
+            contract.method, supports, probe_info, rows_info, drawn, names
+        )
     return report
 
 

@@ -227,9 +227,14 @@ class ProbeResult:
 
 
 def run_probe(encoder, frame, *, method=None, batch_dependent=False, max_seconds=None,
-              tolerance=None):
-    """Probe every feature, or none: a stage that would take too long is skipped whole."""
+              tolerance=None, out_of_time=False):
+    """Probe every feature, or none: a stage that would take too long is skipped whole.
+
+    ``out_of_time``: the caller has no time left, so the stage does not start.
+    """
     result = ProbeResult()
+    if out_of_time:
+        return result.skip(_TIME)
     values, median, maximum, minimum = column_statistics(frame)
     columns = frame.columns
     zoom = getattr(encoder, "zoom", 1)
@@ -333,7 +338,7 @@ class RowsResult:
 
 
 def run_rows(encoder, frame, positions, *, statistics, method=None, geometry=None, rate=None,
-             batch_dependent=False, max_seconds=None):
+             batch_dependent=False, max_seconds=None, out_of_time=False):
     """Draw the chosen TRAIN rows and measure them.
 
     ``statistics()`` gives a new accumulator with ``add(images)``, ``high``, ``low`` and
@@ -341,6 +346,8 @@ def run_rows(encoder, frame, positions, *, statistics, method=None, geometry=Non
     """
     result = RowsResult(len(frame))
     result.geometry = geometry
+    if out_of_time:
+        return result.skip(_TIME)
     positions = [int(p) for p in positions]
     zoom = getattr(encoder, "zoom", 1)
     chosen = frame.iloc[positions]

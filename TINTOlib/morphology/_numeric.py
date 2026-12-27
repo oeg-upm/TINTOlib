@@ -182,12 +182,12 @@ def variogram_rows(joined, n):
 class RowStatistics:
     """Everything measured on the TRAIN rows: range per cell and, in G and J, the rest."""
 
-    def __init__(self, joined=None, limits=None, *, variogram=False, chosen=None):
+    def __init__(self, joined=None, limits=None, *, variogram=False, chosen=None, average=True):
         self.joined = joined  # structural support (H, W, C), or None without a probe
         self.limits = limits
         self.high = self.low = None
         self.moments, self.values = {}, {}
-        self.average = Moments()
+        self.average = Moments() if average else None  # only for the figure
         self.variograms = None  # one per channel
         if variogram and joined is not None:
             self.variograms = [
@@ -213,8 +213,11 @@ class RowStatistics:
         used = images
         if self.variograms is not None and self.chosen is not None and indices is not None:
             used = images[np.isin(np.asarray(indices), self.chosen)]
+        measures = [*self.moments.values(), *self.values.values()]
+        if self.average is not None:
+            measures.append(self.average)
         for chunk in float_chunks(images):
-            for measure in (*self.moments.values(), *self.values.values(), self.average):
+            for measure in measures:
                 measure.add(chunk)
         if self.variograms is not None and len(used):
             for chunk in float_chunks(used):
@@ -260,13 +263,16 @@ def _cells_that_differ(base, image):
     return different.any(axis=-1) if different.ndim == 3 else different
 
 
-def run_export_probe(encoder, probe, *, batch_dependent=False, max_seconds=None):
+def run_export_probe(encoder, probe, *, batch_dependent=False, max_seconds=None,
+                     out_of_time=False):
     """Repeat the records of the native probe on the exported images: all of them, or none."""
     result = ExportResult()
     if encoder.format == constants.npy_format:
         return result.skip("format_npy_writes_no_png")
     if probe.status != "complete":
         return result.skip("probe_skipped")
+    if out_of_time:
+        return result.skip(_probe._TIME)
     table = probe.table
     records = [int(i) + 1 for i in np.flatnonzero(probe.valid)]  # rows of the table
     zoom = probe.geometry.zoom

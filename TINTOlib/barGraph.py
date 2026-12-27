@@ -124,10 +124,10 @@ class BarGraph(AbstractImageMethod):
         _int(self.gap, "gap", 0)
         _int(self.zoom, "zoom", 1)
 
-    def fit_transform(self, data, folder):
+    def fit_transform(self, data, folder, *, report=True):
         # Reject before the base class invalidates the fitted state.
         self._validate_int_params()
-        return super().fit_transform(data, folder)
+        return super().fit_transform(data, folder, report=report)
 
     def _reset_private_fit_state(self) -> None:
         super()._reset_private_fit_state()

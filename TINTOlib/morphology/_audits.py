@@ -9,7 +9,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from TINTOlib.abstractImageMethod import AbstractImageMethod
+from TINTOlib.abstractImageMethod import AbstractImageMethod, _silent_fits
 from TINTOlib.utils import constants
 from TINTOlib.utils.image_io import _int
 
@@ -221,7 +221,8 @@ class _Fit:
 
 def _fitted(encoder, X_train, order):
     frame = X_train.iloc[:, order].copy()
-    encoder.fit(frame.copy())
+    with _silent_fits():  # the audits fit several encoders: none of them prints a summary
+        encoder.fit(frame.copy())
     return _Fit(encoder, frame, order)
 
 

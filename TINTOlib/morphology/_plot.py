@@ -51,6 +51,9 @@ def plot(report, states, *, channel=None, images=None, new_figure, compact=False
 
     size = _COMPACT_SIZE if compact else (15, 5.2 if shown is None else 9)
     figure = new_figure(figsize=size, constrained_layout=True)
+    # Inches. The layout does two passes and, with panels of fixed aspect, does not always
+    # settle: without more room the legend under them ends at the edge of the figure.
+    figure.get_layout_engine().set(h_pad=0.12)
     top = figure
     if shown is not None:  # subfigures: the images do not share columns with the panels
         top, low = figure.subfigures(2, 1, height_ratios=[1.35, 1])
@@ -129,7 +132,7 @@ def _check_images(report, images, index):
         if images.shape[1:3] != expected or found != channels:
             raise ValueError(
                 f"synthetic images of this encoder have height and width {expected} "
-                "(canvas times zoom) "
+                "(image size times zoom) "
                 f"and {channels} channel(s); got an array of shape {images.shape}"
             )
     if images.ndim == 3:
@@ -186,6 +189,22 @@ def class_map(masks, index):
     return codes, [(label, color, int(np.count_nonzero(mask))) for label, color, mask in classes]
 
 
+def under_the_numbers(panel):
+    """A transform whose y = 0 is under the ticks of the horizontal axis and their numbers, for
+    ``bbox_transform`` of a legend; its x goes from 0 to 1 across the panel."""
+    from matplotlib import rcParams
+    from matplotlib.font_manager import FontProperties
+    from matplotlib.transforms import offset_copy
+
+    # A distance in points: a share of the height of the panel is almost nothing when the
+    # synthetic image is wide.
+    below = (
+        rcParams["xtick.major.size"] + rcParams["xtick.major.pad"]
+        + 1.4 * FontProperties(size=rcParams["xtick.labelsize"]).get_size_in_points()
+    )
+    return offset_copy(panel.transAxes, fig=panel.figure, y=-below, units="points")
+
+
 def _domains(panel, report, index, fontsize=9):
     from matplotlib.colors import ListedColormap
     from matplotlib.patches import Patch
@@ -209,7 +228,8 @@ def _domains(panel, report, index, fontsize=9):
             Patch(color=color, label=f"{label} ({share})")
             for (label, color, _), share in zip(present, written)
         ],
-        loc="upper center", bbox_to_anchor=(0.5, -0.09), frameon=False, fontsize=fontsize,
+        loc="upper center", bbox_to_anchor=(0.5, 0), bbox_transform=under_the_numbers(panel),
+        frameon=False, fontsize=fontsize,
     )
 
 

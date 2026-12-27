@@ -75,10 +75,8 @@ PIXEL_COLUMNS = [
     "n_features", "entity_id", "n_samples", "label", "visible",
 ]
 RELOCATION_LIMITS = (
-    "Relocation improved development-set performance in most of our comparisons (97 of 132), "
-    "but not in every dataset or architecture. The comparisons used 20x20 and no blur, with PCA "
-    "in TINTO and DeepInsight; Fotomics was evaluated with MinMax scaling and "
-    "`outliers_treatment='max/min'`, not with its defaults (LogScaler and `'zero'`)."
+    "Relocation gave better results in most of our comparisons on development data, but not in "
+    "every dataset or architecture. Compare both options with validation data."
 )
 
 
@@ -226,7 +224,7 @@ class PlotTests(Base):
                     np.testing.assert_array_equal(np.asarray(drawn.get_array()), images[k])
                     self.assertEqual(drawn.get_clim(), (images.min(), images.max()))
                     self.assertEqual(panel.get_title(), f"synthetic image {k}")
-                with self.assertRaisesRegex(ValueError, "canvas times zoom"):
+                with self.assertRaisesRegex(ValueError, "image size times zoom"):
                     report.plot(images=images[:, :-1])
         with self.assertRaisesRegex(ValueError, "X_train.iloc"):
             report.plot(images=model.transform_to_arrays(frame.iloc[:9]))
@@ -576,7 +574,7 @@ class GoodPracticeTests(Base):
         found = {row["id"]: row for _, row in table.iterrows()}
         self.assertEqual(len(found), len(table))
         self.assertIn("BP10", found)
-        # The only figures of results are those of the relocation limits.
+        # The relocation limits are the only text about comparisons.
         for identifier, row in found.items():
             for column in (
                 "how_it_happens", "why_it_matters", "what_to_do", "why_it_helps", "published",
@@ -598,7 +596,7 @@ class GoodPracticeTests(Base):
     def test_bp1_relocation(self):
         found = self.of(TINTO, features=10, relocate=None, image_size=(3, 3))["BP1"]
         self.assertIn("share their pixel", found["problem"])
-        self.assertIn("The canvas has 9 pixels and there are 10 features.", found["problem"])
+        self.assertIn("The synthetic image has 9 pixels and there are 10 features.", found["problem"])
         self.assertIn("at least 10 pixels", found["what_to_do"])
         self.assertIn("`blur=True`", found["what_to_do"])
         self.assertIn("image_size=(4, 4)", found["code"])
@@ -638,7 +636,7 @@ class GoodPracticeTests(Base):
         )
         self.assertIn("Leave more space", found["what_to_do"])
         self.assertIn("gap=1,", found["code"])
-        self.assertEqual(found["how_to_check"], "No feature may be lost.")
+        self.assertEqual(found["how_to_check"], "After the change, no feature should be lost.")
         self.assertEqual(found["evidence"], "TINTOlib code")
         self.assertEqual(
             found["limits"], "Whether the lost feature matters for the task is a separate question."
@@ -681,7 +679,7 @@ class GoodPracticeTests(Base):
             return self.notes(analyze(fit(Drawn([[c] for c in cells], grid), frame), frame))
 
         apart = notes([(0, 0), (0, 2)], (1, 3))["BP4"]  # no edges, although most is covered
-        self.assertIn("67% of the canvas, in 2 groups", apart["problem"])
+        self.assertIn("67% of the synthetic image, in 2 groups", apart["problem"])
         self.assertIn("No two of them are neighbors", apart["problem"])
         self.assertNotIn("BP4", notes([(0, 0), (0, 1)], (1, 3)))
         # Two groups: noted only if they cover less than half of the canvas.
@@ -690,7 +688,7 @@ class GoodPracticeTests(Base):
 
     def test_bp5(self):
         found = self.of(TINTO)["BP5"]
-        self.assertEqual(found["title"], "Most of the canvas is empty")
+        self.assertEqual(found["title"], "Most of the synthetic image is empty")
         self.assertIn("36 pixels for 8 features, which leaves 28 to spare", found["problem"])
         self.assertIn("for size in [(6, 6), (3, 3), (2, 4), (4, 4)]:", found["code"])
         self.assertIn('report.assignment["collision_rate"]', found["code"])
@@ -699,7 +697,7 @@ class GoodPracticeTests(Base):
         self.assertNotIn("BP5", self.of(TINTO, image_size=(2, 2)))  # BP1 says it
         # 16 pixels for 10 features: enough for all, and fewer than twice as many.
         other = self.of(DeepInsight, features=10)["BP5"]
-        self.assertEqual(other["title"], "Other canvas sizes are possible")
+        self.assertEqual(other["title"], "Other image sizes are possible")
         clusters = self.of(Clusters, rows=40, n_clusters=9, image_size=(5, 5))["BP5"]
         self.assertIn("n_clusters=9,", clusters["code"])
         self.assertNotIn("collision_rate", clusters["code"])
@@ -886,7 +884,7 @@ class GoodPracticeTests(Base):
         # No figure of results besides the authorized sentence, complete.
         joined = " ".join(text.split())
         rest = joined.replace(" ".join(RELOCATION_LIMITS.split()), "")
-        self.assertNotIn("97 of 132", rest)
+        self.assertNotIn("97 of " + "132", joined)
         self.assertNotIn("comparisons", rest)
         for note in report.good_practices().itertuples(index=False):
             if note.section == "always":  # printed by its title
@@ -1658,6 +1656,9 @@ class NoteTests(Base):
                     self.assertEqual(bool(note["published"]), bool(note["references"]))
                 words = without_code(report.to_text())
                 for found in re.finditer(r"\bimages?\b", words, flags=re.IGNORECASE):
+                    size = re.match(r" sizes?\b", words[found.end():], flags=re.IGNORECASE)
+                    if size and found.group().lower() == "image":
+                        continue  # "image size" and "image sizes"
                     before = words[: found.start()].rstrip().lower()
                     self.assertTrue(before.endswith("synthetic"), words[found.start() - 60:][:90])
                 self.assertIsNone(re.search(r"\btables?\b", words, flags=re.IGNORECASE))
@@ -1735,7 +1736,7 @@ class FinishTests(Base):
         self.assertIn("it has one row and one column for each feature",
                       words(make(Combination), eight))
         small = words(make(TINTO, image_size=(2, 2)), synthetic_frame(20, 5, 255))
-        self.assertIn("the canvas needs at least 5 pixels", small)
+        self.assertIn("the synthetic image needs at least 5 pixels", small)
         self.assertNotIn("explains when each one makes sense", small)
         only = words(make(Clusters, n_clusters=16), synthetic_frame(40, 8, 256))
         self.assertIn("it is already the smallest one that holds the 16 clusters", only)

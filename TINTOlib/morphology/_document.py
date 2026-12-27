@@ -21,7 +21,7 @@ from . import _practices_text as text
 from ._contract import MAPPING_METHODS
 from ._measures import canvas_sizes, items_of
 from ._practices import (
-    count, counted_places, decimals, joined, listed, notes, only_knn, percent,
+    _clusters, at_random, count, counted_places, decimals, joined, listed, notes, only_knn, percent,
 )
 
 _FORMATS = (".html", ".htm", ".md", ".pdf")
@@ -107,12 +107,19 @@ def _has_statistics(report):
 # ------------------------------------------------------------------ first block
 
 
+def image_pixels(contract):
+    """``", synthetic images of 20x20 pixels"``, or nothing without an image size."""
+    if contract["canvas"] is None:
+        return ""
+    height, width = contract["canvas"]  # the image size, before zoom
+    before = " before zoom" if contract["zoom"] not in (None, 1) else ""
+    return f", synthetic images of {height}x{width} pixels{before}"
+
+
 def _subtitle(report):
     contract = report.contract
     parts = [_plot.method_title(contract), f"{contract['n_features']} features"]
-    if contract["canvas"] is not None:
-        height, width = contract["canvas"]
-        parts[1] += f" on a {height}x{width} canvas"
+    parts[1] += image_pixels(contract)
     available = report.rows["n_available"]
     if report.rows["status"] != "complete":  # there is no count of the invalid ones
         parts.append(f"{available} TRAIN rows, none of them drawn")
@@ -120,6 +127,11 @@ def _subtitle(report):
         drawn = report.rows["n_drawn"] - report.rows["n_invalid"]
         parts.append(f"{available} TRAIN rows" + (f", {drawn} of them drawn" if drawn < available else ""))
     return " - ".join(parts)
+
+
+def several_channels(report):
+    support = report.supports["masks"]["J"]
+    return support is not None and support.ndim == 3 and support.shape[2] > 1
 
 
 def _sample_counts(report):
@@ -165,13 +177,19 @@ def _tiles(report, problems):
     changed = report.supports["masks"]["J"]
     if changed is not None:
         held = changed.any(axis=2) if changed.ndim == 3 else changed
-        found.append((
-            percent(float(held.mean())), "of the canvas is changed by the features", False,
-        ))
+        of_image = "of the synthetic image is changed by the features"
+        if several_channels(report):
+            of_image += fixed.ANY_CHANNEL
+        summary = report.supports["summary"]
+        if (summary[summary["domain"] == "J"]["quality"] == "lower_bound").any():
+            of_image += fixed.AT_LEAST
+        found.append((percent(float(held.mean())), of_image, False))
     export = report.numeric["export"]
     if export["status"] == "available":
         fixed_scale = {"fixed_limits": "fixed", "per_image_min_max": "not fixed"}
-        if export["scaling"] in fixed_scale:
+        if method in fixed.ROW_TILE_LABEL:  # what matters is the scale before the PNG
+            found.append((fixed.ROW_TILE, fixed.ROW_TILE_LABEL[method], "BP2" in ids))
+        elif export["scaling"] in fixed_scale:
             found.append((fixed_scale[export["scaling"]], "scale of the PNG", "BP2" in ids))
     batch = report.batch
     if batch["status"] == "complete":
@@ -263,6 +281,27 @@ def _figure_plan(report, images):
     return plan
 
 
+def _one_color(report):
+    """What the caption of the figure "overview" adds when its map on the left, or both, have
+    a single color in the channel that it draws, the first one; else nothing."""
+    masks, multiplicity = report.supports["masks"], report.supports["multiplicity"]
+    if masks["V"] is None or multiplicity is None:
+        return ""
+    codes, _ = _plot.class_map(masks, 0)
+    if codes.any():  # 0: changed by a feature and varying (S)
+        return ""
+    names = _plot._channel_names(report)
+    where = f"In channel {names[0]}," if len(names) > 1 else "Here"
+    found = np.unique(_plot._plane(multiplicity, 0))
+    if len(found) > 1:
+        return " " + fixed.OVERVIEW_ONE_CLASS.format(where=where)
+    changed_by = int(found[0])
+    sentence = fixed.OVERVIEW_ONE_COLOR.format(where=where, count=count(changed_by, "feature"))
+    if _clusters(report) and changed_by == report.contract["n_features"]:
+        sentence += " " + fixed.OVERVIEW_ONE_COLOR_CLUSTERS
+    return " " + sentence
+
+
 def _basic_plan(plan):
     """Only what each pixel holds and, if given, the synthetic images of the user."""
     return [
@@ -281,7 +320,9 @@ def _figure_blocks(report, images, figures, basic):
     names = _plot._channel_names(report)
     blocks = []
     for key, drawn, extra in plan:
-        title, shows, why = fixed.FIGURES[key]
+        blur = report.contract["blur"]
+        blurred = key == "pixels" and blur is not None and blur["active"]
+        title, shows, why = fixed.FIGURES["pixels_blur" if blurred else key]
         if key == "clusters" and only_knn(report):
             why = fixed.CLUSTERS_WHY_KNN
         if not title.endswith("?"):
@@ -289,6 +330,8 @@ def _figure_blocks(report, images, figures, basic):
         channels = names if key not in ("pixels", "clusters") else report._layout["channels"]
         if len(channels) > 1 and key != "overview":
             extra += _CHANNEL_NOTE.format(name=channels[0])
+        if key == "overview":
+            extra += _one_color(report)
         rendered = [  # without margin, these two stay within their size
             (name, _png(draw(), 0 if name in ("pixels", "overview") else 0.1))
             for name, draw in drawn
@@ -351,7 +394,7 @@ def _spatial(report, basic=False):
                 clause = fixed.SPATIAL_DOMAINS["J"]
                 bound = fixed.SPATIAL_J_QUALITY.get(of_domain["quality"].iloc[0], "")
                 what = what.replace(clause, clause + bound, 1)
-            random = "-" if moran == "-" else decimals(-1 / (int(entry['nodes']) - 1))
+            random = "-" if moran == "-" else at_random(entry["nodes"])
             if moran != "-" and not _is_missing(entry["undefined_images"]):
                 without = int(entry["undefined_images"])
                 if without:
@@ -395,7 +438,7 @@ def _is_missing(value):
 
 
 def _sizes(report, basic=False):
-    """The block about the canvas sizes: a grid, a paragraph, or None."""
+    """The block about the image sizes: a grid, a paragraph, or None."""
     method = report._method
     sizes = canvas_sizes(report)
     if sizes.empty:
@@ -430,25 +473,39 @@ def _sizes(report, basic=False):
         read = fixed.BASIC_SIZES if basic else fixed.SIZES_READ
         sentence = fixed.SIZES_READ_SMALL if small else read
         after.append(sentence.format(n=number, items=items, id="BP5"))
-    return ("grid", fixed.SIZES_TITLE, list(fixed.SIZES_HEAD), rows, after)
+    head = list(fixed.SIZES_HEAD)
+    blur = report.contract["blur"]
+    if blur is not None and blur["active"]:
+        head[-1] = fixed.SIZES_SPARE_BLUR
+    return ("grid", fixed.SIZES_TITLE, head, rows, after)
 
 
 # ------------------------------------------------------------------ section 1: paragraphs
 
 
 def _features(report):
+    probed = report.probe["status"] == "complete"
+    found = [] if probed else ["The features were not probed."]
+    return " ".join(found + feature_sentences(report))
+
+
+def feature_sentences(report, *, lost=True):
+    """One sentence for each state of features that do not (or may not) reach the image.
+
+    ``lost=False``: without the one of the features that never reach it.
+    """
     table = report.features
 
     def of(state):
         return table[table["state"] == state]["feature"].tolist()
 
     probed = report.probe["status"] == "complete"
-    found = [] if probed else ["The features were not probed."]
-    lost = of("confirmed_lost")
-    if lost:
+    found = []
+    missing = of("confirmed_lost") if lost else []
+    if missing:
         found.append(
-            f"{len(lost)} never {'reaches' if len(lost) == 1 else 'reach'} the synthetic "
-            f"image: {listed(lost)}."
+            f"{len(missing)} never {'reaches' if len(missing) == 1 else 'reach'} the synthetic "
+            f"image: {listed(missing)}."
         )
     constant = of("constant_in_train")
     if constant:
@@ -462,7 +519,7 @@ def _features(report):
             found.append(f"{len(hidden)} had no observed influence: {listed(hidden)}.")
         if unknown:
             found.append(f"{len(unknown)} could not be evaluated: {listed(unknown)}.")
-    return " ".join(found)
+    return found
 
 
 def _most_loaded(report):
@@ -525,6 +582,7 @@ def _export(report):
     else:
         low, high = export["limits"]
         found = f"Every PNG file uses the same fixed scale, from {low:g} to {high:g}."
+        found += fixed.ROW_EXPORT.get(report._method, "")
         values = report.numeric["values"]
         grid = values[values["domain"] == "G"]
         below, above = grid["below_low"].mean(), grid["above_high"].mean()

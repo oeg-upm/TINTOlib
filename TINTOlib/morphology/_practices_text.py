@@ -45,27 +45,27 @@ BP1_TITLE_SHARED = "Several features share a pixel"
 BP1_TITLE_LOST = "Some features do not reach the synthetic image"
 BP1_LOST = "{n_lost} of {F} features never {reach} the synthetic image: {names}."
 BP1_SHARED = "{n_col} of {F} features share their pixel with others."
-BP1_CANVAS = "The canvas has {cells} and there are {F} features."
+BP1_CANVAS = "The synthetic image has {cells} and there are {F} features."
 BP1_HOW_AVERAGE = "{method} turns the position of each feature into a pixel by rounding. When two positions round to the same pixel, it writes {combination} there."
 BP1_HOW_OVERWRITE = "TINTO turns the position of each feature into a pixel by rounding. Without blur it writes the features one after another, so when two of them fall in the same pixel the last one replaces the others."
 BP1_HOW_BLUR = "TINTO turns the position of each feature into a pixel by rounding. Where the spots of two features meet, blur combines them ({option})."
-BP1_HOW_BARS = "The gaps between the bars use all the height of the canvas, so there is no room left to draw a longer or a shorter bar."
+BP1_HOW_BARS = "The gaps between the bars use all the height of the synthetic image, so there is no room left to draw a longer or a shorter bar."
 BP1_HOW_INTERVAL = "FeatureWrap divides the range that each feature had in `fit` into intervals. A feature that was constant there has only one, so every value gets the same code."
 BP1_HOW_OTHER = "With these settings, no value of the feature changes the synthetic image that is drawn."
 BP1_COMBINATION = {"avg": "their average", "rev": "their average weighted by relevance"}
-BP1_WHY_LOST = "A model cannot learn from a feature that is not in the synthetic image, however useful that feature is in the tabular data. And nothing warns you: the synthetic images look normal and the training runs."
-BP1_WHY_SHARED = "Where there were several values the model receives one. Two rows with different values can give the same pixel, and no later layer can tell them apart."
-BP1_HELPS_RELOCATION = "Relocation gives every feature its own pixel and keeps it close to the place that the method chose. A larger canvas alone does not guarantee it, because two similar features can still round to the same pixel."
+BP1_WHY_LOST = "A model that only sees the synthetic images cannot learn from a feature that does not reach them, however useful it is in the tabular data. It is easy to miss: the synthetic images look normal and the training runs."
+BP1_WHY_SHARED = "Where there were several values the model receives one. Two rows with different values can give the same pixel there, and nothing in that pixel tells them apart."
+BP1_HELPS_RELOCATION = "Relocation gives every feature its own pixel and keeps it close to the place that the method chose. A larger image size alone does not guarantee it, because two similar features can still round to the same pixel."
 BP1_HELPS_CANVAS = "With at least one pixel for each feature, there is room for all of them."
 BP1_HELPS_OTHER = "After the change, a different value gives a different synthetic image, so the model has something to learn from."
 BP1_PUB = {
-    "DeepInsight": ("The authors of DeepInsight warn that, when the canvas is small for the number of features, many of them overlap and the synthetic image may be less accurate.", ("DEEPINSIGHT",)),
+    "DeepInsight": ("The authors of DeepInsight warn that, when the synthetic image is small for the number of features, many of them overlap and the synthetic image may be less accurate.", ("DEEPINSIGHT",)),
     "Fotomics": ("The authors of Fotomics also note that in a small synthetic image several features can fall in the same pixel.", ("FOTOMICS",)),
     "TINTO": ("In the work where TINTO comes from, the authors already avoid superimposing features, because the information of one of them would be lost.", ("BLE",)),
 }
-BP1_PUB_RELOCATION = ("A preprint on gene expression, by other authors, gave each gene its own pixel in DeepInsight: the average results improved, while enlarging the canvas without relocating changed little.", ("LIAN",))
+BP1_PUB_RELOCATION = ("A preprint on gene expression, by other authors, gave each gene its own pixel in DeepInsight: the average results improved, while enlarging the image size without relocating changed little.", ("LIAN",))
 BP1_LARGER_CANVAS = (
-    "Use a canvas with at least {F} pixels. TINTOlib then relocates the features, so that each "
+    "Use an image size with at least {F} pixels. TINTOlib then relocates the features, so that each "
     "one has its own pixel."
 )
 BP1_RELOCATE = "Let TINTOlib relocate the features, so that each one has its own pixel."
@@ -78,42 +78,42 @@ BP1_NOT_ADMITTED_DATA = (
 )
 BP1_LARGER_SIZE = "Use a larger `image_size`."
 BP1_BLUR = (
-    "If you need this canvas, `blur=True` combines the features instead of overwriting them."
+    "If you need this image size, `blur=True` combines the features instead of overwriting them. "
+    "Then check again that every feature changes the synthetic image."
 )
-BP1_ZERO_HEIGHT = "Leave more space between the bars, so that the canvas has height for them."
+BP1_ZERO_HEIGHT = "Leave more space between the bars, so that the synthetic image has height for them."
 BP1_SINGLE_INTERVAL = (
     "Remove the feature, or fit the encoder with TRAIN data in which it varies."
 )
 BP1_SINGLE_INTERVALS = (
     "Remove those features, or fit the encoder with TRAIN data in which they vary."
 )
-BP1_CHECK = "The collision rate must be 0 and no feature may be lost."
-BP1_CHECK_NO_RATE = "No feature may be lost."
+BP1_CHECK = "After the change, the collision rate should be 0 and no feature should be lost."
+BP1_CHECK_NO_RATE = "After the change, no feature should be lost."
 BP1_LIMITS_RELOCATION = (
-    "Relocation improved development-set performance in most of our comparisons (97 of 132), "
-    "but not in every dataset or architecture. The comparisons used 20x20 and no blur, with PCA "
-    "in TINTO and DeepInsight; Fotomics was evaluated with MinMax scaling and "
-    "`outliers_treatment='max/min'`, not with its defaults (LogScaler and `'zero'`)."
+    "Relocation gave better results in most of our comparisons on development data, but not in "
+    "every dataset or architecture. Compare both options with validation data."
 )
+BP1_LIMITS_FOTOMICS = " Fotomics was not compared with its default settings."  # added to it
 BP1_LIMITS_OTHER = "Whether the lost feature matters for the task is a separate question."
 
 # BP2: what the PNG does with the values ----------------------------------------------------
 BP2_PER_IMAGE_TITLE = "The PNG changes the meaning of the {level}s"
 BP2_PER_IMAGE = "When it is written as PNG, each synthetic image is scaled to its own minimum and maximum."
 BP2_PER_IMAGE_COUPLED = " In the probe, {n_out} of {F} features changed pixels that are not theirs."
-BP2_PER_IMAGE_HOW_IT = "To write a PNG, the smallest value of the synthetic image becomes one end of the scale and the largest becomes the other. So one very large feature changes the {level} of all the others, although their values are the same."
+BP2_PER_IMAGE_HOW_IT = "To write a PNG, the smallest value of the synthetic image becomes one end of the scale and the largest becomes the other. So one very large feature can change the {level} of all the others, although their values are the same."
 BP2_PER_IMAGE_WHY = "The same value can be a different {level} in two synthetic images. The model still sees how the features of one row compare with each other, but not whether a value is high or low compared with other rows."
 BP2_PER_IMAGE_TRY = "Option A: use one fixed scale for every synthetic image. Option B: use the exact values, without PNG."
 BP2_PER_IMAGE_TRY_B = "Use the exact values, without PNG."
-BP2_PER_IMAGE_HELPS = "With one fixed scale, a {level} always means the same value, in TRAIN, in validation and in new data. An array keeps the exact numbers and does not round them to 256 levels."
+BP2_PER_IMAGE_HELPS = "With one fixed scale, a {level} stands for the same value, up to the 256 levels of the PNG, in TRAIN, in validation and in new data. An array keeps the numbers of the synthetic image without that rounding."
 BP2_PER_IMAGE_CHECK = "With option A, no value should be outside the limits."
-BP2_PER_IMAGE_LIMITS = "`None` and `\"auto\"` gave similar accuracy in our tests, so compare them with validation data. Changing the export means training again."
+BP2_PER_IMAGE_LIMITS = "Which one works better depends on your data and your model: compare them with validation data. Changing the export means training again."
 BP2_CLIPPED_TITLE = "The PNG clips some values"
 BP2_CLIPPED = (
     "{p_low} of the native values are below the limits of the PNG and {p_high} are above."
 )
 BP2_CLIPPED_HOW_IT = "The limits of the scale were fixed when the encoder was fitted. Some values of these rows are outside them, and the PNG has no {level} left for what is beyond its ends."
-BP2_CLIPPED_WHY = "Different values become the same {level}. It affects the extreme cases, which are often the ones that matter most."
+BP2_CLIPPED_WHY = "Different values become the same {level}, and it happens to the most extreme ones."
 BP2_CLIPPED_TRY = (
     "Check whether those rows are outside the range of TRAIN. If they are expected, use wider "
     "limits or the exact values."
@@ -126,9 +126,9 @@ BP2_LIMITS = "A model must be used with the same kind of synthetic image it was 
 BP3_TITLE = "Blur is active"
 BP3_PROBLEM = "Blur is active ({mode}, {option})."
 BP3_HOW = "Each feature is drawn as a spot: strongest in its own pixel and weaker around it. Where two spots meet, TINTO combines them ({option})."
-BP3_WHY = "Blur gives the filters of a CNN something to look at around each feature. In exchange, a pixel no longer belongs to one feature, and neighboring pixels become alike by construction, whatever the data."
+BP3_WHY = "Blur gives the filters of a CNN something to look at around each feature. In exchange, a pixel no longer belongs to one feature, and neighboring pixels tend to be alike because of the blur, whatever the data."
 BP3_TRY = "Treat `blur` and its parameters as hyperparameters, and choose them with validation data."
-BP3_HELPS = "No radius is best for every dataset: it decides how much of the canvas carries information and how much the features mix. That is why it is worth comparing."
+BP3_HELPS = "No radius is best for every dataset: it decides how much of the synthetic image carries information and how much the features mix. That is why it is worth comparing."
 BP3_PUB = ("The authors of TINTO propose blur to add context around each feature and report better results with it in indoor localization. PermGrad turns it off, so that each pixel can be traced back to its features.", ("TINTO", "MIMO", "PERMGRAD"))
 BP3_CODE_COMMENT = "# train a model with each one and compare them with validation data"
 BP3_LIMITS = "A larger support or a higher Moran's I after blurring is not a sign of a better synthetic image."
@@ -136,30 +136,33 @@ BP3_LIMITS = "A larger support or a higher Moran's I after blurring is not a sig
 # BP4: separate groups ----------------------------------------------------------------------
 BP4_TITLE = "The features are spread out in separate groups"
 BP4_PROBLEM = (
-    "Features change {share} of the canvas, in {groups} of pixels that do not touch."
+    "Features change {share} of the synthetic image, in {groups} of pixels that do not touch."
 )
 BP4_CHANNEL = "In channel {channel}, f"
 BP4_NO_EDGES = (
     " No two of them are neighbors, so Moran's I and Geary's C cannot be computed on them."
 )
-BP4_HOW = "The method decides how close the features are, but it does not ask them to touch. On a canvas with many more pixels than features, they end up as islands."
-BP4_WHY = "The first layers of a CNN look through small windows. If no feature has a neighbor, each window sees one feature at a time, and only deeper layers can combine them. The statistics of the whole canvas are also dominated by the background."
-BP4_TRY = "Read the statistics on the pixels that features change (`J`, or `S` if you want those that vary). With a small CNN, check that it can see several features at once; if not, compare a smaller canvas or larger filters."
+BP4_HOW = "The method decides how close the features are, but it does not ask them to touch. On a synthetic image with many more pixels than features, they end up as islands."
+BP4_WHY = "The first layers of a CNN look through small windows. If the features are far apart, each window sees few of them, often only one, and only deeper layers can combine them. The statistics of the whole synthetic image are also dominated by the background."
+BP4_TRY = "Read the statistics on the pixels that features change (`J`, or `S` if you want those that vary). With a small CNN, check that it can see several features at once; if not, compare a smaller image size or larger filters."
 BP4_HELPS = "On those pixels the numbers describe your features and not the empty space. And a network that sees several features at once can use how they are placed."
 BP4_LIMITS = "A higher Moran's I does not mean that a model learns better."
 
-# BP5: canvas sizes -------------------------------------------------------------------------
-BP5_TITLE_EMPTY = "Most of the canvas is empty"            # as in R1: the canvas has at least twice the pixels needed
-BP5_TITLE_FITS = "Other canvas sizes are possible"         # the rest
-BP5_PROBLEM = "The canvas is {height}x{width}: {cells} pixels for {n} {items}, which leaves {empty} to spare."
-BP5_PROBLEM_FULL = "The canvas is {height}x{width}: {cells} pixels for {n} {items}, with none to spare."
-BP5_HOW = "The canvas does not have to be square: `image_size=(height, width)` accepts a rectangle. By default, {default}."
+# BP5: image sizes --------------------------------------------------------------------------
+BP5_TITLE_EMPTY = "Most of the synthetic image is empty"   # as in R1: it has at least twice the pixels needed
+BP5_TITLE_FITS = "Other image sizes are possible"         # the rest
+BP5_PROBLEM = "The image size is {height}x{width}: {cells} pixels for {n} {items}, which leaves {empty} to spare."
+BP5_PROBLEM_FULL = "The image size is {height}x{width}: {cells} pixels for {n} {items}, with none to spare."
+BP5_PROBLEM_BLUR = "The image size is {height}x{width}: {cells} pixels for the centers of {n} features. Blur also uses the pixels around them."
+BP5_HOW = "The synthetic image does not have to be square: `image_size=(height, width)` accepts a rectangle. By default, {default}."
 BP5_DEFAULTS = {
     "fixed": "this method uses 20x20, whatever the number of features",  # TINTO, DeepInsight, Fotomics
     "square": "this method uses the smallest square that holds all the {items}",  # IGTD, REFINED, CLUSTERS
 }
 BP5_WHY = "Empty pixels say nothing about the row, but they are stored, read and convolved like the rest. A rectangle usually leaves fewer of them. A square fits more networks: many pretrained ones expect it, and in a ViT the patch must divide both sides exactly."
 BP5_WHY_FREE = "In this method the empty space also has a use: it lets the features stay near the place that the method chose. With no pixels to spare, relocation may have to move many of them."  # added in TINTO, DeepInsight and Fotomics
+BP5_WHY_BLUR = "A larger image size separates the centers of the features, and costs more memory and time. With a smaller one, the blur of more features overlaps. A square fits more networks: many pretrained ones expect it, and in a ViT the patch must divide both sides exactly."  # instead of the two above
+BP5_HELPS_BLUR = "You see whether the size makes a difference with your data and your network. After each change, check that every feature still changes the synthetic image."
 BP5_TRY = "Compare these sizes with validation data: {options}. If your network needs a larger input, use `zoom`: it repeats each pixel and does not change the layout."
 BP5_TRY_NO_ZOOM = "Compare these sizes with validation data: {options}."  # CLUSTERS
 BP5_HELPS = "You see whether the empty space costs you anything with your data and your network. After each change, check that no features collide."
@@ -210,7 +213,11 @@ BP6_TRY_NO_SEED = (
 )
 # The audits cannot fit a layout that is learned from the target.
 BP6_TRY_TARGET = "Fix the column order and the seed, and save the fitted encoder."
+BP6_TRY_CORRELATED = "Fix the column order, and save the fitted encoder."  # BIE has no random_seed
 BP6_HELPS = "A saved encoder always places the features in the same way. The audits fit it again with the columns in another order, or with another seed, and count how many synthetic images change: you know then whether this matters in your case."
+# CLUSTERS, except kde: its pixels are clusters or latent factors, not features.
+BP6_HELPS_CLUSTERS = "A saved encoder always puts the same {thing} in the same pixel. The audits fit it again with the columns in another order, or with another seed, and count how many synthetic images change: you know then whether this matters in your case."
+BP6_HOW_FACTORS = "The factors are fitted with a method that uses random numbers. Another seed can give other values."  # when every pixel is a factor
 BP6_HELPS_SAVE = "A saved encoder always places the features in the same way."
 BP6_PUB = {
     "order": ("A study with one-dimensional CNNs on medical tabular data, without synthetic images, found that their results change with the order of the columns.", ("WANG",)),
@@ -276,18 +283,19 @@ BP8_TRY_SMALL = " Try fewer clusters and compare them with validation data."
 BP8_HELPS = "Knowing how many samples each cluster has tells you what is behind each pixel. The larger ones describe a pattern; one with very few samples describes little more than those cases."
 BP8_HELPS_FACTOR = "With the number of the factor you can go back to the fitted model and see which features weigh most in it."
 BP8_PUB = ("In our preprint, the variants that worked best with the synthetic image alone were not the ones that gained most when the tabular data were added. Evaluate the two uses separately.", ("CLUSTERS",))
-BP8_CHECK = "No cluster should have one sample or none."
+BP8_CHECK = "After the change, see whether small clusters remain."
 BP8_LIMITS = "With `algorithm='kde'` each cell is a feature."
 
 # BP9: attributions -------------------------------------------------------------------------
 BP9_TITLE = "A pixel is not always one feature"
 BP9_MOST = "Up to {m} features change the same pixel."
 BP9_LARGEST = "A feature changes up to {s} pixels."
-BP9_HOW = "An attribution map, such as Grad-CAM, gives one number for each pixel. Here pixels and features do not match one to one, because {cause}."
+BP9_HOW = "An attribution map, such as Grad-CAM, gives one number for each position of the synthetic image. Here pixels and features do not match one to one, because {cause}."
 BP9_CAUSES = {
     "blur": "blur spreads each feature over its neighbors",
     "shared": "several features share a pixel",
     "region": "each feature is drawn over several pixels",
+    "row_scale": "the scale of each row depends on all its features",
     "pair": "each pixel compares two features",
     "bits": "a pixel can hold parts of several features",
     "cluster": "each pixel depends on all the features",
@@ -325,6 +333,11 @@ BP11_TITLE = "Flips and rotations move the features"
 BP11_PROBLEM = "In these synthetic images the position says which feature, or which group, a pixel is."
 BP11_HOW = "Many training recipes for photographs flip, rotate or crop them at random. In a photograph, a cat is still a cat after a flip. Here, the flip puts the value of one feature in the place of another."
 BP11_WHY = "The model can receive the same row in several contradictory versions. In a crop, some features disappear."
+# CLUSTERS, except kde
+BP11_TITLE_CLUSTERS = "Flips and rotations move the {things}"
+BP11_PROBLEM_CLUSTERS = "In these synthetic images the position says which {thing} a pixel is."
+BP11_HOW_CLUSTERS = "Many training recipes for photographs flip, rotate or crop them at random. In a photograph, a cat is still a cat after a flip. Here, the flip puts the value of one {thing} in the place of another."
+BP11_WHY_CLUSTERS = "The model can receive the same row in several contradictory versions. In a crop, some {things} disappear."
 BP11_TRY = "Start without geometric augmentation, and check the default recipe of your training code. If you want to try it, compare it with validation data."
 BP11_HELPS = "Without it, each pixel keeps its meaning in every synthetic image of the training."
 BP11_CODE = """# only an example: torchvision is not installed with TINTOlib

@@ -52,7 +52,7 @@ def batch_rows(geometry):
 
 
 def run_batch(encoder, frame, positions, *, contract_dependent, geometry=None, rate=None,
-              max_seconds=None):
+              max_seconds=None, out_of_time=False):
     """Draw a few rows alone and inside a batch, and compare the native images.
 
     ``positions``: the TRAIN rows selected for the report. The batch has at most 64 of them
@@ -71,6 +71,8 @@ def run_batch(encoder, frame, positions, *, contract_dependent, geometry=None, r
         found.update(status="skipped", reason=reason)
         return found
 
+    if out_of_time:
+        return skip(_probe._TIME)
     positions = [int(p) for p in positions]
     fitting = batch_rows(geometry)
     if fitting < 2:

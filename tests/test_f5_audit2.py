@@ -18,21 +18,26 @@ import matplotlib  # noqa: E402
 
 matplotlib.use("Agg")
 
+import matplotlib.pyplot as plt  # noqa: E402
 import pandas as pd  # noqa: E402
 from sklearn.preprocessing import MinMaxScaler  # noqa: E402
 
-from e4_support import make, np, synthetic_frame  # noqa: E402
+from e4_support import make, np, require_arial, synthetic_frame  # noqa: E402
 from test_f2_morphology import Drawn, Shifted, analyze, fit  # noqa: E402
-from test_f5_audit import Base, notes, spatial_grid  # noqa: E402
+from test_f5_audit import Base, blocks_of, notes, spatial_grid  # noqa: E402
 from TINTOlib.abstractImageMethod import AbstractImageMethod  # noqa: E402
 from TINTOlib.barGraph import BarGraph  # noqa: E402
+from TINTOlib.bie import BIE  # noqa: E402
+from TINTOlib.clusters import Clusters  # noqa: E402
 from TINTOlib.combination import Combination  # noqa: E402
 from TINTOlib.distanceMatrix import DistanceMatrix  # noqa: E402
 from TINTOlib.featureWrap import FeatureWrap  # noqa: E402
 from TINTOlib.morphology import (  # noqa: E402
-    _batch, _document, _document_text, _figures, _numeric, _pixels, _practices, _probe, _report,
-    _spatial, analyze_morphology, order_audit, semivariogram,
+    _batch, _document, _document_text, _figures, _numeric, _pixels, _practices,
+    _practices_text, _probe, _report, _spatial, analyze_morphology, order_audit,
+    semivariogram,
 )
+from TINTOlib.supertml import SuperTML  # noqa: E402
 from TINTOlib.tinto import TINTO  # noqa: E402
 
 THREE_CELLS = [[(0, 0)], [(0, 1)], [(1, 0)]]
@@ -332,11 +337,12 @@ class RowCountTests(Base):
     def test_the_rows_behind_the_spatial_table(self):
         model, frame = self.fitted(642)
         start = "These are averages over the synthetic images of "
-        for max_rows, end in ((20, "20 of the 48 TRAIN rows."), (None, "48 TRAIN rows.")):
+        measured = ", measured before zoom and before the PNG."
+        for max_rows, end in ((20, "20 of the 48 TRAIN rows"), (None, "48 TRAIN rows")):
             report = analyze(model, frame, max_rows=max_rows)
             for detail in ("full", "basic"):
                 with self.subTest(max_rows=max_rows, detail=detail):
-                    self.assertEqual(spatial_grid(report, detail=detail)[4][0], start + end)
+                    self.assertEqual(spatial_grid(report, detail=detail)[4][0], start + end + measured)
 
     def test_images_without_a_value(self):
         model, frame = self.fitted(643, rows=20)
@@ -559,6 +565,505 @@ class LegibleFigureTests(Base):
                 self.assertIn(
                     "some pixels hold too many features to write: use report.pixel_map()", title
                 )
+
+
+# ----------------------------------------------------------------- the audit of the reports
+
+BLURRED = dict(image_size=(9, 9), blur=True, relocate=None, distance=1, steps=2)
+
+
+class AuditedReportTests(Base):
+    def test_blur_is_not_empty_space(self):
+        report = self.report(make(TINTO, **BLURRED), synthetic_frame(20, 8, 911))
+        note = notes(report)["BP5"]
+        self.assertEqual(note["title"], _practices_text.BP5_TITLE_FITS)
+        self.assertEqual(
+            note["problem"],
+            "The image size is 9x9: 81 pixels for the centers of 8 features. Blur also uses "
+            "the pixels around them.",
+        )
+        self.assertEqual(_document._sizes(report)[2][-1], "Pixels without a center")
+        sharp = self.report(make(TINTO, image_size=(9, 9)), synthetic_frame(20, 8, 911))
+        self.assertEqual(notes(sharp)["BP5"]["title"], _practices_text.BP5_TITLE_EMPTY)
+        self.assertEqual(_document._sizes(sharp)[2][-1], "Pixels to spare")
+
+    def test_bp5_with_blur_does_not_speak_of_empty_space(self):
+        report = self.report(make(TINTO, **BLURRED), synthetic_frame(20, 8, 916))
+        note = notes(report)["BP5"]
+        self.assertEqual(note["why_it_matters"], _practices_text.BP5_WHY_BLUR)
+        self.assertEqual(note["why_it_helps"], _practices_text.BP5_HELPS_BLUR)
+        for column, value in note.items():
+            if isinstance(value, str):
+                with self.subTest(column):
+                    self.assertNotIn("empty", value.lower())
+                    self.assertNotIn("to spare", value.lower())
+        sharp = self.report(make(TINTO, image_size=(9, 9)), synthetic_frame(20, 8, 916))
+        note = notes(sharp)["BP5"]
+        self.assertEqual(
+            note["why_it_matters"],
+            f"{_practices_text.BP5_WHY} {_practices_text.BP5_WHY_FREE}",
+        )
+        self.assertEqual(note["why_it_helps"], _practices_text.BP5_HELPS)
+
+    def test_the_first_figure_with_blur(self):
+        for settings, title, center in (
+            (BLURRED, "Where each feature has its center", True),
+            (dict(image_size=(9, 9)), "What each pixel holds", False),
+        ):
+            with self.subTest(title):
+                report = self.report(make(TINTO, **settings), synthetic_frame(20, 4, 912))
+                figure = blocks_of(report, "figure", figures=True)[0]
+                self.assertEqual(figure[2], title + ".")
+                panel = report.plot_pixels()
+                self.assertTrue(panel.figure._suptitle.get_text().startswith(title))
+                # the legend is in the axes of the key, not in the panel
+                legend = next(
+                    axes.get_legend() for axes in panel.figure.axes if axes.get_legend()
+                )
+                shown = [item.get_text() for item in legend.get_texts()]
+                # the two entries of the pixels of features; the last one is the empty pixels
+                self.assertEqual([item.startswith("center of ") for item in shown[:1]], [center])
+                self.assertTrue(any(item.endswith("one feature") for item in shown), shown)
+        self.assertEqual(
+            _document_text.FIGURES["pixels_blur"][1],
+            "Each colored pixel is the center of a feature, or of several. Blur also changes "
+            "the pixels around it.",
+        )
+
+    def test_the_scale_of_each_row_is_in_the_report(self):
+        ends = {DistanceMatrix: "", Combination: ", in channels R and B"}
+        for cls, channels in ends.items():
+            with self.subTest(cls.__name__):
+                report = self.report(make(cls), synthetic_frame(20, 8, 913))
+                tiles = [tile[:2] for tile in blocks_of(report, "tiles")[0][1]]
+                self.assertIn(
+                    ("by row", "scale of the values, before the PNG" + channels), tiles
+                )
+                self.assertNotIn("scale of the PNG", [tile[1] for tile in tiles])
+                text = " ".join(report.to_text().split())
+                self.assertIn(
+                    "Before that, the method scales the values of each row on their own"
+                    + channels + ".", text,
+                )
+                self.assertIn("are scaled from 0 to 1 with the smallest and the largest", text)
+                self.assertIn(
+                    "the scale of each row depends on all its features",
+                    notes(report)["BP9"]["how_it_happens"],
+                )
+
+    def test_two_rows_that_give_the_same_image(self):
+        first = np.array([0.1, 0.4, 0.2, 0.7])
+        rows = pd.DataFrame(
+            np.vstack([first, 0.5 * first + 0.25]), columns=["f0", "f1", "f2", "f3"]
+        )
+        for cls, channels in ((DistanceMatrix, None), (Combination, (0, 2))):
+            with self.subTest(cls.__name__):
+                model = fit(make(cls, transformer=None, format="npy"), rows)
+                images = model.transform_to_arrays(rows)
+                if channels is not None:
+                    images = images[..., list(channels)]
+                np.testing.assert_allclose(images[1], images[0], rtol=0, atol=1e-6)
+
+    def test_the_names_of_the_spatial_table(self):
+        report = self.report(make(TINTO), synthetic_frame(20, 8, 914))
+        _, _, head, _, after = spatial_grid(report)
+        self.assertIn("Neighbor pairs", head)
+        self.assertNotIn("Neighbors", head)
+        self.assertTrue(after[0].endswith(", measured before zoom and before the PNG."))
+        self.assertEqual(_practices.at_random(101), "-0.01")
+        self.assertEqual(_practices.at_random(401), "about 0")
+        report.spatial.loc[report.spatial["domain"] == "G", "nodes"] = 401
+        _, _, head, rows, _ = spatial_grid(report)
+        self.assertEqual(rows[0][head.index("If random")], "about 0")
+
+    def test_the_tile_of_the_changed_pixels(self):
+        def label(report):
+            tiles = blocks_of(report, "tiles")[0][1]
+            return next(tile[1] for tile in tiles if "changed by the features" in tile[1])
+
+        plain = "of the synthetic image is changed by the features"
+        report = self.report(make(TINTO), synthetic_frame(20, 8, 915))
+        self.assertEqual(label(report), plain)
+        summary = report.supports["summary"]
+        summary.loc[summary["domain"] == "J", "quality"] = "lower_bound"
+        self.assertEqual(label(report), plain + " (at least)")
+        report = self.report(make(Combination), synthetic_frame(20, 8, 915))
+        self.assertEqual(label(report), plain + ", in at least one channel")
+
+    def test_what_a_pixel_means(self):
+        def means(method):
+            return next(
+                text for head, text, _ in _document_text.METHODS[method]
+                if head == _document_text.MEANS
+            )
+
+        for method in ("DeepInsight", "Fotomics"):
+            self.assertEqual(
+                means(method),
+                "One feature, or the average of those that share it, weighted by relevance "
+                "with the option `group_method='rev'`.",
+            )
+        self.assertEqual(
+            means("BarGraph"),
+            "Part of the bar of one feature, which is longer when the value is larger.",
+        )
+        self.assertEqual(means("BIE"), "One bit of the number, which is stored with 32 or 64 bits.")
+        self.assertEqual(
+            means("FeatureWrap"),
+            "Eight bits, which can belong to more than one feature. Each feature is cut into "
+            "intervals, learned in `fit`, and its bits say in which one the value falls.",
+        )
+
+    def test_the_limits_of_relocation(self):
+        base = _practices_text.BP1_LIMITS_RELOCATION
+        self.assertEqual(
+            base,
+            "Relocation gave better results in most of our comparisons on development data, "
+            "but not in every dataset or architecture. Compare both options with validation "
+            "data.",
+        )
+        self.assertEqual(_practices._relocation_limits("TINTO"), base)
+        self.assertEqual(
+            _practices._relocation_limits("Fotomics"),
+            base + " Fotomics was not compared with its default settings.",
+        )
+
+    def test_the_replaced_sentences_are_gone(self):
+        def strings(value):
+            if isinstance(value, str):
+                yield value
+            elif isinstance(value, dict):
+                for item in value.values():
+                    yield from strings(item)
+            elif isinstance(value, (tuple, list)):
+                for item in value:
+                    yield from strings(item)
+
+        texts = [
+            text for module in (_practices_text, _document_text)
+            for name, value in vars(module).items() if not name.startswith("__")
+            for text in strings(value)
+        ]
+        for old in (
+            "A model cannot learn from a feature", "no later layer can tell them apart",
+            "The collision rate must be 0", "No feature may be lost",
+            "one very large feature changes the", "always means the same value",
+            "gave similar accuracy", "It affects the extreme cases", "by construction",
+            "If no feature has a neighbor", "No cluster should have",
+            "one number for each pixel", "similar features are close.",
+            "could have been placed anywhere", "whose length is the value",
+            "as the computer stores it", "takes about 30 seconds at most",
+            "two or three pages", "Neighboring pixels are alike when", "97 of " + "132",
+        ):
+            with self.subTest(old):
+                self.assertEqual([text for text in texts if old in text], [])
+
+
+# ----------------------------------------------------------------- the notes of CLUSTERS
+
+
+class ClusterNoteTests(Base):
+    MIXED = dict(algorithm="mixMethod")
+    CASES = (  # settings, one pixel, several, every pixel is a latent factor
+        (dict(), "cluster", "clusters", False),
+        (dict(algorithm="factor"), "latent factor", "latent factors", True),
+        (dict(MIXED, ensamMethod=["kmeans", "factor"]),
+         "cluster or factor", "clusters or factors", False),
+        (dict(MIXED, ensamMethod=["kmeans", "gaussianMix"]), "cluster", "clusters", False),
+        (dict(MIXED, ensamMethod=["factor"]), "latent factor", "latent factors", True),
+    )
+
+    def separated(self, report):
+        """The notes of a report whose changed pixels do not touch each other."""
+        summary = report.supports["summary"]
+        summary.loc[summary["domain"] == "J", "edges"] = 0
+        return notes(report)
+
+    def test_the_pixels_are_not_features(self):
+        frame = synthetic_frame(60, 8, 921)
+        for settings, thing, things, factors in self.CASES:
+            with self.subTest(**settings):
+                found = self.separated(self.report(make(Clusters, **settings), frame))
+                note = found["BP11"]
+                self.assertEqual(note["title"], f"Flips and rotations move the {things}")
+                self.assertEqual(
+                    note["problem"],
+                    f"In these synthetic images the position says which {thing} a pixel is.",
+                )
+                self.assertTrue(note["how_it_happens"].endswith(
+                    f"Here, the flip puts the value of one {thing} in the place of another."
+                ))
+                self.assertTrue(
+                    note["why_it_matters"].endswith(f"In a crop, some {things} disappear.")
+                )
+                note = found["BP6"]
+                self.assertTrue(note["why_it_helps"].startswith(
+                    f"A saved encoder always puts the same {thing} in the same pixel. The audits"
+                ))
+                self.assertEqual(
+                    note["how_it_happens"],
+                    _practices_text.BP6_HOW_FACTORS if factors
+                    else _practices_text.BP6_HOW["Clusters"],
+                )
+                self.assertNotIn("BP4", found)
+
+    def test_kde_keeps_the_texts_of_the_features(self):
+        model = Clusters(problem="unsupervised", algorithm="kde", metric="euclidean")
+        found = self.separated(self.report(model, synthetic_frame(60, 8, 922)))
+        note = found["BP11"]
+        self.assertEqual(note["title"], _practices_text.BP11_TITLE)
+        self.assertEqual(note["problem"], _practices_text.BP11_PROBLEM)
+        self.assertEqual(note["how_it_happens"], _practices_text.BP11_HOW)
+        self.assertEqual(note["why_it_matters"], _practices_text.BP11_WHY)
+        self.assertEqual(found["BP6"]["why_it_helps"], _practices_text.BP6_HELPS)
+        self.assertIn("BP4", found)
+
+
+class CorrelatedTests(Base):
+    def what_to_do(self, model):
+        frame = synthetic_frame(20, 8, 923, target=True)
+        report = analyze(fit(model, frame), frame.drop(columns="label"))
+        return notes(report)["BP6"]["what_to_do"]
+
+    def test_bie_has_no_seed(self):
+        self.assertEqual(
+            self.what_to_do(make(BIE, problem="classification")),
+            "Fix the column order, and save the fitted encoder.",
+        )
+
+    def test_supertml_keeps_the_seed(self):
+        require_arial(self, SuperTML)
+        model = make(SuperTML, problem="classification", feature_importance=True)
+        self.assertEqual(self.what_to_do(model), _practices_text.BP6_TRY_TARGET)
+
+
+class OverviewLegendTests(Base):
+    def test_the_legend_is_under_the_numbers_of_the_axis(self):
+        frame = synthetic_frame(20, 3, 924)
+        for grid in ((13, 32), (20, 20), (32, 4)):
+            with self.subTest(grid):
+                report = analyze(fit(Drawn(THREE_CELLS, grid), frame), frame)
+                panel = report.plot()["domains"]
+                figure = panel.figure
+                figure.canvas.draw()
+                renderer = figure.canvas.get_renderer()
+                legend = panel.get_legend().get_window_extent(renderer)
+                numbers = [
+                    label.get_window_extent(renderer)
+                    for label in panel.get_xticklabels() if label.get_text()
+                ]
+                self.assertTrue(numbers)
+                self.assertFalse(any(legend.overlaps(box) for box in numbers))
+                self.assertLess(legend.y1, min(box.y0 for box in numbers))
+                self.assertGreaterEqual(legend.y0, 0.0)  # inside the figure
+
+
+# ----------------------------------------------------------------- an overview of one color
+
+SHOWS = "On the left, what each pixel is. On the right, how many features change it."
+BOTH = (
+    "both maps have a single color. In this check, every pixel is changed by {} and varies "
+    "between these rows, so none is empty or constant."
+)
+LEFT = (
+    "the map on the left has a single color. In this check, every pixel is changed by some "
+    "feature and varies between these rows, so none is empty or constant."
+)
+NORMAL = "This is normal in CLUSTERS, because each pixel depends on all the features at once."
+
+
+class OneColorOverviewTests(Base):
+    def clusters(self, **settings):
+        return self.report(make(Clusters, **settings), synthetic_frame(40, 8, 934))
+
+    def mixed(self):
+        return self.clusters(algorithm="mixMethod", ensamMethod=["kmeans", "gaussianMix"])
+
+    def added(self, report):
+        """What the caption of the figure adds to its two sentences; the figure is there."""
+        captions = [
+            block[3] for block in _document.build(report, figures=True)
+            if block[0] == "figure" and block[1][0][0] == "overview"
+        ]
+        self.assertEqual(len(captions), 1)
+        self.assertTrue(captions[0].startswith(SHOWS))
+        return captions[0][len(SHOWS):]
+
+    def count_everywhere(self, report, number):
+        report.supports["multiplicity"] = np.full_like(report.supports["multiplicity"], number)
+
+    def count_one_less_somewhere(self, report):
+        changed = report.supports["multiplicity"].copy()
+        changed[0, 0] -= 1
+        report.supports["multiplicity"] = changed
+
+    def constant_everywhere(self, report):
+        masks = dict(report.supports["masks"])
+        masks["V"] = np.zeros_like(masks["V"])
+        report.supports["masks"] = masks
+
+    def test_every_feature_changes_every_cluster(self):  # cases 1 and 2
+        report = self.clusters()  # 4 clusters in (2, 2): every pixel holds one
+        sentence = f" Here {BOTH.format('8 features')} {NORMAL}"
+        self.assertEqual(self.added(report), sentence)
+        folder = self.folder("one-color")
+        folder.mkdir()
+        written = report.save(folder / "r.html").read_text(encoding="utf-8")
+        self.assertIn(f"{SHOWS}{sentence} <b>Why it matters.</b>", written)
+        written = report.save(folder / "r.md").read_text(encoding="utf-8")
+        self.assertIn(f"at once. **Why it matters.**", written)
+        self.assertTrue((folder / "r_files" / "overview.png").is_file())
+        self.assertTrue(report.save(folder / "r.pdf").is_file())
+
+        for detail in ("full", "basic"):
+            self.assertNotIn("single color", report.to_text(detail=detail))
+        written = report.save(folder / "b.html", detail="basic").read_text(encoding="utf-8")
+        self.assertNotIn("single color", written)
+        panels = report.plot()
+        for name in ("domains", "multiplicity"):
+            self.assertEqual(len(panels[name].images), 1, name)
+
+    def test_not_every_feature_changes_every_cluster(self):  # case 1
+        report = self.clusters()
+        self.count_everywhere(report, 7)  # written by hand: 7 of the 8 features
+        self.assertEqual(self.added(report), f" Here {BOTH.format('7 features')}")
+
+    def test_kde_has_one_feature_in_each_pixel(self):  # case 1
+        model = Clusters(problem="unsupervised", algorithm="kde", image_size=(2, 4))
+        report = self.report(model, synthetic_frame(40, 8, 935))
+        self.assertEqual(self.added(report), f" Here {BOTH.format('1 feature')}")
+
+    def test_an_uneven_count(self):  # case 3
+        report = self.clusters()
+        self.count_one_less_somewhere(report)  # by hand: every pixel is still of one class
+        self.assertEqual(self.added(report), f" Here {LEFT}")
+
+    def test_nothing_is_added_otherwise(self):  # case 4
+        self.assertEqual(self.added(self.clusters(n_clusters=3)), "")  # one pixel is free
+        report = self.clusters()
+        self.constant_everywhere(report)  # by hand: one class that is not S
+        self.assertEqual(self.added(report), "")
+
+    def test_several_channels_name_the_one_drawn(self):
+        where = " In channel R,"
+        self.assertEqual(
+            self.added(self.mixed()), f"{where} {BOTH.format('8 features')} {NORMAL}"
+        )
+        report = self.mixed()
+        self.count_everywhere(report, 7)
+        self.assertEqual(self.added(report), f"{where} {BOTH.format('7 features')}")
+        report = self.mixed()
+        self.count_one_less_somewhere(report)
+        self.assertEqual(self.added(report), f"{where} {LEFT}")
+        report = self.mixed()
+        self.constant_everywhere(report)
+        self.assertEqual(self.added(report), "")
+
+
+class AverageLegendTests(Base):
+    def test_not_computed_is_under_the_numbers_of_the_axis(self):
+        frame = synthetic_frame(20, 3, 936)
+        for grid in ((13, 32), (20, 20), (32, 4)):
+            with self.subTest(grid):
+                report = analyze(fit(Drawn(THREE_CELLS, grid), frame), frame)
+                for name in ("mean", "std"):
+                    changed = report.average[name].copy()
+                    changed[0, 0] = np.nan  # written by hand: a value that was not computed
+                    report.average[name] = changed
+                panels = report.plot_average()
+                figure = panels[0].figure
+                figure.canvas.draw()
+                renderer = figure.canvas.get_renderer()
+                for panel in panels:
+                    legend = panel.get_legend().get_window_extent(renderer)
+                    numbers = [
+                        label.get_window_extent(renderer)
+                        for label in panel.get_xticklabels() if label.get_text()
+                    ]
+                    self.assertTrue(numbers)
+                    self.assertFalse(any(legend.overlaps(box) for box in numbers))
+                    self.assertLess(legend.y1, min(box.y0 for box in numbers))
+                    self.assertGreaterEqual(legend.y0, 0.0)  # inside the figure
+
+
+# ----------------------------------------------------------------- images that are not square
+
+
+class NonSquareTests(Base):
+    WIDE = ((2, 4), (1, 8), (8, 1))
+    CLUSTERS = (  # settings, image sizes
+        (dict(n_clusters=8), WIDE),
+        (dict(algorithm="kmedoids", n_clusters=8), WIDE),
+        (dict(algorithm="gaussianMix", n_clusters=8), WIDE),
+        (dict(algorithm="aggloKNN", n_clusters=8, random_seed=None), WIDE),
+        (dict(algorithm="factor", n_clusters=6), ((2, 3),)),
+        (dict(algorithm="mixMethod", ensamMethod=["kmeans", "gaussianMix"], n_clusters=8),
+         ((2, 4),)),
+        (dict(algorithm="mixMethod", ensamMethod=["kmeans", "factor"], n_clusters=8),
+         ((2, 4),)),
+        (dict(n_clusters=7), ((2, 4),)),  # one pixel is free
+    )
+
+    def draw(self, report, shape):
+        """Every report and every figure that applies, written and drawn."""
+        self.assertEqual(tuple(report.contract["canvas"]), shape)
+        folder = self.folder("shape")
+        folder.mkdir()
+        for detail in ("full", "basic"):
+            for suffix in (".html", ".md", ".pdf"):
+                target = folder / f"{detail}{suffix}"
+                self.assertTrue(report.save(target, detail=detail).is_file())
+        report.plot()
+        report.plot_pixels()
+        for reason, figure in (
+            (_figures.average_reason, report.plot_average),
+            (_figures.similarity_reason, report.plot_similarity),
+            (_figures.semivariogram_reason, report.plot_semivariogram),
+            (_figures.clusters_reason, report.plot_clusters),
+        ):
+            if reason(report) is None:
+                figure()
+        for number in plt.get_fignums():
+            plt.figure(number).canvas.draw()
+        plt.close("all")
+
+    def test_clusters(self):
+        frame = synthetic_frame(60, 10, 931)
+        for settings, shapes in self.CLUSTERS:
+            for shape in shapes:
+                with self.subTest(shape=shape, **settings):
+                    model = make(Clusters, image_size=shape, **settings)
+                    self.draw(self.report(model, frame), shape)
+
+    def test_clusters_kde(self):
+        model = Clusters(problem="unsupervised", algorithm="kde", image_size=(2, 4))
+        self.draw(self.report(model, synthetic_frame(60, 8, 932)), (2, 4))
+
+    def test_the_shape_only_folds_the_pixels(self):
+        frame = synthetic_frame(60, 10, 931)
+        found = []
+        for height, width in self.WIDE:
+            model = fit(make(Clusters, n_clusters=8, image_size=(height, width)), frame)
+            images = model.transform_to_arrays(frame)
+            table = analyze(model, frame).pixel_map()
+            position = table["row"].to_numpy() * width + table["column"].to_numpy()
+            table = table.iloc[np.argsort(position)]
+            found.append((
+                images.reshape(len(frame), -1),
+                table[["entity_id", "n_samples"]].values.tolist(),
+            ))
+        for flat, pixels in found[1:]:
+            np.testing.assert_array_equal(flat, found[0][0])
+            self.assertEqual(pixels, found[0][1])
+
+    def test_supertml(self):
+        require_arial(self, SuperTML)
+        model = make(SuperTML, image_size=(64, 96))  # equal fonts (EF)
+        self.draw(self.report(model, synthetic_frame(20, 8, 933)), (64, 96))
+
+    def test_featurewrap(self):
+        model = make(FeatureWrap, image_size=(4, 16))  # bins=4
+        self.draw(self.report(model, synthetic_frame(20, 8, 933)), (4, 16))
 
 
 if __name__ == "__main__":

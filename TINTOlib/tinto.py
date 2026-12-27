@@ -140,8 +140,8 @@ class TINTO(MappingMethod):
     relocate : {'lsa', 'greedy'} or None, keyword-only, optional
         By default, TINTO, DeepInsight and Fotomics now relocate features so that no two of them
         share a pixel, using an exact assignment solver (``relocate='lsa'``), whenever the
-        configuration and the data allow it. Relocation improved development-set performance in
-        most of our comparisons (97 of 132), but not in every dataset or architecture. The
+        configuration and the data allow it. Relocation gave better results in most of our
+        comparisons on development data, but not in every dataset or architecture. The
         comparisons used 20x20 and no blur, with PCA in TINTO and DeepInsight; Fotomics was
         evaluated with MinMax scaling and ``outliers_treatment='max/min'``, not with its defaults
         (LogScaler and ``'zero'``). Use ``relocate=None`` to reproduce the original method. In

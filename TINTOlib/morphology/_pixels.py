@@ -45,6 +45,10 @@ _WRAP = 60  # characters of a line of a title in the figure of the saved report
 _SAMPLE_PILOT = 1000  # rows that time the count of the samples of each cluster
 _TIME = "estimated_time_above_max_seconds"
 _TOO_MANY = "too many to label: use report.pixel_map()"
+_BLUR_TITLE = "Where each feature has its center"
+# the legend of the pixels of the features, without and with blur
+_LEGEND = ("one feature", "several features", "no feature")
+_LEGEND_BLUR = ("center of one feature", "center of several features", "center of no feature")
 _BLUR_NOTE = "each feature is centered here; blur also changes the pixels around it"
 _SOME_TOO_MANY = "some pixels hold too many features to write: use report.pixel_map()"
 _NOT_NUMBERED = "not every region is numbered: use report.pixel_map()"
@@ -61,7 +65,7 @@ def _place(channel, row, column, holds, features=(), *, height=1, width=1, entit
     }
 
 
-def build(encoder, contract, frame, max_seconds=None):
+def build(encoder, contract, frame, max_seconds=None, out_of_time=False):
     """The layout of the report. ``frame``: all the TRAIN rows, with the columns of ``fit``.
 
     Keys: ``channels``, ``places``, ``pairs`` (channels whose cells are pairs of features,
@@ -86,7 +90,7 @@ def build(encoder, contract, frame, max_seconds=None):
     if method in MAPPING_METHODS or (method == "Clusters" and contract.variant == "kde"):
         _from_coordinates(contract, layout)
     elif method == "Clusters":
-        _from_entities(encoder, contract, frame, layout, max_seconds)
+        _from_entities(encoder, contract, frame, layout, max_seconds, out_of_time)
     elif method == "FeatureWrap":
         _from_bits(encoder, contract, layout)
     elif method == "SuperTML" and contract.variant == "VF":
@@ -114,7 +118,7 @@ def _from_coordinates(contract, layout):
         )
 
 
-def _from_entities(encoder, contract, frame, layout, max_seconds):
+def _from_entities(encoder, contract, frame, layout, max_seconds, out_of_time):
     try:
         table = encoder.get_entity_coordinates()
     except (RuntimeError, ValueError, TypeError):
@@ -126,7 +130,7 @@ def _from_entities(encoder, contract, frame, layout, max_seconds):
         int(channel): str(entries["channel_algorithm"].iloc[0])
         for channel, entries in table.groupby("channel", sort=True)
     }
-    counted = _samples(encoder, contract, algorithms, frame, layout, max_seconds)
+    counted = _samples(encoder, contract, algorithms, frame, layout, max_seconds, out_of_time)
     for entry in table.itertuples(index=False):
         channel = int(entry.channel)
         place = _place(
@@ -141,7 +145,7 @@ def _from_entities(encoder, contract, frame, layout, max_seconds):
     )
 
 
-def _samples(encoder, contract, algorithms, frame, layout, max_seconds):
+def _samples(encoder, contract, algorithms, frame, layout, max_seconds, out_of_time):
     """``{channel: {entity: rows}}`` for the channels whose model assigns rows to clusters.
 
     All the rows count. With more than 1000, the time is measured on 1000 and scaled, and
@@ -149,6 +153,9 @@ def _samples(encoder, contract, algorithms, frame, layout, max_seconds):
     """
     chosen = {c: a for c, a in algorithms.items() if a in _WITH_SAMPLES}
     if not chosen:
+        return {}
+    if out_of_time:
+        layout["samples_reason"] = _TIME
         return {}
     mix = contract.variant == "mixMethod"
 
@@ -333,7 +340,11 @@ def plot_pixels(report, layout, *, channel=None, new_figure, max_size=None):
     name = layout["channels"][index]
     names = [_escape(short(label)) for label in report.features["feature"]]
     contract = report.contract
-    title = "What each pixel holds - " + _plot.method_title(contract)
+    blur = contract["blur"]
+    heading = "What each pixel holds"
+    if blur is not None and blur["active"]:
+        heading = _BLUR_TITLE
+    title = f"{heading} - {_plot.method_title(contract)}"
     if len(layout["channels"]) > 1:
         title += f" - channel {name}"
     if max_size:
@@ -608,7 +619,7 @@ def _place_figure(new_figure, report, layout, places, names, title, max_width, m
     notes = []
     if high < shape[0] or wide < shape[1]:
         notes.append(
-            f"rows {top}-{bottom}, columns {left}-{right} of a {shape[0]}x{shape[1]} canvas"
+            f"rows {top}-{bottom}, columns {left}-{right} of a {shape[0]}x{shape[1]} synthetic image"
         )
     if counted:
         notes.append(f"TRAIN samples assigned to the cluster of each pixel "
@@ -634,12 +645,16 @@ def _place_figure(new_figure, report, layout, places, names, title, max_width, m
         )
     handles = []
     if of_features:
+        blur = report.contract["blur"]
+        one, several, none = (
+            _LEGEND_BLUR if blur is not None and blur["active"] else _LEGEND
+        )
         shared = [len(p["feature_index"]) > 1 for p in places]
         if not all(shared):
-            handles.append(Patch(color=_ONE, label="one feature"))
+            handles.append(Patch(color=_ONE, label=one))
         if any(shared):
-            handles.append(Patch(color=_SHARED, label="several features"))
-        kind = "no feature"
+            handles.append(Patch(color=_SHARED, label=several))
+        kind = none
     else:
         kind = "no " + holds
         if colors is None:

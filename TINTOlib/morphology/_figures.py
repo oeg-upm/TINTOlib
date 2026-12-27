@@ -102,8 +102,12 @@ def average(report, new_figure, *, channel=None):
             )
             panel.legend(
                 handles=[Patch(color=_ORANGE, label="not computed")], frameon=False,
-                fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.08),
+                fontsize=8, loc="upper center", bbox_to_anchor=(0.5, 0),
+                bbox_transform=_plot.under_the_numbers(panel),
             )
+            # As in the overview: the layout does not always settle, and the legend would end
+            # at the edge of the figure.
+            figure.get_layout_engine().set(h_pad=0.12)
         panel.set_xticks(_plot.integer_ticks(0, data.shape[1] - 1))
         panel.set_yticks(_plot.integer_ticks(0, data.shape[0] - 1))
         panel.tick_params(length=0)

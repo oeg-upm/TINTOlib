@@ -61,7 +61,7 @@ REASONS = {
     "influence_observed": ("the synthetic image changes with it", None),
     "invalid_records": ("its test records could not be drawn", None),
     "overwritten": ("another feature takes its pixel", None),
-    "zero_bar_height": ("the canvas leaves no height for the bars", None),
+    "zero_bar_height": ("the image size leaves no height for the bars", None),
     "single_interval_at_fit": ("it was constant when the encoder was fitted", None),
     "unknown": ("no change was observed", None),
     "possible_maximum_masking": ("a larger neighbor may hide it", None),
