@@ -157,6 +157,13 @@ class Clusters(AbstractImageMethod):
         ``fit`` and does not change in ``transform``. It does not change how
         ``n_clusters='auto'`` or a list of candidates picks K. It is geometry only; no
         metric is optimised.
+    target : int or str, keyword-only, optional
+        Column to predict: its position (Python indexing, so ``0`` is the first
+        column and ``-1`` the last) or its exact name. Default is ``-1``, the last
+        column. An integer is always a position, also when the column names are
+        integers. The column is removed from the features before preprocessing.
+        Not used with ``problem='unsupervised'``, where every column is a feature.
+        Changing it after ``fit`` requires fitting again.
     """
     
     ALGORITHMS = {"kmeans", "gaussianMix", "aggloKNN", "mixMethod", "kde", "kmedoids", "factor"}
@@ -204,6 +211,7 @@ class Clusters(AbstractImageMethod):
         format = default_format,
         npy_dtype = default_npy_dtype,
         image_size = "default",
+        target: Union[int, str] = -1,
         
     ):
         checked_size = check_image_size(image_size, "Clusters")
@@ -465,7 +473,7 @@ class Clusters(AbstractImageMethod):
             raise ValueError(
                 f"Invalid npy_dtype {npy_dtype!r}. Allowed values are: {self.NPY_DTYPES}"
             )
-        super().__init__(problem=problem, verbose=verbose, format=format)
+        super().__init__(problem=problem, verbose=verbose, format=format, target=target)
         if npy_dtype == "float64" and self.format == constants.png_format:
             raise ValueError(
                 "npy_dtype='float64' is only valid when format='npy' or format='both'"
@@ -1676,6 +1684,8 @@ class Clusters(AbstractImageMethod):
         self._fitted = bool(fitted)
         self._fit_transformer_type = norm_s["_fit_transformer_type"] if bool(fitted) else None
         self._fit_feature_labels = norm_s["_fit_feature_labels"] if bool(fitted) else None
+        for key in ("target", "_fit_target", "_fit_target_label"):
+            setattr(self, key, norm_s[key])
         self._fit_cluster_mode = loaded_fit_cluster_mode if bool(fitted) else None
         self.npy_dtype = loaded_npy_dtype
         # States saved before image_size are square and must stay so, also on refit.

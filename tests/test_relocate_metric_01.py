@@ -1293,10 +1293,10 @@ class RelocateMetricEncoderTests(_EncoderFixtures):
         import inspect
 
         expected = {
-            TINTO: ["png_clip", "relocate", "relocate_metric", "image_size"],
-            ParamImageMethod: ["png_clip", "relocate_metric"],
-            DeepInsight: ["png_clip", "relocate_metric", "image_size"],
-            Fotomics: ["png_clip", "relocate_metric", "image_size"],
+            TINTO: ["png_clip", "relocate", "relocate_metric", "image_size", "png_channels", "target"],
+            ParamImageMethod: ["png_clip", "relocate_metric", "png_channels", "target"],
+            DeepInsight: ["png_clip", "relocate_metric", "image_size", "png_channels", "target"],
+            Fotomics: ["png_clip", "relocate_metric", "image_size", "png_channels", "target"],
         }
         for cls, names in expected.items():
             with self.subTest(cls=cls.__name__):

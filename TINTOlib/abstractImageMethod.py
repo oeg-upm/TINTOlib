@@ -1,11 +1,13 @@
 # Standard library imports
+import contextvars
+import copy
 import os
 from pathlib import Path
 import pickle
 import stat
 from abc import ABC, abstractmethod
 import warnings
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 
 # Third-party library imports
 import numpy as np
@@ -25,18 +27,47 @@ default_problem = constants.classification  # Define the type of task [classific
 default_verbose = False         # Verbose: if True, shows the compilation text
 default_hyperparameters_filename = 'objs.pkl'
 default_format=constants.png_format
+default_target = -1  # Column to predict: the last one
+
+# Whether the fits being made must not print their summary (see _silent_fits).
+_SUMMARY_SILENCED = contextvars.ContextVar("tintolib_summary_silenced", default=False)
+
+
+@contextmanager
+def _silent_fits():
+    """Fits made inside print no summary: for the encoders that TINTOlib fits on its own.
+
+    A context and not ``report=False``: an encoder can override ``fit(self, data)``.
+    """
+    token = _SUMMARY_SILENCED.set(True)
+    try:
+        yield
+    finally:
+        _SUMMARY_SILENCED.reset(token)
+
+
+def _listed(names) -> str:
+    """Up to ten names for an error message."""
+    text = ", ".join(repr(name) for name in names[:10])
+    return text + (f" and {len(names) - 10} more" if len(names) > 10 else "")
+
 
 class AbstractImageMethod(ABC):
     """
     Abstract class that other classes must inherit from and implement abstract methods.
     Provides utility methods for saving/loading hyperparameters and data transformations.
+
+    ``target`` (keyword-only, default ``-1``) is the column to predict: its position
+    (Python indexing) or its exact name. It is not used with ``problem='unsupervised'``.
     """
     def __init__(
         self,
         problem: Optional[str],
         verbose: Optional[bool],
         transformer=None,
-        format=default_format
+        format=default_format,
+        *,
+        target: Union[int, str] = default_target,
     ):
         # Validate `problem`
         if problem is None:
@@ -55,6 +86,7 @@ class AbstractImageMethod(ABC):
             raise TypeError(f"verbose must be of type bool (got {type(verbose)})")
 
         self._validate_format(format)
+        target = self._validate_target(target)
 
         self.transformer=transformer
         self.problem = problem
@@ -62,7 +94,69 @@ class AbstractImageMethod(ABC):
         self._fitted = False # Tracks if fit has been called
         self._fit_transformer_type = None
         self._fit_feature_labels = None  # TRAIN feature names, in order
+        self._fit_target = None  # ``target`` used by fit; None when it does not apply
+        self._fit_target_label = None  # name of that column, only for error messages
         self.format=format
+        self.target = target
+
+    @staticmethod
+    def _validate_target(value: Any) -> Union[int, str]:
+        """Return ``target`` as a Python ``int`` (a position) or ``str`` (an exact name)."""
+        if isinstance(value, str):
+            return str.__str__(value)
+        if isinstance(value, (int, np.integer)) and not isinstance(
+            value, (bool, np.bool_, np.timedelta64)
+        ):
+            return int(value)
+        raise TypeError(
+            "target must be an integer position or a column name of type str "
+            f"(got {type(value).__name__})."
+        )
+
+    def _uses_target(self) -> bool:
+        """Whether the problem type has a target column."""
+        return self.problem in (constants.classification, constants.supervised, constants.regression)
+
+    def _check_target_unchanged(self) -> None:
+        """Reject a ``target`` changed after ``fit``; unknown fitted values are not checked."""
+        fitted = getattr(self, "_fit_target", None)
+        if fitted is None or not self._uses_target():
+            return
+        current = self._validate_target(getattr(self, "target", default_target))
+        if current != fitted:
+            label = getattr(self, "_fit_target_label", None)
+            column = "" if label is None else f" (column {label!r})"
+            raise RuntimeError(
+                f"{type(self).__name__} was fitted with target={fitted!r}{column}, but target is now "
+                f"{current!r}. Fit again before transforming."
+            )
+
+    def _resolve_target_label(self, columns: pd.Index):
+        """Name of the target column, or ``ValueError`` if ``target`` does not select exactly one."""
+        target = self._validate_target(getattr(self, "target", default_target))
+        count = len(columns)
+        if isinstance(target, int):
+            if not -count <= target < count:
+                raise ValueError(f"target={target} is out of range: the data has {count} columns.")
+            label = columns[target]
+            # get_loc gives an integer only for a unique name; ``drop`` removes every match.
+            repeated = not isinstance(columns.get_loc(label), (int, np.integer))
+        else:
+            matches = sum(1 for name in columns if isinstance(name, str) and name == target)
+            if matches == 0:
+                raise ValueError(f"target={target!r} is not a column of the data.")
+            label = target
+            repeated = matches > 1
+        if repeated:
+            raise ValueError(
+                f"The name of the target column, {label!r}, is repeated in the data; "
+                "give the target column a unique name."
+            )
+        if count < 2:
+            raise ValueError(
+                f"The data must have at least one feature column besides the target {label!r}."
+            )
+        return label
 
     @staticmethod
     def _format_transformer_type(transformer: Any) -> Optional[str]:
@@ -85,6 +179,8 @@ class AbstractImageMethod(ABC):
     def _reset_private_fit_state(self) -> None:
         self._fit_transformer_type = None
         self._fit_feature_labels = None
+        self._fit_target = None
+        self._fit_target_label = None
 
     def _legacy_fit_feature_labels(self):
         """Feature names, in fit order, that a state saved before 1.4.3 already holds; or None."""
@@ -115,18 +211,14 @@ class AbstractImageMethod(ABC):
         if self._accepts_feature_order(expected, received):
             return
 
-        def listed(names):
-            text = ", ".join(repr(name) for name in names[:10])
-            return text + (f" and {len(names) - 10} more" if len(names) > 10 else "")
-
         expected_set, received_set = set(expected), set(received)
         missing = [name for name in expected if name not in received_set]
         unexpected = [name for name in received if name not in expected_set]
         differences = []
         if missing:
-            differences.append(f"missing {listed(missing)}")
+            differences.append(f"missing {_listed(missing)}")
         if unexpected:
-            differences.append(f"unexpected {listed(unexpected)}")
+            differences.append(f"unexpected {_listed(unexpected)}")
         if not differences:
             if len(received) != len(expected):
                 differences.append("columns are repeated a different number of times")
@@ -138,10 +230,14 @@ class AbstractImageMethod(ABC):
                     "same names in a different order (first at position "
                     f"{position}: expected {expected[position]!r}, got {received[position]!r})"
                 )
+        target_label = getattr(self, "_fit_target_label", None)
+        hint = ""
+        if target_label is not None and target_label in unexpected:
+            hint = f" {target_label!r} was the target column of fit: check target and the column order."
         raise ValueError(
             f"{type(self).__name__} transform: the feature columns differ from those of fit "
             f"({len(expected)} in fit, {len(received)} now): {'; '.join(differences)}. "
-            "Pass the TRAIN feature columns, with the same names and in the same order."
+            f"Pass the TRAIN feature columns, with the same names and in the same order.{hint}"
         )
 
     def _resolve_post_fit_transformer_type(self, base_transformer_type: Optional[str]) -> Optional[str]:
@@ -192,7 +288,30 @@ class AbstractImageMethod(ABC):
         labels = raw.get("_fit_feature_labels")
         out["_fit_feature_labels"] = tuple(labels) if isinstance(labels, (tuple, list)) else None
 
+        out.update(self._normalize_loaded_target(raw, fitted=out["_fitted"]))
         return out
+
+    def _normalize_loaded_target(self, raw: dict, *, fitted: bool) -> dict:
+        """``target`` fields of a loaded state, never those of the receiver."""
+        def checked(key):
+            try:
+                return self._validate_target(raw[key])
+            except TypeError as exc:
+                raise _FittedStatePreMutationError(
+                    f"Invalid saved {type(self).__name__} state: {key!r}: {exc}"
+                ) from exc
+
+        target = checked("target") if "target" in raw else default_target
+        fit_target = checked("_fit_target") if raw.get("_fit_target") is not None else None
+        if not fitted:
+            fit_target = None
+        elif "target" not in raw and "_fit_target" not in raw:
+            # Saved before target existed: the target was the last column, of unknown name.
+            problem = raw["problem"] if "problem" in raw else getattr(self, "problem", None)
+            if problem in (constants.classification, constants.supervised, constants.regression):
+                fit_target = default_target
+        label = raw.get("_fit_target_label") if fit_target is not None else None
+        return {"target": target, "_fit_target": fit_target, "_fit_target_label": label}
 
     def _require_public_fitted(self) -> None:
         raw_fitted = getattr(self, "_fitted", False)
@@ -259,8 +378,17 @@ class AbstractImageMethod(ABC):
                 f"(subject to method capabilities); got {fmt!r}"
             )
 
+    def _active_capture(self):
+        """The in-memory batch of the running ``transform_to_arrays``, or None when writing files.
+
+        Only the private copy made by that method has the attribute.
+        """
+        return self.__dict__.get("_AbstractImageMethod__capture")
+
     def _prepare_export_destination(self, folder):
         self._validate_format(self.format)
+        if self._active_capture() is not None:
+            return folder  # nothing is written: only the checks of the configuration apply
         if self.format == constants.both_format:
             from TINTOlib.utils.image_io import _validate_non_symlink_ancestors
 
@@ -893,13 +1021,49 @@ class AbstractImageMethod(ABC):
         if self.verbose:
             print(f"Hyperparameters successfully loaded from {filename}.")
         
-    def fit(self, data):
+    @staticmethod
+    def _check_report(report):
+        if not isinstance(report, bool):
+            raise TypeError(f"report must be True or False (got {type(report).__name__})")
+
+    def _summary_rows(self, report, x):
+        """What the summary of this fit needs of ``x``, or None when none is printed."""
+        if (not report or os.environ.get("TINTOLIB_REPORT") == "0" or _SUMMARY_SILENCED.get()
+                or not self._supports_dual_export()):
+            return None
+        try:
+            from TINTOlib.morphology._summary import TrainingRows
+
+            # With a transformer the copy is made now; without one, when it is read.
+            return TrainingRows(x, copy_now=self.transformer is not None)
+        except Exception:  # a summary never interrupts a fit
+            return None
+
+    def _print_summary(self, rows):
+        """Print the summary of the fit that has just ended. ``rows``: of ``_summary_rows``."""
+        if rows is None:
+            return
+        try:
+            from TINTOlib.morphology._summary import print_summary
+
+            print_summary(self, rows)
+        except Exception:
+            pass
+
+    def fit(self, data, *, report=True):
         """
         Fits the model to the tabular data.
 
         Parameters:
         - data: Path to CSV file or a pandas DataFrame containing data and targets.
+        - report: bool, default True. When the fit ends, a summary of the morphology report
+          of the TRAIN features is printed: what your synthetic images hold, what to look at
+          before you train and the code of the complete report. It has a limit of about 30
+          seconds; a step that has already started is not cut short, so it can take somewhat
+          longer. It changes neither the encoder nor any file. ``report=False``, or the
+          environment variable ``TINTOLIB_REPORT=0``, removes it.
         """
+        self._check_report(report)
         # A failed refit must never leave an earlier learned mapping usable.
         self._fitted = False
         self._reset_private_fit_state()
@@ -908,6 +1072,8 @@ class AbstractImageMethod(ABC):
             dataset = self._load_data(data)
             x, y = self._split_features_targets(dataset)
             feature_labels = tuple(x.columns)
+            fit_target, fit_target_label = self._target_record(y)
+            rows = self._summary_rows(report, x)  # before the transformer can change them
             # Transform features if required
             fit_tr_type = None
             if self.transformer!=None:
@@ -919,10 +1085,12 @@ class AbstractImageMethod(ABC):
             self._fitAlg(x, y)
             self._fit_transformer_type = self._resolve_post_fit_transformer_type(fit_tr_type)
             self._fit_feature_labels = feature_labels
+            self._fit_target, self._fit_target_label = fit_target, fit_target_label
             self._fitted = True  # Mark as fitted
             self.__update_progress_bar(progress=80, text='Fit process completed')
             if self.verbose:
                 self._write_message("Fit process completed.")
+        self._print_summary(rows)
 
     def transform(self, data, folder):
         """
@@ -931,11 +1099,14 @@ class AbstractImageMethod(ABC):
         Parameters:
         - data: Path to CSV file or a pandas DataFrame containing data and targets.
           Its feature columns must be those of ``fit``, with the same names and order;
-          otherwise ``ValueError`` is raised before anything is written.
+          otherwise ``ValueError`` is raised before anything is written. The target column
+          may have another name or position if ``target`` still selects it. Changing
+          ``target`` after ``fit`` raises ``RuntimeError``.
         - folder: Path to folder where the images will be saved.
         """
         if not self._fitted:
             raise RuntimeError(constants.untrained_model_message)
+        self._check_target_unchanged()
         folder = self._prepare_export_destination(folder)
         with (tqdm(total=100) if self.verbose==True else nullcontext()) as self.bar :
             self.__imgs_routes=[]
@@ -970,15 +1141,21 @@ class AbstractImageMethod(ABC):
             self.__update_progress_bar(progress=(100-self.__progress), text=constants.images_generated_message)
             self._write_message("Transform process completed.")
 
-    def fit_transform(self, data, folder):
+    def fit_transform(self, data, folder, *, report=True):
         """
         Fits the model to the tabular data and then generate and saves the synthetic images in the specified folder.
         
         Parameters:
         - data: Path to CSV file or a pandas DataFrame containing data and targets.
         - folder: Path to folder where the images will be saved.
+        - report: bool, default True. When the images are written, a summary of the
+          morphology report of the TRAIN features is printed: what your synthetic images
+          hold, what to look at before you train and the code of the complete report. It has
+          a limit of about 30 seconds; a step that has already started is not cut short, so
+          it can take somewhat longer. It changes neither the encoder nor any file.
+          ``report=False``, or the environment variable ``TINTOLIB_REPORT=0``, removes it.
         """
-
+        self._check_report(report)
 
         # Invalidate previous fitted state before any new fit-transform attempt.
         self._fitted = False
@@ -998,7 +1175,9 @@ class AbstractImageMethod(ABC):
             x, y = self._split_features_targets(dataset)
             x_original = x
             feature_labels = tuple(x.columns)
+            fit_target, fit_target_label = self._target_record(y)
             self.bar_transform_step=(70/x.shape[0])
+            rows = self._summary_rows(report, x)  # before the transformer can change them
 
             # Transform features if required
             fit_tr_type = None
@@ -1021,9 +1200,150 @@ class AbstractImageMethod(ABC):
                 raise
             self._fit_transformer_type = self._resolve_post_fit_transformer_type(fit_tr_type)
             self._fit_feature_labels = feature_labels
+            self._fit_target, self._fit_target_label = fit_target, fit_target_label
             self._fitted = True  # Mark as fitted after both operations
             self.__update_progress_bar(progress=(100-self.__progress), text=constants.images_generated_message)
             self._write_message("Fit-Transform process completed.")
+        self._print_summary(rows)
+
+    def transform_to_arrays(self, X, *, representation="native", max_batch_bytes=2 * 1024 ** 3):
+        """
+        Generate the synthetic images in memory and return them in one array.
+
+        Nothing is written to disk, the target is not needed and the encoder does not change,
+        apart from a transformer that changes itself (see Notes). Image ``i`` is the one of
+        row ``i`` of ``X``.
+
+        Parameters:
+        - X: pandas DataFrame with only the feature columns of ``fit``, in the same order.
+          Remove the target column first. File paths are not accepted. If a saved model does
+          not keep the feature names, the columns cannot be checked.
+          To get only some images, pass those rows: ``X.iloc[100:200]`` gives the images of
+          rows 100 to 199, and only those are drawn.
+        - representation: ``"native"`` (default) gives each image with the values, dtype and
+          shape of the NPY file that the same configuration writes with ``format="npy"``.
+          ``"exported"`` gives what ``load_image`` reads from the PNG file that this encoder
+          writes, so it follows ``cmap``, ``png_clip``, ``png_channels`` and ``zoom``. It
+          costs one PNG encoding and decoding per image, without drawing the image again, and
+          raises ``ValueError`` with ``format="npy"``, which produces no PNG.
+        - max_batch_bytes: limit in bytes of the returned array (default 2 GiB; ``None``
+          disables it), checked after drawing the first image and before reserving the batch.
+          It does not cover what some methods reserve before the first image: ``IGTD`` and
+          ``REFINED``, another copy of the batch in float64 without ``zoom``; ``Clusters``, the
+          whole batch in float64 even if the result is uint8; ``DeepInsight`` and ``Fotomics``,
+          the values of the occupied pixels.
+
+        Returns:
+        - numpy array of shape ``(n, H, W)`` or ``(n, H, W, C)``. With ``"exported"``, ``C`` is
+          4 in the seven methods that draw with Matplotlib (``TINTO``, ``IGTD``, ``REFINED``,
+          ``DeepInsight``, ``Fotomics``, ``BIE`` and ``FeatureWrap``), or 3 for RGB PNG images;
+          there is no channel axis with ``png_channels=1`` or other single-channel PNG images.
+
+        Differences with the files of ``transform``:
+        - Infinite values in ``X`` always raise ``ValueError``. On disk, ``BIE`` without a
+          transformer encodes them.
+        - An image with NaN or infinite values raises ``ValueError``, as with
+          ``format="both"``. On disk, the NPY of the five mapping methods and some PNG files
+          are still written.
+
+        Notes:
+        - ``TINTO`` with ``blur=True, submatrix=False, train_m=True`` draws each image over the
+          blur of the whole batch: the result depends on the rows passed together, and the
+          data cannot be split into blocks.
+        - ``Clusters``: the native dtype follows ``npy_dtype``. An encoder created with
+          ``format="png"`` only accepts ``"uint8"``, so its native images are uint8.
+        - The transformer is used as in ``transform``: it is not copied. One that is configured
+          to work on its own input (``copy=False``) can modify ``X``, and one that changes its
+          own state when it transforms (those of scikit-learn do not) changes here too and is
+          not safe with several threads.
+        - A class without ``format="both"`` support raises ``NotImplementedError``.
+        """
+        from TINTOlib.utils.image_io import _ImageCapture, _int
+
+        if not isinstance(representation, str):
+            raise TypeError(
+                f"representation must be of type str (got {type(representation).__name__})"
+            )
+        if representation not in ("native", "exported"):
+            raise ValueError(
+                f"representation must be 'native' or 'exported' (got {representation!r})"
+            )
+        if max_batch_bytes is not None:
+            max_batch_bytes = _int(max_batch_bytes, "max_batch_bytes", 1)
+        if not self._fitted:
+            raise RuntimeError(constants.untrained_model_message)
+        owner = type(self).__name__
+        if not self._supports_dual_export():
+            raise NotImplementedError(
+                f"{owner} does not support transform_to_arrays(): the class must declare "
+                "_supports_dual_export() and implement _img_to_files()."
+            )
+        if representation == "exported" and self.format == constants.npy_format:
+            raise ValueError(
+                f"representation='exported' needs PNG images, but this {owner} was created with "
+                "format='npy', which produces none; use representation='native' or create the "
+                "encoder with format='png' or format='both'."
+            )
+
+        # Everything below works on a shallow copy, so the encoder never changes, also on error,
+        # apart from a transformer that changes itself.
+        is_frame = isinstance(X, pd.DataFrame)
+        capture = _ImageCapture(X.shape[0] if is_frame else 0, representation, max_batch_bytes)
+        clone = copy.copy(self)
+        clone.__capture = capture
+        clone.verbose, clone.bar, clone.folder = False, None, None
+        clone._prepare_export_destination(None)  # with the format of the encoder
+        if not is_frame:
+            raise TypeError(
+                f"X must be a pandas DataFrame with the feature columns (got {type(X).__name__})"
+            )
+        if X.shape[0] == 0:
+            raise ValueError("X must have at least one row (got 0 rows)")
+        clone._check_only_features(X)
+
+        clone.problem, clone.format = constants.unsupervised, constants.both_format
+        dataset = clone._load_data(X)
+        clone._check_no_infinite_values(dataset)
+        x, _ = clone._split_features_targets(dataset)
+        if clone.transformer != None:
+            x = pd.DataFrame(clone.transformer.transform(x), columns=x.columns)
+        # Called from here, not from a helper: SuperTML-VF warns with a fixed stacklevel.
+        clone._transformAlg(x, None)
+        return capture.result(owner)
+
+    def _check_only_features(self, X: pd.DataFrame) -> None:
+        """Column check of ``transform_to_arrays``: it says how to remove the target column."""
+        expected = self._train_feature_labels()
+        if expected is not None and not pd.Index(list(expected)).equals(pd.Index(list(X.columns))):
+            known = set(expected)
+            extra = list(dict.fromkeys(name for name in X.columns if name not in known))
+            if extra:
+                target_label = getattr(self, "_fit_target_label", None)
+                target = ""
+                if target_label is not None and target_label in extra:
+                    target = f" {target_label!r} was the target column of fit."
+                names = f"[{_listed(extra)}]" if len(extra) <= 10 else "..."
+                raise ValueError(
+                    f"{type(self).__name__} transform_to_arrays: X has columns that are not features "
+                    f"of fit: {_listed(extra)}.{target} Pass only the feature columns, without the "
+                    f"target; for example, X.drop(columns={names})."
+                )
+        self._check_transform_features(X)
+
+    @staticmethod
+    def _check_no_infinite_values(dataset: pd.DataFrame) -> None:
+        """Reject infinite values, naming their columns."""
+        found = []
+        for position, name in enumerate(dataset.columns):
+            column = dataset.iloc[:, position]
+            if isinstance(column.dtype, np.dtype):
+                values = column.to_numpy()
+            else:  # pandas extension types
+                values = column.to_numpy(dtype=np.float64)
+            if values.dtype.kind in "fc" and np.isinf(values).any():
+                found.append(name)
+        if found:
+            raise ValueError(f"X has infinite values in these columns: {_listed(found)}")
 
     def _load_data(self, data: Union[str, pd.DataFrame]) -> pd.DataFrame:
         """
@@ -1049,15 +1369,23 @@ class AbstractImageMethod(ABC):
 
     def _split_features_targets(self, dataset: pd.DataFrame):
         """
-        Splits dataset into features and targets based on the problem type.
+        Splits dataset into features and targets based on the problem type and ``target``.
         """
-        if self.problem in [constants.classification,constants.supervised, constants.regression]:
-            x = dataset.drop(columns=dataset.columns[-1])
-            y = dataset[dataset.columns[-1]]
+        if self._uses_target():
+            label = self._resolve_target_label(dataset.columns)
+            x = dataset.drop(columns=label)
+            y = dataset[label]
         else:
             x = dataset
             y = None
         return x, y
+
+    def _target_record(self, y):
+        """``(target, name of its column)`` to store after a fit; ``(None, None)`` if not used."""
+        if not self._uses_target():
+            return None, None
+        target = self._validate_target(getattr(self, "target", default_target))
+        return target, getattr(y, "name", None)
 
     def __get_image_routes(self, y, num_image):
         """
@@ -1119,6 +1447,12 @@ class AbstractImageMethod(ABC):
             num_image: image number
 
         """
+        capture = self._active_capture()
+        if capture is not None:
+            png_file, npy_file = capture.new_files()
+            self._img_to_files(img_matrix, png_file, npy_file)
+            capture.store(num_image, png_file, npy_file, type(self).__name__)
+            return
         if self.format == constants.both_format:
             png_abs, npy_abs, png_rlt, npy_rlt = self.__get_dual_image_routes(y, num_image)
             self._img_to_files(img_matrix, png_abs, npy_abs)

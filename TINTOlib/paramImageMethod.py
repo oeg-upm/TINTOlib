@@ -12,6 +12,7 @@ from TINTOlib.utils.relocate_metric import (
 from TINTOlib.utils.relocate import (
     _DEFAULT_ALGORITHM_OPT,
     _canonical_feature_order,
+    _warn_canvas_too_small,
     normalize_param_relocate_and_opt,
 )
 from TINTOlib.mappingMethod import MappingMethod
@@ -97,6 +98,20 @@ class ParamImageMethod(MappingMethod):
            ``None`` with ``relocate`` inactive raises ``ValueError``. It is a fit
            setting, not a record of the layout: ``transform`` does not use it and
            changing it after ``fit`` changes nothing until the next ``fit``.
+       png_channels : None or 1, keyword-only, optional
+           Channels of the PNG files. ``None`` (default) writes the usual RGBA PNG. ``1``
+           writes an 8-bit single-channel PNG (mode ``L``) whose pixels are the R channel
+           of the usual one with the same settings. It needs a gray ``cmap`` such as
+           ``'gray'``; other colormaps and ``cmap=None`` raise ``ValueError``. It also
+           applies to the PNG of ``format='both'``; the NPY does not change. With
+           ``format='npy'`` it raises ``ValueError``.
+       target : int or str, keyword-only, optional
+           Column to predict: its position (Python indexing, so ``0`` is the first
+           column and ``-1`` the last) or its exact name. Default is ``-1``, the last
+           column. An integer is always a position, also when the column names are
+           integers. The column is removed from the features before preprocessing.
+           Not used with ``problem='unsupervised'``, where every column is a feature.
+           Changing it after ``fit`` requires fitting again.
        """
     def __init__(self,
             dim,
@@ -114,6 +129,8 @@ class ParamImageMethod(MappingMethod):
             *,
             png_clip: Optional[Union[Literal["auto"], Tuple[float, float]]] = None,
             relocate_metric=None,
+            png_channels: Optional[int] = None,
+            target: Union[int, str] = -1,
     ):
         if (assignment_method not in assigners_allowed):
             raise ValueError(f"Algorithm_rd parameter must be in {assigners_allowed}")
@@ -136,6 +153,8 @@ class ParamImageMethod(MappingMethod):
             zoom=zoom,
             cmap=cmap,
             png_clip=png_clip,
+            png_channels=png_channels,
+            target=target,
         )
         # Checked after every pre-existing configuration error and before any new state is stored.
         canonical_metric = normalize_relocate_metric(
@@ -178,15 +197,30 @@ class ParamImageMethod(MappingMethod):
             return constants.linear_sum_assigner
         return constants.linear_sum_assigner if self._relocate_admitted(x) else None
 
-    def _relocate_admitted(self, x) -> bool:
-        """Whether omitted relocation can be applied: at most one feature per pixel."""
+    def _relocate_canvas(self):
+        """Canvas ``(height, width)`` if omitted relocation only needs enough pixels, else None."""
         dim = self._canvas_dim()
         sides = dim if isinstance(dim, tuple) else (dim, dim)
         try:
             height, width = (int(side) for side in sides)
         except (TypeError, ValueError):
-            return False
-        return x.shape[1] <= height * width
+            return None
+        return height, width
+
+    def _relocate_admitted(self, x) -> bool:
+        """Whether omitted relocation can be applied: at most one feature per pixel."""
+        canvas = self._relocate_canvas()
+        return canvas is not None and x.shape[1] <= canvas[0] * canvas[1]
+
+    def _warn_if_only_pixels_are_missing(self, x) -> None:
+        """Warn, once per fit, when omitted relocation is not applied only for lack of pixels."""
+        if not self.__dict__.get("_relocate_omitted", False):
+            return
+        if getattr(self, "_relocate_metric", None) is not None:
+            return
+        canvas = self._relocate_canvas()
+        if canvas is not None and x.shape[1] > canvas[0] * canvas[1]:
+            _warn_canvas_too_small(type(self).__name__, x.shape[1], *canvas)
 
     def _resolve_relocate_metric(self, relocate_mode):
         """Validate the stored ``relocate_metric`` against the canonical ``relocate`` mode, without mutating."""
@@ -215,6 +249,8 @@ class ParamImageMethod(MappingMethod):
         )
         # Validate the metric before this method mutates anything: an invalid selector leaves the state untouched.
         relocate_metric = self._resolve_relocate_metric(relocate_mode)
+        # Only here: DeepInsight also asks _relocate_for_fit before calling this method.
+        self._warn_if_only_pixels_are_missing(x)
         self._relocate = relocate_mode
         self._algorithm_opt = effective_opt
         self._relocate_metric = relocate_metric

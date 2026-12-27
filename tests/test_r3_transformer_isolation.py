@@ -120,22 +120,23 @@ PATCHED = [
 
 # Exact current 1.4.2 signatures after ``self``: (positional-or-keyword names, keyword-only names).
 # The orders in PATCHED remain the historical contract; ``format``, ``clip_bars`` and ``png_clip``
-# were added afterwards. Both lists are closed: an extra, missing, moved or re-kinded parameter fails.
+# were added afterwards, and ``png_channels`` and ``target`` in 1.5.0. Both lists are closed: an extra, missing, moved or re-kinded parameter fails.
 CURRENT_SIGNATURES = {
     "IGTD": (["problem", "transformer", "verbose", "scale", "fea_dist_method", "image_dist_method",
               "error", "max_step", "val_step", "switch_t", "min_gain", "zoom", "format", "cmap",
-              "random_seed"], ["png_clip", "image_size"]),
-    "BIE": (["problem", "transformer", "verbose", "precision", "zoom", "correlated"], ["format"]),
+              "random_seed"], ["png_clip", "image_size", "png_channels", "target"]),
+    "BIE": (["problem", "transformer", "verbose", "precision", "zoom", "correlated"],
+            ["format", "png_channels", "target"]),
     "BarGraph": (["problem", "transformer", "verbose", "pixel_width", "gap", "zoom"],
-                 ["format", "clip_bars"]),
-    "DistanceMatrix": (["problem", "transformer", "verbose", "zoom"], ["format"]),
-    "Combination": (["problem", "transformer", "verbose", "zoom"], ["format", "clip_bars"]),
+                 ["format", "clip_bars", "target"]),
+    "DistanceMatrix": (["problem", "transformer", "verbose", "zoom"], ["format", "target"]),
+    "Combination": (["problem", "transformer", "verbose", "zoom"], ["format", "clip_bars", "target"]),
     "SuperTML": (["problem", "transformer", "verbose", "pixels", "feature_importance", "font_size",
-                  "random_seed"], ["format", "image_size"]),
+                  "random_seed"], ["format", "image_size", "target"]),
     "FeatureWrap": (["problem", "transformer", "verbose", "size", "bins", "zoom"],
-                    ["format", "image_size"]),
+                    ["format", "image_size", "png_channels", "target"]),
     "REFINED": (["problem", "transformer", "verbose", "hcIterations", "n_processors", "zoom",
-                 "format", "cmap", "random_seed"], ["png_clip", "image_size"]),
+                 "format", "cmap", "random_seed"], ["png_clip", "image_size", "png_channels", "target"]),
 }
 
 

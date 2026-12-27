@@ -391,15 +391,17 @@ class PNGClipAPI02Test(unittest.TestCase):
             keyword_only = [p.name for p in parameters.values() if p.kind == p.KEYWORD_ONLY]
             self.assertEqual(positional, names, cls.__name__)
             if cls is TINTO:
-                expected_keyword_only = ["png_clip", "relocate", "relocate_metric", "image_size"]
+                expected_keyword_only = ["png_clip", "relocate", "relocate_metric", "image_size",
+                                         "png_channels", "target"]
             elif cls is ParamImageMethod:
-                expected_keyword_only = ["png_clip", "relocate_metric"]
+                expected_keyword_only = ["png_clip", "relocate_metric", "png_channels", "target"]
             elif cls in (DeepInsight, Fotomics):
-                expected_keyword_only = ["png_clip", "relocate_metric", "image_size"]
+                expected_keyword_only = ["png_clip", "relocate_metric", "image_size",
+                                         "png_channels", "target"]
             elif cls is MappingMethod:
-                expected_keyword_only = ["png_clip"]
+                expected_keyword_only = ["png_clip", "png_channels", "target"]
             else:
-                expected_keyword_only = ["png_clip", "image_size"]
+                expected_keyword_only = ["png_clip", "image_size", "png_channels", "target"]
             self.assertEqual(keyword_only, expected_keyword_only, cls.__name__)
             if cls is IGTD:
                 self.assertIs(parameters["png_clip"].default, igtd_module._DEFAULT_PNG_CLIP, cls.__name__)

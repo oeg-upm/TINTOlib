@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 # Typing imports
-from typing import Any, Dict, Iterator, List, Union
+from typing import Any, Dict, Iterator, List, Optional, Union
 
 from sklearn.preprocessing import MinMaxScaler
 
@@ -71,6 +71,19 @@ class BIE(AbstractImageMethod):
         and uint8 NPY in ``npy/`` with ``image_exports.csv`` manifest).
         Note that ``precision`` controls IEEE-754 bit encoding width (32 or 64
         columns before zoom), distinct from the uint8 storage dtype of NPY.
+    png_channels : None or 1, keyword-only, optional
+        Channels of the PNG files. ``None`` (default) writes the usual RGBA PNG. ``1``
+        writes an 8-bit single-channel PNG (mode ``L``) whose pixels are the R channel
+        of the usual one with the same settings. It also applies to the PNG of
+        ``format='both'``; the NPY does not change. With ``format='npy'`` it raises
+        ``ValueError``.
+    target : int or str, keyword-only, optional
+        Column to predict: its position (Python indexing, so ``0`` is the first
+        column and ``-1`` the last) or its exact name. Default is ``-1``, the last
+        column. An integer is always a position, also when the column names are
+        integers. The column is removed from the features before preprocessing.
+        Not used with ``problem='unsupervised'``, where every column is a feature.
+        Changing it after ``fit`` requires fitting again.
     """
     ###### Default values ###############
     default_precision = 32  # Precision for binary encoding
@@ -86,12 +99,18 @@ class BIE(AbstractImageMethod):
         zoom: int = default_zoom,
         correlated: bool = True,
         *,
-        format: str = default_format
+        format: str = default_format,
+        png_channels: Optional[int] = None,
+        target: Union[int, str] = -1,
     ):
+        from TINTOlib.utils.image_io import _check_png_channels
+
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer, format=format)
+        super().__init__(
+            problem=problem, verbose=verbose, transformer=transformer, format=format, target=target
+        )
 
         if not isinstance(precision, int):
             raise TypeError(f"precision must be of type int (got {type(precision)})")
@@ -111,6 +130,7 @@ class BIE(AbstractImageMethod):
         self.precision = precision
 
         self.zoom = zoom
+        self.png_channels = _check_png_channels(png_channels, self.format)
         
         self.ones, self.zeros = 255, 0
 
@@ -133,6 +153,13 @@ class BIE(AbstractImageMethod):
         # A permutation: unique names, same count, same set.
         return len(set(expected)) == len(expected) == len(received) and set(expected) == set(received)
 
+    def _prepare_export_destination(self, folder):
+        from TINTOlib.utils.image_io import _check_png_channels
+
+        self._validate_format(self.format)
+        _check_png_channels(getattr(self, "png_channels", None), self.format)
+        return super()._prepare_export_destination(folder)
+
     def _reset_private_fit_state(self) -> None:
         super()._reset_private_fit_state()
         self._coord_state_available = False
@@ -140,7 +167,7 @@ class BIE(AbstractImageMethod):
 
     def loadHyperparameters(self, filename='objs.pkl'):
         """Load saved hyperparameters from a trusted pickle file (single deserialization)."""
-        from TINTOlib.utils.image_io import _load_hyperparameters_dict
+        from TINTOlib.utils.image_io import _check_png_channels, _load_hyperparameters_dict
 
         raw_variables = _load_hyperparameters_dict(filename, type(self).__name__)
 
@@ -149,6 +176,8 @@ class BIE(AbstractImageMethod):
             self._validate_format(loaded_format)
         else:
             loaded_format = constants.png_format
+        # A state without the field gets None, never the receiver's value.
+        loaded_png_channels = _check_png_channels(raw_variables.get("png_channels"), loaded_format)
 
         variables = self._normalize_loaded_s_metadata(
             raw_variables, raw_variables=raw_variables
@@ -222,6 +251,7 @@ class BIE(AbstractImageMethod):
         for key, val in variables.items():
             setattr(self, key, val)
         self.format = loaded_format
+        self.png_channels = loaded_png_channels
         if not variables["_fitted"]:
             if "_BIE__columns_sorted" not in raw_variables:
                 self.__columns_sorted = []
@@ -604,7 +634,10 @@ class BIE(AbstractImageMethod):
     def _img_to_files(self, image_matrix, png_file, npy_file):
         from TINTOlib.utils.image_io import _write_bie_pair
 
-        _write_bie_pair(image_matrix, png_file, npy_file, zoom=self.zoom)
+        _write_bie_pair(
+            image_matrix, png_file, npy_file, zoom=self.zoom,
+            png_channels=getattr(self, "png_channels", None),
+        )
 
     def _img_to_file(self, image_matrix, file):
         if self.format == constants.both_format:
@@ -616,4 +649,11 @@ class BIE(AbstractImageMethod):
 
             _write_bie_npy(image_matrix, file, overwrite=True)
             return
-        matplotlib.image.imsave(file, image_matrix, cmap='gray', format='png', dpi=self.zoom, vmin=0, vmax=1)
+        from TINTOlib.utils.image_io import _png_saver
+
+        _png_saver(
+            lambda p: matplotlib.image.imsave(
+                p, image_matrix, cmap='gray', format='png', dpi=self.zoom, vmin=0, vmax=1
+            ),
+            getattr(self, "png_channels", None),
+        )(file)

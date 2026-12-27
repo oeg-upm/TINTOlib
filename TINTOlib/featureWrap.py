@@ -10,7 +10,7 @@ import pandas as pd
 from sklearn.preprocessing import KBinsDiscretizer, MinMaxScaler, OneHotEncoder
 
 # Typing imports
-from typing import Any, Dict, Literal, Tuple, Union
+from typing import Any, Dict, Literal, Optional, Tuple, Union
 
 # Local application/library imports
 from TINTOlib.abstractImageMethod import (
@@ -83,6 +83,19 @@ class FeatureWrap(AbstractImageMethod):
         Image size in pixels (rows, columns) before ``zoom``. ``'default'`` means
         ``(8, 8)``. ``height * width * 8`` must be at least the number of encoded
         bits.
+    png_channels : None or 1, keyword-only, optional
+        Channels of the PNG files. ``None`` (default) writes the usual RGBA PNG. ``1``
+        writes an 8-bit single-channel PNG (mode ``L``) whose pixels are the R channel
+        of the usual one with the same settings. It also applies to the PNG of
+        ``format='both'``; the NPY does not change. With ``format='npy'`` it raises
+        ``ValueError``.
+    target : int or str, keyword-only, optional
+        Column to predict: its position (Python indexing, so ``0`` is the first
+        column and ``-1`` the last) or its exact name. Default is ``-1``, the last
+        column. An integer is always a position, also when the column names are
+        integers. The column is removed from the features before preprocessing.
+        Not used with ``problem='unsupervised'``, where every column is a feature.
+        Changing it after ``fit`` requires fitting again.
 
     Attributes:
     ----------
@@ -108,7 +121,11 @@ class FeatureWrap(AbstractImageMethod):
         *,
         format: str = default_format,
         image_size: Union[Tuple[int, int], Literal["default"]] = "default",
+        png_channels: Optional[int] = None,
+        target: Union[int, str] = -1,
     ):
+        from TINTOlib.utils.image_io import _check_png_channels
+
         checked_size = check_image_size(image_size, "FeatureWrap")
         legacy_size = size is not UNSET
         if legacy_size:
@@ -119,7 +136,9 @@ class FeatureWrap(AbstractImageMethod):
         if transformer is _DEFAULT_TRANSFORMER:
             transformer = MinMaxScaler()
 
-        super().__init__(problem=problem, verbose=verbose, transformer=transformer, format=format)
+        super().__init__(
+            problem=problem, verbose=verbose, transformer=transformer, format=format, target=target
+        )
 
         # Validation for `size`
         try:
@@ -151,10 +170,18 @@ class FeatureWrap(AbstractImageMethod):
         self.bits_per_pixel = 8
 
         self.zoom = zoom
+        self.png_channels = _check_png_channels(png_channels, self.format)
         self._fw_fit_state = None
 
         if legacy_size:
             warn_legacy("size", self.size)
+
+    def _prepare_export_destination(self, folder):
+        from TINTOlib.utils.image_io import _check_png_channels
+
+        self._validate_format(self.format)
+        _check_png_channels(getattr(self, "png_channels", None), self.format)
+        return super()._prepare_export_destination(folder)
 
     def _reset_private_fit_state(self) -> None:
         super()._reset_private_fit_state()
@@ -190,7 +217,7 @@ class FeatureWrap(AbstractImageMethod):
 
     def loadHyperparameters(self, filename='objs.pkl'):
         """Load saved hyperparameters from a trusted pickle file (single deserialization)."""
-        from TINTOlib.utils.image_io import _load_hyperparameters_dict
+        from TINTOlib.utils.image_io import _check_png_channels, _load_hyperparameters_dict
 
         raw_variables = _load_hyperparameters_dict(filename, type(self).__name__)
 
@@ -199,6 +226,8 @@ class FeatureWrap(AbstractImageMethod):
             self._validate_format(loaded_format)
         else:
             loaded_format = constants.png_format
+        # A state without the field gets None, never the receiver's value.
+        loaded_png_channels = _check_png_channels(raw_variables.get("png_channels"), loaded_format)
 
         variables = self._normalize_loaded_s_metadata(
             raw_variables, raw_variables=raw_variables
@@ -208,6 +237,7 @@ class FeatureWrap(AbstractImageMethod):
         for key, val in variables.items():
             setattr(self, key, val)
         self.format = loaded_format
+        self.png_channels = loaded_png_channels
         # A state without column limits must not inherit the receiver's own.
         self._fw_fit_state = loaded_state
 
@@ -236,12 +266,15 @@ class FeatureWrap(AbstractImageMethod):
             self._save_image(matrix,target,i)
 
     def _img_to_files(self, image, png_file, npy_file):
-        from TINTOlib.utils.image_io import _write_encoder_pair
+        from TINTOlib.utils.image_io import _png_saver, _write_encoder_pair
 
         _write_encoder_pair(
             image,
-            lambda p: matplotlib.image.imsave(
-                p, image, cmap='gray', format='png', dpi=self.zoom, vmin=0, vmax=255
+            _png_saver(
+                lambda p: matplotlib.image.imsave(
+                    p, image, cmap='gray', format='png', dpi=self.zoom, vmin=0, vmax=255
+                ),
+                getattr(self, "png_channels", None),
             ),
             png_file,
             npy_file,
@@ -271,7 +304,14 @@ class FeatureWrap(AbstractImageMethod):
                 overwrite=True,
             )
             return
-        matplotlib.image.imsave(file, image, cmap='gray', format='png', dpi=self.zoom, vmin=0, vmax=255)
+        from TINTOlib.utils.image_io import _png_saver
+
+        _png_saver(
+            lambda p: matplotlib.image.imsave(
+                p, image, cmap='gray', format='png', dpi=self.zoom, vmin=0, vmax=255
+            ),
+            getattr(self, "png_channels", None),
+        )(file)
 
     def __binary_vector_to_matrix(self, binary_vector):
         # Calculate the total number of pixels in the image

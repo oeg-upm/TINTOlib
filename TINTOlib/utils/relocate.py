@@ -37,6 +37,8 @@ from __future__ import annotations
 
 import hashlib
 import math
+import sys
+import warnings
 from typing import Any, Optional, Tuple
 
 import numpy as np
@@ -93,6 +95,29 @@ def _public_relocate_property(key: str):
             self.__dict__["_algorithm_opt"] = value if named else constants.linear_sum_assigner
 
     return property(fget, fset, doc="Feature relocation applied by the encoder.")
+
+
+def _user_stacklevel() -> int:
+    """``stacklevel`` that makes the caller's ``warnings.warn`` point outside TINTOlib."""
+    frame, level = sys._getframe(1), 1
+    while frame is not None and str(frame.f_globals.get("__name__")).split(".")[0] == "TINTOlib":
+        frame, level = frame.f_back, level + 1
+    return level
+
+
+def _warn_canvas_too_small(method: str, n_features: int, height: int, width: int) -> None:
+    """Tell the user that omitted relocation is not applied only for lack of pixels."""
+    height, width = int(height), int(width)
+    side = math.isqrt(n_features - 1) + 1  # ceil(sqrt(n_features))
+    warnings.warn(
+        f"{method}: {n_features} features do not fit in {height * width} pixels "
+        f"(image_size=({height}, {width})), so features are not relocated and several of them may "
+        f"share a pixel. Use a larger image_size, for example image_size=({side}, {side}). "
+        "relocate=None keeps this layout without this warning.",
+        UserWarning,
+        stacklevel=_user_stacklevel(),
+    )
+
 
 ALLOWED_RELOCATE_SOLVERS: Tuple[str, ...] = (
     constants.linear_sum_assigner,

@@ -26,6 +26,7 @@ Design contracts:
 from __future__ import annotations
 
 import errno
+import io
 import json
 import math
 import os
@@ -294,56 +295,61 @@ def _read_size(f):
     return st.st_size
 
 
+def _decode_png(f, name):
+    """Decode the PNG of an open binary file placed at its start; ``name`` is only for messages."""
+    header = f.read(33)
+    if (
+        len(header) != 33
+        or header[:8] != b"\x89PNG\r\n\x1a\n"
+        or header[8:16] != b"\x00\x00\x00\x0dIHDR"
+    ):
+        raise ValueError(f"Invalid PNG signature or IHDR chunk: {name}")
+    w, h, depth, color, compression, filtering, interlace = struct.unpack(
+        ">IIBBBBB", header[16:29]
+    )
+    modes = {0: ("L", 1), 2: ("RGB", 3), 6: ("RGBA", 4)}
+    if (
+        depth != 8
+        or color not in modes
+        or compression != 0
+        or filtering != 0
+        or interlace not in (0, 1)
+    ):
+        raise ValueError(
+            "Only 8-bit L, RGB, and RGBA PNG images are supported; "
+            "palette (P), LA, sub-byte, and 16-bit PNGs are rejected"
+        )
+    mode, c = modes[color]
+    _size((h, w, c))
+    f.seek(0)
+    with Image.open(f) as im:
+        if (
+            im.format != "PNG"
+            or im.mode != mode
+            or im.size != (w, h)
+            or getattr(im, "n_frames", 1) != 1
+        ):
+            raise ValueError(
+                f"Unexpected PNG mode/size or multi-frame PNG: {name}"
+            )
+        if "transparency" in im.info:
+            raise ValueError(
+                "PNG tRNS transparency chunk is unsupported; supply an explicit RGBA PNG"
+            )
+        a = np.array(im)
+    expected = (h, w) if mode == "L" else (h, w, c)
+    if a.dtype != np.uint8 or a.shape != expected:
+        raise ValueError("Decoded PNG array differs from declared IHDR metadata")
+    return a, "HW" if c == 1 else "HWC"
+
+
 def _read_png(path):
     path = _path(path, ".png")
     if not path.is_file():
         raise ValueError(f"Input must be an existing regular PNG file: {path}")
     with path.open("rb") as f:
         _read_size(f)
-        header = f.read(33)
-        if (
-            len(header) != 33
-            or header[:8] != b"\x89PNG\r\n\x1a\n"
-            or header[8:16] != b"\x00\x00\x00\x0dIHDR"
-        ):
-            raise ValueError(f"Invalid PNG signature or IHDR chunk: {path}")
-        w, h, depth, color, compression, filtering, interlace = struct.unpack(
-            ">IIBBBBB", header[16:29]
-        )
-        modes = {0: ("L", 1), 2: ("RGB", 3), 6: ("RGBA", 4)}
-        if (
-            depth != 8
-            or color not in modes
-            or compression != 0
-            or filtering != 0
-            or interlace not in (0, 1)
-        ):
-            raise ValueError(
-                "Only 8-bit L, RGB, and RGBA PNG images are supported; "
-                "palette (P), LA, sub-byte, and 16-bit PNGs are rejected"
-            )
-        mode, c = modes[color]
-        _size((h, w, c))
-        f.seek(0)
-        with Image.open(f) as im:
-            if (
-                im.format != "PNG"
-                or im.mode != mode
-                or im.size != (w, h)
-                or getattr(im, "n_frames", 1) != 1
-            ):
-                raise ValueError(
-                    f"Unexpected PNG mode/size or multi-frame PNG: {path}"
-                )
-            if "transparency" in im.info:
-                raise ValueError(
-                    "PNG tRNS transparency chunk is unsupported; supply an explicit RGBA PNG"
-                )
-            a = np.array(im)
-        expected = (h, w) if mode == "L" else (h, w, c)
-        if a.dtype != np.uint8 or a.shape != expected:
-            raise ValueError("Decoded PNG array differs from declared IHDR metadata")
-    return a, "HW" if c == 1 else "HWC"
+        return _decode_png(f, path)
 
 
 def _read_npy(path, layout=None):
@@ -749,26 +755,189 @@ def _validate_clipped_png_raster(image_matrix, png_bounds):
     return a_f64, clipped, lo, hi
 
 
-def _write_native_png(image_matrix, png_path, *, cmap, png_bounds=None):
+def _check_png_channels(value, format_val):
+    """Validate ``png_channels`` and return its canonical value: ``None`` or ``1``."""
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"png_channels must be None or 1 (got {type(value).__name__})")
+    if value != 1:
+        raise ValueError(f"png_channels must be None or 1 (got {int(value)})")
+    if format_val == "npy":
+        raise ValueError(
+            "png_channels=1 cannot be combined with format='npy' "
+            "(no PNG output is produced in 'npy' mode)."
+        )
+    return 1
+
+
+def _require_gray_cmap(cmap):
+    """Raise unless every entry of the colormap table is an opaque gray."""
+    import matplotlib.pyplot as plt
+
+    if cmap is None:
+        raise ValueError(
+            "png_channels=1 needs a gray colormap, but cmap=None uses the default colormap of "
+            "Matplotlib, which depends on its configuration; use cmap='gray'."
+        )
+    colormap = plt.get_cmap(cmap)
+    table = colormap(np.arange(colormap.N), bytes=True)
+    if not (np.all(table[:, :3] == table[:, :1]) and np.all(table[:, 3] == 255)):
+        raise ValueError(
+            f"png_channels=1 needs a gray colormap, but cmap={colormap.name!r} is not gray; "
+            "use cmap='gray'."
+        )
+
+
+def _png_saver(save, png_channels):
+    """Return ``save`` as given or, with ``png_channels=1``, its single-channel version.
+
+    ``save(file)`` writes the usual RGBA PNG with Matplotlib. The single-channel version
+    lets it write to memory and stores the R channel as a mode ``L`` PNG, so the pixels are
+    those of the usual PNG by construction. Nothing is written if the image is not gray.
+    """
+    if png_channels is None:
+        return save
+
+    def save_single_channel(path):
+        buffer = io.BytesIO()
+        save(buffer)
+        buffer.seek(0)
+        with Image.open(buffer) as im:
+            rgba = np.array(im.convert("RGBA"))
+        if not np.all(rgba[..., 3] == 255):
+            raise ValueError(
+                "png_channels=1 cannot store transparent pixels; Matplotlib draws non-finite "
+                "values (NaN or Inf) that way. Check the data and the transformer."
+            )
+        if not np.all(rgba[..., :3] == rgba[..., :1]):
+            raise ValueError("png_channels=1 needs a gray image; use cmap='gray'.")
+        _png_writer(np.ascontiguousarray(rgba[..., 0]))(path)
+
+    return save_single_channel
+
+
+class _MemoryFile(io.BytesIO):
+    """In-memory destination given to ``_img_to_files`` instead of an output path.
+
+    It has neither ``__fspath__`` nor ``name``, so that Pillow does not take it for a path.
+    """
+
+    def __init__(self, capture):
+        super().__init__()
+        self.capture = capture
+
+
+def _capture_of(destination):
+    """The ``_ImageCapture`` behind an in-memory destination, or None for a path."""
+    return destination.capture if isinstance(destination, _MemoryFile) else None
+
+
+class _ImageCapture:
+    """Batch of images of one ``transform_to_arrays`` call, filled in place.
+
+    It never keeps the files of ``new_files``: they refer to it, and such a cycle would keep
+    the batch alive until the garbage collector runs.
+    """
+
+    def __init__(self, count, representation, max_batch_bytes):
+        self._count = count
+        self._exported = representation == "exported"
+        self._max_batch_bytes = max_batch_bytes
+        self._pending = None  # image received from a writer and not stored yet
+        self._stored = 0
+        self._batch = None
+
+    def new_files(self):
+        """Discard any pending image and return the ``(png, npy)`` destinations of the next one."""
+        self._pending = None
+        return _MemoryFile(self), _MemoryFile(self)
+
+    def receive(self, npy, png_writer):
+        """Take one image from a TINTOlib writer; the PNG is drawn only if it was requested."""
+        if self._exported:
+            buffer = io.BytesIO()
+            png_writer(buffer)
+            buffer.seek(0)
+            npy, _ = _decode_png(buffer, "in-memory PNG")
+        self._pending = npy
+
+    def _read(self, num_image, png_file, npy_file, owner):
+        """Read what an encoder with its own writers left in the requested destination."""
+        source = png_file if self._exported else npy_file
+        if source.seek(0, io.SEEK_END) == 0:
+            raise RuntimeError(
+                f"{owner} wrote no {'PNG' if self._exported else 'NPY'} data for image {num_image}: "
+                "_img_to_files() must write to the two files it receives."
+            )
+        source.seek(0)
+        if self._exported:
+            return _decode_png(source, "in-memory PNG")[0]
+        return np.load(source, allow_pickle=False)
+
+    def store(self, num_image, png_file, npy_file, owner):
+        """Copy the image just drawn into the batch, which is reserved with the first one."""
+        if self._stored >= self._count or num_image != self._stored:
+            raise RuntimeError(
+                f"{owner} must save one image per row, in row order: got image {num_image} after "
+                f"{self._stored} of {self._count} images."
+            )
+        image, self._pending = self._pending, None
+        if image is None:
+            image = self._read(num_image, png_file, npy_file, owner)
+        if self._batch is None:
+            total = self._count * image.nbytes
+            if self._max_batch_bytes is not None and total > self._max_batch_bytes:
+                fit = self._max_batch_bytes // image.nbytes
+                fewer = f" or pass fewer rows, for example X.iloc[0:{fit}]" if fit else ""
+                raise ValueError(
+                    f"Batch of {self._count} images of shape {image.shape} and dtype {image.dtype} "
+                    f"needs {total} bytes, above max_batch_bytes={self._max_batch_bytes}: at most "
+                    f"{fit} of these images fit. Raise max_batch_bytes (None disables the limit)"
+                    f"{fewer}."
+                )
+            self._batch = np.empty((self._count, *image.shape), dtype=image.dtype)
+        elif image.shape != self._batch.shape[1:] or image.dtype != self._batch.dtype:
+            raise ValueError(
+                "Batch images must share identical shape and dtype; "
+                f"got {image.shape}/{image.dtype} vs {self._batch.shape[1:]}/{self._batch.dtype}"
+            )
+        self._batch[num_image] = image  # always a copy: ``image`` may be memory of the encoder
+        self._stored += 1
+
+    def result(self, owner):
+        """The complete batch."""
+        if self._stored != self._count:
+            raise RuntimeError(
+                f"{owner} saved {self._stored} images for {self._count} rows; _transformAlg() must "
+                "call _save_image() once per row."
+            )
+        return self._batch
+
+
+def _write_native_png(image_matrix, png_path, *, cmap, png_bounds=None, png_channels=None):
     """Write a MappingMethod native PNG with optional fixed-bounds clipping.
 
     When ``png_bounds is None``, delegates directly to matplotlib's legacy
     ``plt.imsave`` without adding validations or casts. When ``png_bounds`` is
     provided, validates 2D HW layout, dtype, element limits, and finiteness
     before clipping a non-mutating float64 copy to ``(lo, hi)`` and saving with
-    fixed ``vmin=lo, vmax=hi``.
+    fixed ``vmin=lo, vmax=hi``. ``png_channels=1`` stores the same pixels in mode ``L``.
     """
     import matplotlib.pyplot as plt
 
     png_path = _path(png_path, ".png")
     if png_bounds is None:
-        plt.imsave(png_path, image_matrix, cmap=cmap, format="png")
-        return
-    _a_f64, clipped, lo, hi = _validate_clipped_png_raster(image_matrix, png_bounds)
-    plt.imsave(png_path, clipped, cmap=cmap, format="png", vmin=lo, vmax=hi)
+        save = lambda p: plt.imsave(p, image_matrix, cmap=cmap, format="png")
+    else:
+        _a_f64, clipped, lo, hi = _validate_clipped_png_raster(image_matrix, png_bounds)
+        save = lambda p: plt.imsave(p, clipped, cmap=cmap, format="png", vmin=lo, vmax=hi)
+    _png_saver(save, png_channels)(png_path)
 
 
-def _write_native_pair(image_matrix, png_path, npy_path=None, *, cmap, png_bounds=None):
+def _write_native_pair(
+    image_matrix, png_path, npy_path=None, *, cmap, png_bounds=None, png_channels=None
+):
     """Write a paired native PNG and float64 NPY from one MappingMethod raster.
 
     MappingMethod applies its own zoom exactly once before calling this helper.
@@ -776,11 +945,15 @@ def _write_native_pair(image_matrix, png_path, npy_path=None, *, cmap, png_bound
     cmap and per-image autoscale; when ``png_bounds`` is given, PNG is rendered
     from a non-mutating copy clipped to ``(lo, hi)`` with fixed ``vmin=lo, vmax=hi``.
     In both modes, NPY always preserves the exact unclipped float64 scalar raster.
+    ``png_channels=1`` only changes the PNG, stored with the same pixels in mode ``L``.
+    With in-memory destinations nothing is written: their capture receives the image.
     """
     import matplotlib.pyplot as plt
 
-    png_path = _path(png_path, ".png")
-    npy_path = png_path.with_suffix(".npy") if npy_path is None else _path(npy_path, ".npy")
+    capture = _capture_of(png_path)
+    if capture is None:
+        png_path = _path(png_path, ".png")
+        npy_path = png_path.with_suffix(".npy") if npy_path is None else _path(npy_path, ".npy")
     if png_bounds is None:
         a = _array(image_matrix)
         _layout(a.shape, "HW")
@@ -792,6 +965,10 @@ def _write_native_pair(image_matrix, png_path, npy_path=None, *, cmap, png_bound
         png_writer = lambda p: plt.imsave(
             p, clipped, cmap=cmap, format="png", vmin=lo, vmax=hi
         )
+    png_writer = _png_saver(png_writer, png_channels)
+    if capture is not None:
+        capture.receive(npy, png_writer)
+        return
     _atomic_new_group(
         [
             (png_path, png_writer),
@@ -820,22 +997,27 @@ def _write_bie_npy(image_matrix, npy_path, *, overwrite=True):
     _write_standalone(npy_path, _npy_writer(npy), overwrite=overwrite)
 
 
-def _write_bie_pair(image_matrix, png_path, npy_path=None, *, zoom):
+def _write_bie_pair(image_matrix, png_path, npy_path=None, *, zoom, png_channels=None):
     """Write paired legacy BIE PNG and uint8 NPY from one BIE/cBIE raster."""
     import matplotlib.image
 
     zoom = _int(zoom, "zoom", 1)
     npy = _validate_bie_matrix(image_matrix)
+    png_writer = _png_saver(
+        lambda p: matplotlib.image.imsave(
+            p, image_matrix, cmap="gray", format="png", dpi=zoom, vmin=0, vmax=1
+        ),
+        png_channels,
+    )
+    capture = _capture_of(png_path)
+    if capture is not None:
+        capture.receive(npy, png_writer)
+        return
     png_path = _path(png_path, ".png")
     npy_path = png_path.with_suffix(".npy") if npy_path is None else _path(npy_path, ".npy")
     _atomic_new_group(
         [
-            (
-                png_path,
-                lambda p: matplotlib.image.imsave(
-                    p, image_matrix, cmap="gray", format="png", dpi=zoom, vmin=0, vmax=1
-                ),
-            ),
+            (png_path, png_writer),
             (npy_path, _npy_writer(npy)),
         ]
     )
@@ -872,8 +1054,6 @@ def _write_clusters_pair(uint8_matrix, npy_matrix, png_path, npy_path=None, *, e
     """Write paired legacy Clusters PNG (Pillow) and NPY from one rasterization pass."""
     u8 = _validate_clusters_npy(uint8_matrix, np.uint8)
     npy = _validate_clusters_npy(npy_matrix, expected_dtype)
-    png_path = _path(png_path, ".png")
-    npy_path = png_path.with_suffix(".npy") if npy_path is None else _path(npy_path, ".npy")
 
     def _write_pil_png(p):
         raster = np.uint8(u8)
@@ -883,6 +1063,12 @@ def _write_clusters_pair(uint8_matrix, npy_matrix, png_path, npy_path=None, *, e
         img = Image.fromarray(raster)
         img.save(p, format="PNG")
 
+    capture = _capture_of(png_path)
+    if capture is not None:
+        capture.receive(npy, _write_pil_png)
+        return
+    png_path = _path(png_path, ".png")
+    npy_path = png_path.with_suffix(".npy") if npy_path is None else _path(npy_path, ".npy")
     _atomic_new_group(
         [
             (png_path, _write_pil_png),
@@ -999,6 +1185,10 @@ def _write_encoder_pair(
         integer_exact=integer_exact,
         name=name,
     )
+    capture = _capture_of(png_path)
+    if capture is not None:
+        capture.receive(npy, png_writer)
+        return
     png_dst = _path(png_path, ".png")
     npy_dst = _path(npy_path, ".npy")
     _validate_non_symlink_ancestors(png_dst, target_kind="file", allow_system_root_links=True)
@@ -2052,6 +2242,24 @@ def convert_images(
     return report
 
 
+def _gray_from_rgba(a, layout):
+    """Reduce an opaque uint8 RGBA image with R=G=B to one channel; pass one channel through."""
+    axis = {"HWC": -1, "CHW": 0}.get(layout)
+    if axis is None or a.shape[axis] == 1:
+        return a, layout
+    if a.shape[axis] != 4 or a.dtype != np.uint8:
+        raise ValueError(
+            "gray_from_rgba=True needs a single-channel image or a uint8 RGBA one "
+            f"(got {a.shape[axis]} channels, {a.dtype})"
+        )
+    red, green, blue, alpha = np.moveaxis(a, axis, 0)
+    if not np.all(alpha == 255):
+        raise ValueError("gray_from_rgba=True needs a fully opaque image (alpha == 255)")
+    if not (np.array_equal(red, green) and np.array_equal(red, blue)):
+        raise ValueError("gray_from_rgba=True needs equal R, G and B channels")
+    return red, "HW"
+
+
 def load_image(
     path,
     *,
@@ -2063,6 +2271,7 @@ def load_image(
     drop_opaque_alpha=False,
     padding=(0, 0),
     value_range=None,
+    gray_from_rgba=False,
 ):
     """Explicitly load a single PNG or NPY image as a contiguous NumPy array.
 
@@ -2071,7 +2280,16 @@ def load_image(
     opaque alpha removal (``drop_opaque_alpha=True``), layout transposition
     (``output_layout='CHW'``), or zero-valued bottom/right ``padding`` must be
     requested explicitly. ``value_range`` validates without clipping.
+
+    ``gray_from_rgba=True`` first reduces an opaque uint8 RGBA image with equal R, G
+    and B, such as the gray PNG files of the encoders, to its single channel. The
+    result is that of loading the same image in mode ``L``, shape ``(H, W)`` by
+    default. Images that already have one channel do not change, so both kinds can be
+    read together. RGB, transparent or colored images raise ``ValueError``, and so
+    does combining it with ``drop_opaque_alpha=True``.
     """
+    if _flag(gray_from_rgba, "gray_from_rgba") and _flag(drop_opaque_alpha, "drop_opaque_alpha"):
+        raise ValueError("gray_from_rgba=True cannot be combined with drop_opaque_alpha=True")
     p = _path(path)
     suffix = p.suffix.lower()
     if suffix == ".png":
@@ -2085,6 +2303,9 @@ def load_image(
         a, layout = _read_npy(p, layout)
     else:
         raise ValueError(f"Input path must be '.png' or '.npy' (got {p})")
+
+    if gray_from_rgba:
+        a, layout = _gray_from_rgba(a, layout)
 
     a, target = _apply_channel_layout(
         a,
@@ -2137,7 +2358,8 @@ def load_images(paths, *, max_batch_bytes=2 * 1024 ** 3, **kwargs):
     """Load an explicit ordered sequence of PNG/NPY files into a stacked NumPy batch.
 
     ``paths`` is any iterable; the other keyword arguments are those of
-    :func:`load_image`, and its element limit applies to each image. The batch is
+    :func:`load_image`, and its element limit applies to each image. With
+    ``gray_from_rgba=True`` single-channel and gray RGBA files can be mixed. The batch is
     limited by memory: ``max_batch_bytes`` (default 2 GiB; ``None`` disables it)
     is checked after the first image, as converted, and before the rest are read.
     Rejects empty sequences and mismatched shapes or dtypes across images.

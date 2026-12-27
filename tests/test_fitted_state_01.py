@@ -120,56 +120,57 @@ EXPECTED_INIT_PARAM_NAMES = {
         "problem", "transformer", "verbose", "pixels", "algorithm", "blur",
         "submatrix", "amplification", "distance", "steps", "option", "times",
         "train_m", "zoom", "format", "cmap", "random_seed", "png_clip",
-        "relocate", "relocate_metric", "image_size",
+        "relocate", "relocate_metric", "image_size", "png_channels", "target",
     ),
     "IGTD": (
         "problem", "transformer", "verbose", "scale", "fea_dist_method",
         "image_dist_method", "error", "max_step", "val_step", "switch_t",
         "min_gain", "zoom", "format", "cmap", "random_seed", "png_clip",
-        "image_size",
+        "image_size", "png_channels", "target",
     ),
     "REFINED": (
         "problem", "transformer", "verbose", "hcIterations", "n_processors",
         "zoom", "format", "cmap", "random_seed", "png_clip", "image_size",
+        "png_channels", "target",
     ),
     "DeepInsight": (
         "image_dim", "problem", "transformer", "verbose", "algorithm_rd",
         "assignment_method", "relocate", "algorithm_opt", "group_method",
         "zoom", "format", "cmap", "random_seed", "png_clip", "relocate_metric",
-        "image_size",
+        "image_size", "png_channels", "target",
     ),
     "Fotomics": (
         "image_dim", "problem", "transformer", "verbose", "outliers",
         "min_percentile", "max_percentile", "outliers_treatment",
         "assignment_method", "relocate", "algorithm_opt", "group_method",
         "zoom", "format", "cmap", "random_seed", "png_clip", "relocate_metric",
-        "image_size",
+        "image_size", "png_channels", "target",
     ),
     "Clusters": (
         "problem", "normalize", "verbose", "algorithm", "n_clusters",
         "random_seed", "n_init", "max_iter", "algorithmMethod",
         "covariance_type", "ensamMethod", "bandwidth", "kernel", "metric",
-        "RBFMethod", "format", "npy_dtype", "image_size",
+        "RBFMethod", "format", "npy_dtype", "image_size", "target",
     ),
     "BarGraph": (
         "problem", "transformer", "verbose", "pixel_width", "gap", "zoom",
-        "format", "clip_bars",
+        "format", "clip_bars", "target",
     ),
-    "DistanceMatrix": ("problem", "transformer", "verbose", "zoom", "format"),
+    "DistanceMatrix": ("problem", "transformer", "verbose", "zoom", "format", "target"),
     "Combination": (
-        "problem", "transformer", "verbose", "zoom", "format", "clip_bars",
+        "problem", "transformer", "verbose", "zoom", "format", "clip_bars", "target",
     ),
     "BIE": (
         "problem", "transformer", "verbose", "precision", "zoom",
-        "correlated", "format",
+        "correlated", "format", "png_channels", "target",
     ),
     "SuperTML": (
         "problem", "transformer", "verbose", "pixels", "feature_importance",
-        "font_size", "random_seed", "format", "image_size",
+        "font_size", "random_seed", "format", "image_size", "target",
     ),
     "FeatureWrap": (
         "problem", "transformer", "verbose", "size", "bins", "zoom", "format",
-        "image_size",
+        "image_size", "png_channels", "target",
     ),
 }
 

@@ -33,6 +33,7 @@ from TINTOlib.utils.relocate import (
     _canonical_feature_order,
     _public_relocate_property,
     _strict_int_scalar,
+    _warn_canvas_too_small,
     normalize_tinto_relocate,
     solve_tinto_e2_relocation,
     validate_tinto_active_pipeline_fields,
@@ -120,7 +121,8 @@ class TINTO(MappingMethod):
         or 'both' (paired legacy PNG in ``png/`` and float64 NPY in ``npy/`` with
         ``image_exports.csv`` manifest).
     cmap : str, optional
-        color map to use with matplotlib. If images with unique channel is required this parameter must be None
+        color map to use with matplotlib. ``None`` uses Matplotlib's default colormap, which
+        is in color. For PNG files with a single channel use ``png_channels=1``.
         Default is binary
     random_seed : int, optional
         Seed for reproducibility. 
@@ -138,25 +140,25 @@ class TINTO(MappingMethod):
     relocate : {'lsa', 'greedy'} or None, keyword-only, optional
         By default, TINTO, DeepInsight and Fotomics now relocate features so that no two of them
         share a pixel, using an exact assignment solver (``relocate='lsa'``), whenever the
-        configuration and the data allow it. Relocation improved development-set performance in
-        most of our comparisons (97 of 132), but not in every dataset or architecture. Use
-        ``relocate=None`` to reproduce the original method. The comparisons used 20x20, PCA and
-        no blur; Fotomics was evaluated with MinMax scaling and
-        ``outliers_treatment='max/min'``, not with its defaults (LogScaler and ``'zero'``).
-        In TINTO the assignment is global, so features that did not share a pixel can also move;
-        in DeepInsight and Fotomics only features that share a pixel move.
+        configuration and the data allow it. Relocation gave better results in most of our
+        comparisons on development data, but not in every dataset or architecture. The
+        comparisons used 20x20 and no blur, with PCA in TINTO and DeepInsight; Fotomics was
+        evaluated with MinMax scaling and ``outliers_treatment='max/min'``, not with its defaults
+        (LogScaler and ``'zero'``). Use ``relocate=None`` to reproduce the original method. In
+        TINTO the assignment is global, so features that did not share a pixel can also move; in
+        DeepInsight and Fotomics only features that share a pixel move.
         ``None`` keeps the original TINTO method. ``'lsa'`` activates global quadratic
         Euclidean linear sum assignment (E2 operator, PCA with ``submatrix=True``).
         ``'greedy'`` dispatches the same global assignment problem to the optional
         ``TINTOlib[greedy]`` backend without fallback; errors of an explicit ``'lsa'`` or
         ``'greedy'`` are raised as before.
-        When the argument is omitted, ``'lsa'`` is applied only if it is admissible;
-        otherwise TINTO behaves as with ``None``, without error or warning. That is the
-        case with ``algorithm`` other than ``'PCA'``, ``submatrix=False``, a canvas side
-        below 2, any other setting an active ``relocate`` rejects, more features than
-        pixels, duplicated feature names, non-finite TRAIN values, or fewer than 2
-        features or samples. ``relocate_metric`` without ``relocate`` asks for ``'lsa'``
-        and raises if that is impossible.
+        When the argument is omitted, ``'lsa'`` is applied only if it is admissible; otherwise
+        TINTO behaves as with ``None``, without error. That is the case with ``algorithm`` other
+        than ``'PCA'``, ``submatrix=False``, a canvas side below 2, any other setting an active
+        ``relocate`` rejects, more features than pixels, duplicated feature names, non-finite
+        TRAIN values, or fewer than 2 features or samples. Each ``fit`` emits a ``UserWarning``
+        only when having more features than pixels is the single cause. ``relocate_metric``
+        without ``relocate`` asks for ``'lsa'`` and raises if that is impossible.
         The choice is made at every ``fit`` from TRAIN; ``transform`` does not change it.
         The attribute ``relocate`` is ``None`` before ``fit`` when the argument is omitted
         (``'lsa'`` if ``relocate_metric`` is given); after ``fit`` it holds what was
@@ -185,6 +187,20 @@ class TINTO(MappingMethod):
         ``relocate`` active both sides must be at least 2 and ``height * width`` at
         least the number of features. With ``blur=True`` and ``submatrix=False``
         the blur radius is taken from the shorter side, ``min(height, width)``.
+    png_channels : None or 1, keyword-only, optional
+        Channels of the PNG files. ``None`` (default) writes the usual RGBA PNG. ``1``
+        writes an 8-bit single-channel PNG (mode ``L``) whose pixels are the R channel
+        of the usual one with the same settings. It needs a gray ``cmap`` such as
+        ``'gray'``; other colormaps and ``cmap=None`` raise ``ValueError``. It also
+        applies to the PNG of ``format='both'``; the NPY does not change. With
+        ``format='npy'`` it raises ``ValueError``.
+    target : int or str, keyword-only, optional
+        Column to predict: its position (Python indexing, so ``0`` is the first
+        column and ``-1`` the last) or its exact name. Default is ``-1``, the last
+        column. An integer is always a position, also when the column names are
+        integers. The column is removed from the features before preprocessing.
+        Not used with ``problem='unsupervised'``, where every column is a feature.
+        Changing it after ``fit`` requires fitting again.
 
     Attributes:
     ----------
@@ -237,6 +253,8 @@ class TINTO(MappingMethod):
         relocate: Optional[Literal["lsa", "greedy"]] = _OMITTED_RELOCATE,
         relocate_metric=None,
         image_size: Union[Tuple[int, int], Literal["default"]] = "default",
+        png_channels: Optional[int] = None,
+        target: Union[int, str] = -1,
     ):
         checked_size = check_image_size(image_size, "TINTO")
         legacy_size = pixels is not UNSET
@@ -285,6 +303,8 @@ class TINTO(MappingMethod):
             format=format,
             cmap=cmap,
             png_clip=png_clip,
+            png_channels=png_channels,
+            target=target,
         )
 
         # Checked after every pre-existing configuration error and before any new state is stored.
@@ -638,13 +658,14 @@ class TINTO(MappingMethod):
         """
         X = X.values
         Y = np.array(Y)
-        try:
-            os.makedirs(folder)
-            if self.verbose:
-                self.bar.write("The folder was created " + folder + "...")
-        except:
-            if self.verbose:
-                self.bar.write("The folder " + folder + " is already created...")
+        if self._active_capture() is None:  # transform_to_arrays() creates no folder
+            try:
+                os.makedirs(folder)
+                if self.verbose:
+                    self.bar.write("The folder was created " + folder + "...")
+            except:
+                if self.verbose:
+                    self.bar.write("The folder " + folder + " is already created...")
 
         if self.submatrix:
             self.m = self.__imageSampleFilterSubmatrix(X, Y, self.pos_pixel_caract, self.m)
@@ -766,8 +787,8 @@ class TINTO(MappingMethod):
             validate_unique_feature_labels(x.columns, context="TINTO")
         return x, y
 
-    def _relocate_admitted(self, x) -> bool:
-        """Whether omitted relocation can be applied to this configuration and TRAIN set."""
+    def _relocate_canvas(self, x):
+        """Canvas ``(height, width)`` if omitted relocation only needs enough pixels, else None."""
         try:
             validate_tinto_active_relocate_config(
                 relocate=constants.linear_sum_assigner,
@@ -786,20 +807,27 @@ class TINTO(MappingMethod):
             # Loading a relocated state requires an integer zoom.
             _strict_int_scalar(self.zoom, "TINTO.zoom", minimum=1)
             validate_unique_feature_labels(x.columns, context="TINTO")
-            height, width = self._canvas()
-            if min(x.shape) < 2 or x.shape[1] > int(height) * int(width):
-                return False
-            return bool(np.isfinite(np.asarray(x.values, dtype=np.float64)).all())
+            height, width = (int(side) for side in self._canvas())
+            if min(x.shape) < 2 or not np.isfinite(np.asarray(x.values, dtype=np.float64)).all():
+                return None
+            return height, width
         except (TypeError, ValueError):
-            return False
+            return None
+
+    def _relocate_admitted(self, x) -> bool:
+        """Whether omitted relocation can be applied to this configuration and TRAIN set."""
+        canvas = self._relocate_canvas(x)
+        return canvas is not None and x.shape[1] <= canvas[0] * canvas[1]
 
     def _fitAlg(self, x: pd.DataFrame, y: Union[pd.DataFrame, None]):
         requested = getattr(self, "relocate", None)
+        small_canvas = None  # set when omitted relocation is not applied only for lack of pixels
         if self.__dict__.get("_relocate_omitted", False):
             if getattr(self, "relocate_metric", None) is not None or self._relocate_admitted(x):
                 requested = constants.linear_sum_assigner
             else:
                 requested = None
+                small_canvas = self._relocate_canvas(x)
         try:
             relocate_mode = validate_tinto_active_relocate_config(
                 relocate=requested,
@@ -824,6 +852,8 @@ class TINTO(MappingMethod):
             getattr(self, "relocate_metric", None), context="TINTO.relocate_metric"
         )
         require_active_relocate_for_metric(relocate_mode, relocate_metric, context="TINTO")
+        if small_canvas is not None:
+            _warn_canvas_too_small(type(self).__name__, x.shape[1], *small_canvas)
         self._relocate_fit_mode = None
         self.__dict__["relocate"] = relocate_mode  # keeps the record of an omitted argument
         self.relocate_metric = relocate_metric
