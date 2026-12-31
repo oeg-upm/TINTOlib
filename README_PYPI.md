@@ -26,6 +26,14 @@ TINTOlib provides twelve Python encoder classes across three families. Each synt
   <a href="https://tintolib.readthedocs.io/en/latest/api.html"><img src="https://raw.githubusercontent.com/oeg-upm/TINTOlib/main/imgs/pypi/card-api.png" alt="API Reference: find encoder classes, shared methods and raster utilities" width="33%"></a><a href="https://tintolib.readthedocs.io/en/latest/publications.html"><img src="https://raw.githubusercontent.com/oeg-upm/TINTOlib/main/imgs/pypi/card-research.png" alt="Publications: cite the library and find associated publications" width="33%"></a><a href="https://tintolib.readthedocs.io/en/latest/resources.html"><img src="https://raw.githubusercontent.com/oeg-upm/TINTOlib/main/imgs/pypi/card-tutorials.png" alt="Tutorials and Courses: find notebooks, videos and hands-on courses" width="33%"></a>
 </p>
 
+## Learn TINTOlib
+
+- **[Free course on Udemy](https://www.udemy.com/course/tintolib-deep-learning-tabutar-data-con-imagenes-sinteticas/?referralCode=16B7C59C2E3B0BD249D0)**, in Spanish: from tabular data to CNN, ViT and hybrid neural networks.
+- **[Video tutorial course](https://github.com/oeg-upm/TINTOlib-Crash_Course/blob/main/5_TINTOlib%20Videotutorial%20course/README.md)**, in English and Spanish: theory and practice videos with five notebooks.
+- **[Crash Course](https://github.com/oeg-upm/TINTOlib-Crash_Course)**: slides, datasets and notebooks in PyTorch and TensorFlow.
+- **[Blog and tutorials](https://www.manuelcastillo.eu/blog/)**: articles with code, from the first image to a complete experiment.
+- **[Seminar on Canal UNED](https://canal.uned.es/series/6aec47392477260040014253)**, in Spanish.
+
 ## Encoder families
 
 <p align="center">
@@ -94,6 +102,8 @@ If you use the benchmark or compare encoding methods, please also cite the [Info
   doi     = {10.1016/j.inffus.2025.104088}
 }
 ```
+
+The [list of publications](https://github.com/oeg-upm/TINTOlib#-publications) has all the articles about TINTOlib, with their code.
 
 ## Participating Institutions
 
